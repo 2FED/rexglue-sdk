@@ -262,6 +262,11 @@ struct PerfSplitCounters {
   uint64_t tex_gen_bumps = 0;
   uint64_t smp_memo_hit = 0;
   uint64_t smp_memo_miss = 0;
+  // M11 l82 register range writes (cumulative values copied from the command
+  // processor at collection; counted whether or not the split is on).
+  uint64_t regs_bulk = 0;
+  uint64_t regs_single = 0;
+  uint64_t bulk_runs = 0;
 };
 
 class PerfSplitAccumulator {
@@ -475,8 +480,8 @@ struct PerfSplitInputs {
 // count, Ms = milliseconds (printed name_ms), Kb = kibibytes (name_kb).
 // The order is the MCLA_PERF_SPLIT v=1 field order after the header fields.
 // Fields are only ever appended (M11-016 added fetch_dw_written ..
-// smp_memo_miss after gpu_submissions), so v=1 parsers keyed by name keep
-// working.
+// smp_memo_miss after gpu_submissions, l82 regs_bulk .. bulk_runs after
+// smp_memo_miss), so v=1 parsers keyed by name keep working.
 #define REX_PERF_SPLIT_FIELDS(X) \
   X(frames, Count)               \
   X(draws, Count)                \
@@ -544,7 +549,10 @@ struct PerfSplitInputs {
   X(tex_memo_mismatch, Count)    \
   X(tex_gen_bumps, Count)        \
   X(smp_memo_hit, Count)         \
-  X(smp_memo_miss, Count)
+  X(smp_memo_miss, Count)        \
+  X(regs_bulk, Count)            \
+  X(regs_single, Count)          \
+  X(bulk_runs, Count)
 
 struct PerfSplitWindow {
   uint64_t seq = 0;
@@ -702,6 +710,9 @@ inline PerfSplitWindow ComputePerfSplitWindow(const PerfSplitInputs& previous,
   w.tex_gen_bumps = Delta(c.tex_gen_bumps, p.tex_gen_bumps);
   w.smp_memo_hit = Delta(c.smp_memo_hit, p.smp_memo_hit);
   w.smp_memo_miss = Delta(c.smp_memo_miss, p.smp_memo_miss);
+  w.regs_bulk = Delta(c.regs_bulk, p.regs_bulk);
+  w.regs_single = Delta(c.regs_single, p.regs_single);
+  w.bulk_runs = Delta(c.bulk_runs, p.bulk_runs);
   return w;
 }
 

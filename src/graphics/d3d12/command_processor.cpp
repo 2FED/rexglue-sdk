@@ -114,6 +114,14 @@ REXCVAR_DEFINE_BOOL(d3d12_fetch_identity_cache, true, "GPU/D3D12",
                     "the previous behaviour. Applied at the next frame")
     .lifecycle(rex::cvar::Lifecycle::kHotReload);
 
+REXCVAR_DEFINE_BOOL(cp_bulk_register_writes, false, "GPU/D3D12",
+                    "M11 l82: write PM4 register ranges outside the shader-constant blocks "
+                    "(SET_CONSTANT registers, type-0 ranges) as runs: side-effect-free "
+                    "registers are copied in one step, registers with a side effect still go "
+                    "through the per-register path in order. Counters regs_bulk/regs_single/"
+                    "bulk_runs in MCLA_PERF_SPLIT. Applied at the next frame")
+    .lifecycle(rex::cvar::Lifecycle::kHotReload);
+
 REXCVAR_DEFINE_BOOL(d3d12_fetch_identity_verify, false, "GPU/D3D12",
                     "M11-016 diagnostic: with d3d12_fetch_identity_cache, also run the full "
                     "texture binding decode and lookup on every memo hit, use it on any "
@@ -2105,6 +2113,7 @@ void D3D12CommandProcessor::InvalidateFetchDwords(uint32_t first_fetch_dword,
 
 void D3D12CommandProcessor::LatchFetchIdentityOptions() {
   fetch_identity_cache_ = REXCVAR_GET(d3d12_fetch_identity_cache);
+  bulk_register_writes_ = REXCVAR_GET(cp_bulk_register_writes);
   if (texture_cache_) {
     texture_cache_->SetFetchIdentityOptions(fetch_identity_cache_,
                                             REXCVAR_GET(d3d12_fetch_identity_verify));
@@ -2197,6 +2206,32 @@ void D3D12CommandProcessor::WriteRegistersFromMem(uint32_t start_index, uint32_t
     return;
   }
 
+  if (bulk_register_writes_) {
+    // M11 l82: the shader-constant blocks have a side effect here, so inside
+    // a mixed range they take the per-register path like the base special
+    // registers. Registers unknown to the register table are logged by the
+    // per-register path at debug level, so while that log is enabled they
+    // take it too.
+    auto make_table = [](bool unknown_single) {
+      return BulkRegisterWriteTable(
+          {
+              {XE_GPU_REG_SHADER_CONSTANT_000_X, XE_GPU_REG_SHADER_CONSTANT_511_W},
+              {XE_GPU_REG_SHADER_CONSTANT_FETCH_00_0, XE_GPU_REG_SHADER_CONSTANT_FETCH_31_5},
+              {XE_GPU_REG_SHADER_CONSTANT_BOOL_000_031, XE_GPU_REG_SHADER_CONSTANT_LOOP_31},
+          },
+          unknown_single);
+    };
+    static const BulkRegisterWriteTable bulk_table = make_table(false);
+    static const BulkRegisterWriteTable bulk_table_logged = make_table(true);
+    auto* gpu_logger = ::rex::GetLoggerRaw(::rex::log::gpu());
+    const bool unknown_logged = gpu_logger && gpu_logger->should_log(spdlog::level::debug);
+    WriteRegisterRunsBulk(
+        register_file_->values, unknown_logged ? bulk_table_logged : bulk_table, start_index, base,
+        num_registers, [this](uint32_t index, uint32_t value) { WriteRegister(index, value); },
+        bulk_register_counters_);
+    return;
+  }
+  bulk_register_counters_.regs_single += num_registers;
   CommandProcessor::WriteRegistersFromMem(start_index, base, num_registers);
 }
 
@@ -3654,6 +3689,9 @@ rex::perf::PerfSplitInputs D3D12CommandProcessor::PerfSplitCollectInputs() {
     in.counters.smp_memo_hit = fetch.smp_memo_hit;
     in.counters.smp_memo_miss = fetch.smp_memo_miss;
   }
+  in.counters.regs_bulk = bulk_register_counters_.regs_bulk;
+  in.counters.regs_single = bulk_register_counters_.regs_single;
+  in.counters.bulk_runs = bulk_register_counters_.bulk_runs;
   PerfSplitThreadTimes(GetCurrentThread(), in.cp_user_100ns, in.cp_kernel_100ns);
   PerfSplitThreadTimes(static_cast<HANDLE>(deferred_command_list_.WorkerNativeHandle()),
                        in.replay_user_100ns, in.replay_kernel_100ns);

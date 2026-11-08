@@ -38,6 +38,7 @@
 #include <rex/graphics/pipeline/shader/dxbc.h>
 #include <rex/graphics/pipeline/shader/dxbc_translator.h>
 #include <rex/graphics/registers.h>
+#include <rex/graphics/util/bulk_register_writes.h>
 #include <rex/graphics/util/cp_freeze_watchdog.h>
 #include <rex/graphics/util/draw.h>
 #include <rex/graphics/util/fetch_identity.h>
@@ -844,6 +845,13 @@ class D3D12CommandProcessor : public CommandProcessor {
   FetchIdentityCounters fetch_identity_counters_;
   void LatchFetchIdentityOptions();
   void InvalidateFetchDwords(uint32_t first_fetch_dword, uint32_t last_fetch_dword);
+
+  // M11 l82 (cp_bulk_register_writes, latched at setup and at every frame
+  // start): register range writes outside the shader-constant blocks store
+  // the side-effect-free runs in one copy (bulk_register_writes.h). The
+  // counters are always kept and reported by the perf split.
+  bool bulk_register_writes_ = false;
+  BulkRegisterWriteCounters bulk_register_counters_;
   void PerfSplitEmit(const std::string& reason);
   void PerfSplitShutdown();
 
