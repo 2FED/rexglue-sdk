@@ -860,4 +860,222 @@ TEST_CASE("Readback steady shadow cadence counts avoided unfenced copies",
   CHECK(shadow == 0);
 }
 
+// l88 (KI-074): d3d12_readback_fenced_delivery and the cadence counters.
+namespace {
+
+// PlanReadbackResolve as of c40db4b (before l88), the reference for the off
+// arm.
+ReadbackPlan PlanReadbackResolveC40db4b(const ReadbackSlotState& state,
+                                        const ReadbackPlanInput& in) {
+  ReadbackPlan plan;
+  plan.write_index = state.current_index & 1;
+  plan.next_resolves_since_copy = state.resolves_since_copy;
+  if (in.mode == ReadbackPlanMode::kFull) {
+    plan.wait_full = true;
+    plan.read_index = plan.write_index;
+    return plan;
+  }
+  const uint32_t previous_index = 1 - plan.write_index;
+  plan.miss = !in.previous_slot_usable;
+  plan.forced = in.force_unless_miss && !plan.miss;
+  bool own = plan.miss || plan.forced;
+  if (in.mode == ReadbackPlanMode::kSome) {
+    if (in.steady_fast && !own) {
+      plan.steady_fast_copy = in.previous_slot_complete;
+      plan.steady_fast_skipped = !in.previous_slot_complete;
+    }
+    plan.copies_now =
+        own || plan.steady_fast_copy || state.resolves_since_copy + 1 >= kReadbackSlotsSomeInterval;
+    plan.next_resolves_since_copy = plan.copies_now ? 0 : state.resolves_since_copy + 1;
+  }
+  if (!own && plan.copies_now && state.slot_elided[previous_index]) {
+    plan.guard_miss = true;
+    own = true;
+  }
+  plan.read_index = own ? plan.write_index : previous_index;
+  if (in.mode == ReadbackPlanMode::kSome && in.elide_unread) {
+    plan.record_gpu =
+        own || in.steady_fast || plan.next_resolves_since_copy + 1 >= kReadbackSlotsSomeInterval;
+  }
+  return plan;
+}
+
+bool SameOldPlanFields(const ReadbackPlan& a, const ReadbackPlan& b) {
+  return a.write_index == b.write_index && a.read_index == b.read_index &&
+         a.wait_full == b.wait_full && a.miss == b.miss && a.guard_miss == b.guard_miss &&
+         a.forced == b.forced && a.copies_now == b.copies_now && a.record_gpu == b.record_gpu &&
+         a.next_resolves_since_copy == b.next_resolves_since_copy &&
+         a.steady_fast_copy == b.steady_fast_copy && a.steady_fast_skipped == b.steady_fast_skipped;
+}
+
+// Every combination of the plan inputs (mode, state, flags, polled class).
+template <typename Check>
+void ForEachPlanCase(Check&& check) {
+  for (int mode = 0; mode < 3; ++mode) {
+    for (uint32_t bits = 0; bits < (1u << 12); ++bits) {
+      for (int polled = 0; polled < 3; ++polled) {
+        ReadbackSlotState state;
+        state.current_index = bits & 1;
+        state.resolves_since_copy = (bits >> 1) & 7;
+        state.slot_elided[0] = (bits >> 4) & 1;
+        state.slot_elided[1] = (bits >> 5) & 1;
+        ReadbackPlanInput in;
+        in.mode = ReadbackPlanMode(mode);
+        in.previous_slot_usable = (bits >> 6) & 1;
+        in.force_unless_miss = (bits >> 7) & 1;
+        in.elide_unread = (bits >> 8) & 1;
+        in.steady_fast = (bits >> 9) & 1;
+        in.previous_slot_complete = (bits >> 10) & 1;
+        in.previous_polled = ReadbackPreviousSlot(polled);
+        check(state, in);
+      }
+    }
+  }
+}
+
+}  // namespace
+
+TEST_CASE("Readback plan fenced delivery off is the c40db4b plan",
+          "[graphics][readback-slots][readback-fenced]") {
+  uint64_t cases = 0;
+  uint64_t cadence = 0;
+  ForEachPlanCase([&](const ReadbackSlotState& state, const ReadbackPlanInput& in) {
+    ReadbackPlanInput off = in;
+    off.fenced_cadence = false;
+    ReadbackPlan old_plan = PlanReadbackResolveC40db4b(state, off);
+    ReadbackPlan plan = PlanReadbackResolve(state, off);
+    REQUIRE(SameOldPlanFields(old_plan, plan));
+    REQUIRE_FALSE(plan.cadence_deferred);
+    // The cadence flag marks exactly the some-mode copies of the previous
+    // slot that are neither own, steady fast nor a guard miss.
+    bool expect_cadence = in.mode == ReadbackPlanMode::kSome && plan.copies_now &&
+                          !plan.own_slot() && !plan.steady_fast_copy;
+    REQUIRE(plan.cadence == expect_cadence);
+    if (plan.cadence) {
+      REQUIRE(plan.cadence_previous == in.previous_polled);
+      ++cadence;
+    }
+    ++cases;
+  });
+  CHECK(cases == 3 * 4096 * 3);
+  // 240 cadence states times the three polled classes.
+  CHECK(cadence == 720);
+}
+
+TEST_CASE("Readback plan fenced delivery never reads an unfenced previous slot",
+          "[graphics][readback-slots][readback-fenced]") {
+  uint64_t deferred = 0;
+  ForEachPlanCase([&](const ReadbackSlotState& state, const ReadbackPlanInput& in) {
+    ReadbackPlanInput on = in;
+    on.fenced_cadence = true;
+    ReadbackPlanInput off = in;
+    off.fenced_cadence = false;
+    ReadbackPlan a = PlanReadbackResolve(state, off);
+    ReadbackPlan b = PlanReadbackResolve(state, on);
+    // Some mode: a guest copy from the previous slot is a steady fast copy of
+    // a slot known complete, or a cadence copy of a slot the polled fence
+    // found complete (fast mode, not used by MCLA, keeps its unfenced copy).
+    if (in.mode == ReadbackPlanMode::kSome && b.copies_now && !b.own_slot()) {
+      if (b.steady_fast_copy) {
+        REQUIRE(in.previous_slot_complete);
+      } else {
+        REQUIRE(b.cadence);
+        REQUIRE(in.previous_polled == ReadbackPreviousSlot::kComplete);
+      }
+    }
+    // Miss, forced, full, guard and steady fast paths are unchanged; only a
+    // cadence copy of an incomplete slot differs.
+    bool defers = a.cadence && in.previous_polled != ReadbackPreviousSlot::kComplete;
+    REQUIRE(b.cadence_deferred == defers);
+    if (!defers) {
+      REQUIRE(SameOldPlanFields(a, b));
+      return;
+    }
+    ++deferred;
+    REQUIRE_FALSE(b.copies_now);
+    REQUIRE(a.copies_now);
+    // The deferral restarts the cadence exactly as the copy would, and
+    // records (or elides) the own GPU copy exactly as the copy would.
+    REQUIRE(b.next_resolves_since_copy == 0);
+    REQUIRE(b.next_resolves_since_copy == a.next_resolves_since_copy);
+    REQUIRE(b.record_gpu == a.record_gpu);
+    REQUIRE(b.read_index == a.read_index);
+    REQUIRE(b.write_index == a.write_index);
+    REQUIRE_FALSE(b.miss);
+    REQUIRE_FALSE(b.forced);
+    REQUIRE_FALSE(b.guard_miss);
+    REQUIRE_FALSE(b.wait_full);
+  });
+  // The cadence copies of an unfenced or unwritten slot (two classes of three).
+  CHECK(deferred == 480);
+}
+
+TEST_CASE("Readback plan fenced delivery: a steady key sequence",
+          "[graphics][readback-slots][readback-fenced]") {
+  // A non-exempt per-frame key with elision: the copy due every 4th resolve
+  // is deferred while the previous slot is unfenced; the cadence restarts and
+  // only the copies the cadence would read are recorded, as with the copy.
+  ReadbackSlotState on_state;
+  ReadbackSlotState off_state;
+  uint64_t recorded_on = 0;
+  uint64_t recorded_off = 0;
+  for (int i = 0; i < 64; ++i) {
+    ReadbackPlanInput in;
+    in.previous_slot_usable = i > 1;
+    in.elide_unread = true;
+    // Every other cadence finds the previous slot still queued.
+    in.previous_polled =
+        (i / 4) % 2 ? ReadbackPreviousSlot::kUnfenced : ReadbackPreviousSlot::kComplete;
+    ReadbackPlanInput on = in;
+    on.fenced_cadence = true;
+    ReadbackPlan a = PlanReadbackResolve(off_state, in);
+    ReadbackPlan b = PlanReadbackResolve(on_state, on);
+    REQUIRE(a.record_gpu == b.record_gpu);
+    REQUIRE(a.next_resolves_since_copy == b.next_resolves_since_copy);
+    if (b.cadence_deferred) {
+      REQUIRE(a.copies_now);
+      REQUIRE(a.cadence_previous == ReadbackPreviousSlot::kUnfenced);
+    }
+    recorded_on += b.record_gpu ? 1 : 0;
+    recorded_off += a.record_gpu ? 1 : 0;
+    NoteReadbackSlotWrite(off_state, a.write_index, a.record_gpu);
+    NoteReadbackSlotWrite(on_state, b.write_index, b.record_gpu);
+    CommitReadbackResolve(off_state, a, ReadbackPlanMode::kSome);
+    CommitReadbackResolve(on_state, b, ReadbackPlanMode::kSome);
+  }
+  CHECK(recorded_on == recorded_off);
+  CHECK(on_state.resolves_since_copy == off_state.resolves_since_copy);
+}
+
+TEST_CASE("Readback fenced counters", "[graphics][readback-slots][readback-fenced]") {
+  CHECK(ClassifyReadbackFamily(false, 36) == ReadbackFamily::kDepth);
+  CHECK(ClassifyReadbackFamily(true, 36) == ReadbackFamily::kF36);
+  CHECK(ClassifyReadbackFamily(true, 2) == ReadbackFamily::kK8);
+  CHECK(ClassifyReadbackFamily(true, 6) == ReadbackFamily::kOther);
+  ReadbackFencedCounters c;
+  ReadbackPlan plan;
+  c.CountCadence(plan, 100, ReadbackFamily::kOther);  // not a cadence copy
+  CHECK(c.cad_copies == 0);
+  plan.cadence = true;
+  plan.cadence_previous = ReadbackPreviousSlot::kComplete;
+  c.CountCadence(plan, 100, ReadbackFamily::kOther);
+  plan.cadence_previous = ReadbackPreviousSlot::kUnfenced;
+  c.CountCadence(plan, 64, ReadbackFamily::kF36);
+  c.CountCadence(plan, 32, ReadbackFamily::kDepth);
+  plan.cadence_deferred = true;
+  c.CountCadence(plan, 16, ReadbackFamily::kK8);
+  plan.cadence_previous = ReadbackPreviousSlot::kUnwritten;
+  c.CountCadence(plan, 8, ReadbackFamily::kOther);
+  CHECK(c.cad_copies == 5);
+  CHECK(c.cad_unfenced == 3);
+  CHECK(c.cad_unfenced_bytes == 64 + 32 + 16);
+  CHECK(c.cad_unf_f36 == 1);
+  CHECK(c.cad_unf_depth == 1);
+  CHECK(c.cad_unf_k8 == 1);
+  CHECK(c.cad_unf_other == 0);
+  CHECK(c.cad_unwritten == 1);
+  CHECK(c.cad_deferred == 2);
+  CHECK(c.cad_unfenced_served == 0);
+}
+
 }  // namespace rex::graphics::test

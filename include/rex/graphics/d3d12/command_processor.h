@@ -364,6 +364,10 @@ class D3D12CommandProcessor : public CommandProcessor {
   // M11-007e: stores the due deferred fence writes (completed = the
   // submission fence value just observed).
   void FlushDeferredFenceWrites(uint64_t completed, bool waiting);
+  // l88 (KI-074, d3d12_readback_fenced_delivery): copies every tracked
+  // read-back copy whose submission is <= completed into guest memory (no
+  // waits; only when completed advanced since the last call).
+  void DeliverCompletedReadbacks(uint64_t completed);
   // M11-007e: polls the fence, flushes, and (may_submit) ends the open
   // submission when the queue head waits for it and the command processor
   // is waiting or the GPU has run out of work.
@@ -670,6 +674,10 @@ class D3D12CommandProcessor : public CommandProcessor {
   // command processor thread. Pairs of timestamps live in a ring; the pairs of
   // a submission are contiguous (modulo the ring) and resolved at its end.
   ReadbackCounters readback_counters_;
+  // l88 (KI-074): cadence / completion delivery counters (always on) and the
+  // completed value of the last DeliverCompletedReadbacks.
+  ReadbackFencedCounters readback_fenced_counters_;
+  uint64_t readback_fenced_completed_seen_ = 0;
   static constexpr uint32_t kReadbackTimestampPairs = 2048;
   struct ReadbackTimestampBatch {
     uint64_t submission;

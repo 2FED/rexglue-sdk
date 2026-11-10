@@ -1,11 +1,15 @@
 #include <catch2/catch_test_macros.hpp>
 
 #include <cstdint>
+#include <cstring>
+#include <random>
 #include <string>
 #include <utility>
 #include <vector>
 
 #include <rex/graphics/util/deferred_fence_writes.h>
+#include <rex/graphics/util/readback_pending.h>
+#include <rex/graphics/util/readback_slots.h>
 
 using rex::graphics::DeferredFenceAction;
 using rex::graphics::DeferredFenceCounters;
@@ -297,4 +301,286 @@ TEST_CASE("Deferred fence: min-gap coalescing of early submits", "[graphics][fen
   DeferredFenceCounters only;
   only.early_coalesced = 1;
   CHECK_FALSE(FormatDeferredFenceFields(only, false, 0, 0).empty());
+}
+
+// l88 (KI-074): d3d12_readback_fenced_delivery with the deferred fence queue.
+// A model of the D3D12 command processor's order of operations: read-back
+// resolves of a few per-frame keys (some mode, elision on) recorded into the
+// open submission, guest fences queued for it, a GPU that completes the
+// submissions later, and FlushDeferredFenceWrites (DeliverCompleted before
+// any store when fenced, fence_before_data counted in both arms).
+namespace {
+
+using rex::graphics::ClassifyReadbackPreviousSlot;
+using rex::graphics::CommitReadbackResolve;
+using rex::graphics::NoteReadbackSlotWrite;
+using rex::graphics::PlanReadbackResolve;
+using rex::graphics::ReadbackPendingTable;
+using rex::graphics::ReadbackPlan;
+using rex::graphics::ReadbackPlanInput;
+using rex::graphics::ReadbackPlanMode;
+using rex::graphics::ReadbackPreviousSlot;
+using rex::graphics::ReadbackSlotState;
+
+constexpr int kModelKeys = 4;
+
+struct FencedModel {
+  explicit FencedModel(bool fenced_on) : fenced(fenced_on) {
+    for (int k = 0; k < kModelKeys; ++k) {
+      // Both slots exist, mapped, holding a complete copy (submission 1).
+      keys[k].slot_submission[0] = keys[k].slot_submission[1] = 1;
+    }
+  }
+
+  struct KeyState {
+    ReadbackSlotState state;
+    uint64_t slot_content[2] = {0, 0};
+    uint64_t slot_submission[2] = {0, 0};
+    uint64_t guest = 0;
+    // The newest recorded copy (resolve id, submission).
+    uint64_t newest_id = 0;
+    uint64_t newest_submission = 0;
+  };
+
+  static uint64_t KeyOf(int k) { return (uint64_t(0x2000 + 0x100 * k) << 32) | 8; }
+  static uint32_t BaseOf(int k) { return 0x2000 + 0x100 * k; }
+
+  void Resolve(int k) {
+    KeyState& ks = keys[k];
+    const uint64_t id = ++next_id;
+    ReadbackPlanInput in;
+    in.mode = ReadbackPlanMode::kSome;
+    in.previous_slot_usable = true;
+    in.elide_unread = true;
+    in.fenced_cadence = fenced;
+    const uint32_t prev = 1 - ks.state.current_index;
+    if (ks.state.resolves_since_copy + 1 >= rex::graphics::kReadbackSlotsSomeInterval) {
+      in.previous_polled = ClassifyReadbackPreviousSlot(ks.state.slot_elided[prev],
+                                                        ks.slot_submission[prev], completed);
+    }
+    const ReadbackPlan plan = PlanReadbackResolve(ks.state, in);
+    const uint32_t w = plan.write_index;
+    table.SetFrame(frame);
+    // As the command processor: fenced, an elided resolve leaves its slot.
+    if (!fenced || plan.record_gpu) {
+      table.BeginResolve(KeyOf(k), w);
+    }
+    if (plan.record_gpu) {
+      ks.slot_content[w] = id;
+      ks.slot_submission[w] = open;
+      ks.newest_id = id;
+      ks.newest_submission = open;
+    }
+    NoteReadbackSlotWrite(ks.state, w, plan.record_gpu);
+    cadence_deferred += plan.cadence_deferred ? 1 : 0;
+    if (plan.cadence_deferred) {
+      table.TrackCompletion(KeyOf(k), 0);
+    }
+    if (plan.copies_now) {
+      const uint32_t r = plan.read_index;
+      auto copy = [&]() {
+        if (ks.slot_submission[r] > completed) {
+          ++unfenced_reads;
+        }
+        ks.guest = ks.slot_content[r];
+      };
+      if (fenced && plan.cadence) {
+        if (!table.DeliverSlotIfPending(KeyOf(k), r, copy)) {
+          ++already;
+        }
+      } else {
+        table.DeliverByCommandProcessor(KeyOf(k), r, copy);
+      }
+    }
+    ReadbackPendingTable::KeyInfo info;
+    info.base = BaseOf(k);
+    info.length = 8;
+    info.slot_size = 8;
+    table.EndResolve(KeyOf(k), info, plan.record_gpu, w, open, &ks.slot_content[w], false);
+    if (plan.record_gpu) {
+      table.TrackCompletion(KeyOf(k), 0);
+    }
+    CommitReadbackResolve(ks.state, plan, ReadbackPlanMode::kSome);
+  }
+
+  void DeliverCompleted() {
+    if (!fenced || completed <= seen) {
+      return;
+    }
+    seen = completed;
+    table.DeliverCompleted(completed, 0, [&](uint32_t base, const void* src, uint32_t len) {
+      REQUIRE(len == 8);
+      int k = int((base - 0x2000) / 0x100);
+      KeyState& ks = keys[k];
+      // Only a completed slot is delivered, and it is still that copy.
+      const uint64_t* slot = static_cast<const uint64_t*>(src);
+      int s = slot == &ks.slot_content[0] ? 0 : 1;
+      REQUIRE(slot == &ks.slot_content[s]);
+      if (ks.slot_submission[s] > completed) {
+        ++unfenced_reads;
+      }
+      // Guest memory never goes back to an older resolve.
+      if (*slot < ks.guest) {
+        ++regressions;
+      }
+      std::memcpy(&ks.guest, src, len);
+      ++delivered;
+    });
+  }
+
+  void StoreFence(uint64_t target) {
+    ++stores;
+    store_log.push_back(target);
+    for (int k = 0; k < kModelKeys; ++k) {
+      const KeyState& ks = keys[k];
+      if (ks.newest_id && ks.newest_submission <= target && ks.guest < ks.newest_id) {
+        ++newest_before_fence;
+      }
+    }
+  }
+
+  void Flush() {
+    if (fences.empty()) {
+      return;
+    }
+    uint64_t oldest = UINT64_MAX;
+    if (fences.head_submission() <= completed) {
+      DeliverCompleted();
+      oldest = table.OldestUndeliveredSubmission();
+    }
+    fences.Flush(completed, frame, 0, false, [&](const DeferredFenceWrite& w, uint64_t, uint64_t) {
+      if (oldest <= w.submission) {
+        ++fence_before_data;
+      }
+      StoreFence(w.submission);
+    });
+  }
+
+  void Fence(uint64_t target) {
+    if (!fences.Push(MakeWrite(0x100, uint32_t(target), target, frame), completed)) {
+      DeliverCompleted();
+      if (table.OldestUndeliveredSubmission() <= target) {
+        ++fence_before_data;
+      }
+      StoreFence(target);
+    }
+  }
+
+  bool fenced;
+  ReadbackPendingTable table;
+  DeferredFenceWriteQueue fences;
+  KeyState keys[kModelKeys];
+  uint64_t open = 2;       // the open submission
+  uint64_t completed = 1;  // GPU
+  uint64_t seen = 0;
+  uint64_t frame = 1;
+  uint64_t next_id = 0;
+  uint64_t unfenced_reads = 0;
+  uint64_t fence_before_data = 0;
+  uint64_t newest_before_fence = 0;
+  uint64_t regressions = 0;
+  uint64_t cadence_deferred = 0;
+  uint64_t already = 0;
+  uint64_t delivered = 0;
+  uint64_t stores = 0;
+  std::vector<uint64_t> store_log;
+};
+
+// Runs the same random schedule on both arms.
+void RunFencedSchedule(uint64_t seed, FencedModel& m, size_t steps, double gpu_rate) {
+  std::mt19937_64 rng(seed);
+  std::uniform_real_distribution<double> u(0.0, 1.0);
+  for (size_t i = 0; i < steps; ++i) {
+    double x = u(rng);
+    if (x < 0.45) {
+      m.Resolve(int(rng() % kModelKeys));
+    } else if (x < 0.6) {
+      m.Fence(m.open);
+    } else if (x < 0.7) {
+      // A submission ends (a frame end every few).
+      ++m.open;
+      if (u(rng) < 0.3) {
+        ++m.frame;
+      }
+    }
+    // The GPU completes ended submissions at its own pace (never waited for).
+    if (u(rng) < gpu_rate && m.completed + 1 < m.open) {
+      ++m.completed;
+    }
+    // A packet boundary / CheckSubmissionFence.
+    m.Flush();
+    if (u(rng) < 0.1) {
+      m.DeliverCompleted();
+    }
+  }
+}
+
+}  // namespace
+
+TEST_CASE("Deferred fence: fenced read-back delivery puts data before its fence",
+          "[graphics][fence_defer][readback-fenced]") {
+  uint64_t off_unfenced = 0;
+  uint64_t off_fbd = 0;
+  uint64_t on_deferred = 0;
+  uint64_t on_delivered = 0;
+  uint64_t on_already = 0;
+  for (uint64_t seed = 1; seed <= 60; ++seed) {
+    // A GPU-bound schedule (the GPU about a frame behind) and a fast one.
+    double rate = seed % 2 ? 0.12 : 0.5;
+    FencedModel off(false);
+    FencedModel on(true);
+    RunFencedSchedule(seed, off, 6000, rate);
+    RunFencedSchedule(seed, on, 6000, rate);
+    // The fence stores are identical (same order, same targets): the fenced
+    // delivery adds no fence wait, no submission and no reordering.
+    REQUIRE(off.store_log == on.store_log);
+    REQUIRE(off.open == on.open);
+    REQUIRE(off.completed == on.completed);
+    // On: no guest copy ever reads an incomplete slot, no fence is stored
+    // before a tracked copy of its submission, the newest copy of every key
+    // is in guest memory when a fence of its submission lands, and guest
+    // memory never goes back.
+    REQUIRE(on.unfenced_reads == 0);
+    REQUIRE(on.fence_before_data == 0);
+    REQUIRE(on.newest_before_fence == 0);
+    REQUIRE(on.regressions == 0);
+    REQUIRE(off.cadence_deferred == 0);
+    off_unfenced += off.unfenced_reads;
+    off_fbd += off.fence_before_data;
+    on_deferred += on.cadence_deferred;
+    on_delivered += on.delivered;
+    on_already += on.already;
+  }
+  // The off arm shows the KI-074 hazards the counters measure.
+  CHECK(off_unfenced > 100);
+  CHECK(off_fbd > 100);
+  CHECK(on_deferred > 100);
+  CHECK(on_delivered > 1000);
+  CHECK(on_already > 100);
+}
+
+TEST_CASE("Deferred fence: fenced delivery never delivers an incomplete copy",
+          "[graphics][fence_defer][readback-fenced]") {
+  // Nothing has completed: DeliverCompleted delivers nothing and returns at
+  // once (it has no wait); the fence queue is untouched.
+  FencedModel m(true);
+  for (int k = 0; k < kModelKeys; ++k) {
+    for (int i = 0; i < 8; ++i) {
+      m.Resolve(k);
+    }
+  }
+  m.Fence(m.open);
+  ++m.open;
+  m.Flush();
+  m.DeliverCompleted();
+  CHECK(m.delivered == 0);
+  CHECK(m.stores == 0);
+  CHECK(m.fences.size() == 1);
+  // The GPU passes the submission: the copies land, then the fence.
+  m.completed = 2;
+  m.Flush();
+  CHECK(m.delivered == kModelKeys);
+  CHECK(m.stores == 1);
+  CHECK(m.newest_before_fence == 0);
+  CHECK(m.fence_before_data == 0);
 }

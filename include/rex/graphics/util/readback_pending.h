@@ -1,7 +1,10 @@
 #pragma once
 
+#include <algorithm>
 #include <atomic>
+#include <cstddef>
 #include <cstdint>
+#include <deque>
 #include <mutex>
 #include <string>
 #include <unordered_map>
@@ -9,6 +12,7 @@
 #include <fmt/format.h>
 
 #include <rex/graphics/readback_range.h>
+#include <rex/graphics/util/readback_slots.h>
 
 namespace rex::graphics {
 
@@ -102,6 +106,35 @@ enum class ReadbackDeliverResult : uint8_t {
   kGone,
 };
 
+// l88 (KI-074): the completion FIFO. Every recorded copy of a non-exempt key
+// that stays pending after its resolve is tracked as {submission, key,
+// generation}, ordered by submission (the order in which the GPU completes
+// them). Both arms use it to count fence_before_data (the oldest tracked
+// copy not yet in guest memory, OldestUndeliveredSubmission); with
+// d3d12_readback_fenced_delivery the command processor also delivers every
+// tracked copy whose submission has completed (DeliverCompleted) before it
+// stores a deferred fence, at CheckSubmissionFence and whenever it polls the
+// fence for the deferred fence queue. An entry is live while the key's
+// pending copy is still that copy (same generation and submission,
+// undelivered); a newer recorded copy supersedes it, a delivery by the
+// command processor's own guest copy or an ensure call makes it already
+// delivered, BeginResolve (its slot is rewritten), Erase (eviction) and
+// Clear (shutdown, device loss) drop it. Entries are never delivered out of
+// generation order: only the key's newest copy can be live.
+inline constexpr size_t kReadbackCompletionFifoMax = 8192;
+
+struct ReadbackCompletionStats {
+  uint64_t delivered = 0;
+  uint64_t bytes = 0;
+  uint64_t superseded = 0;
+  uint64_t already = 0;
+  uint64_t dropped = 0;
+  // Entries removed unprocessed because the FIFO reached its cap.
+  uint64_t overflow = 0;
+  uint64_t lat_us_max = 0;
+  uint64_t lat_frames_max = 0;
+};
+
 class ReadbackPendingTable {
  public:
   struct KeyInfo {
@@ -183,6 +216,135 @@ class ReadbackPendingTable {
   void Clear() {
     std::lock_guard<std::mutex> lock(mutex_);
     entries_.clear();
+    completion_.clear();
+  }
+
+  // l88, command processor thread. Tracks the key's pending copy in the
+  // completion FIFO unless it is already tracked; false when the key has no
+  // pending copy. Kept ordered by submission (a copy tracked late, e.g. after
+  // its key stopped being exempt, is inserted in place).
+  bool TrackCompletion(uint64_t key, uint64_t now_us) {
+    std::lock_guard<std::mutex> lock(mutex_);
+    auto it = entries_.find(key);
+    if (it == entries_.end() || !it->second.pending) {
+      return false;
+    }
+    Entry& e = it->second;
+    if (e.queued_generation == e.generation) {
+      return true;
+    }
+    e.queued_generation = e.generation;
+    if (completion_.size() >= kReadbackCompletionFifoMax) {
+      completion_.pop_front();
+      ++completion_stats_.overflow;
+    }
+    CompletionEntry c;
+    c.submission = e.pending_submission;
+    c.key = key;
+    c.generation = e.generation;
+    c.track_us = now_us;
+    c.track_frame = frame_.load(std::memory_order_relaxed);
+    if (completion_.empty() || completion_.back().submission <= c.submission) {
+      completion_.push_back(c);
+    } else {
+      auto at = std::upper_bound(
+          completion_.begin(), completion_.end(), c.submission,
+          [](uint64_t s, const CompletionEntry& other) { return s < other.submission; });
+      completion_.insert(at, c);
+    }
+    return true;
+  }
+
+  // l88, command processor thread (d3d12_readback_fenced_delivery). Delivers
+  // every live tracked copy whose submission is <= completed with
+  // copy(base, src, length) under the lock, in submission order, and removes
+  // all entries <= completed. Never waits. Returns the number delivered.
+  template <typename Copy>
+  size_t DeliverCompleted(uint64_t completed, uint64_t now_us, Copy&& copy) {
+    std::lock_guard<std::mutex> lock(mutex_);
+    size_t count = 0;
+    uint64_t frame = frame_.load(std::memory_order_relaxed);
+    while (!completion_.empty() && completion_.front().submission <= completed) {
+      const CompletionEntry c = completion_.front();
+      completion_.pop_front();
+      Entry* e = nullptr;
+      CompletionState state = ClassifyCompletionLocked(c, &e);
+      if (state != CompletionState::kLive) {
+        CountCompletionLocked(state);
+        continue;
+      }
+      copy(e->info.base, e->pending_data, e->info.length);
+      e->pending = false;
+      e->delivered_generation = e->generation;
+      e->delivered_resolve_frame = e->pending_resolve_frame;
+      e->delivered_ever = true;
+      ++completion_stats_.delivered;
+      completion_stats_.bytes += e->info.length;
+      completion_stats_.lat_us_max =
+          std::max(completion_stats_.lat_us_max, now_us > c.track_us ? now_us - c.track_us : 0);
+      completion_stats_.lat_frames_max = std::max(
+          completion_stats_.lat_frames_max, frame > c.track_frame ? frame - c.track_frame : 0);
+      ++count;
+    }
+    return count;
+  }
+
+  // l88, command processor thread. The submission of the oldest tracked copy
+  // that is not yet in guest memory (UINT64_MAX: none). Removes the entries
+  // before it that are no longer live.
+  uint64_t OldestUndeliveredSubmission() {
+    std::lock_guard<std::mutex> lock(mutex_);
+    while (!completion_.empty()) {
+      Entry* e = nullptr;
+      CompletionState state = ClassifyCompletionLocked(completion_.front(), &e);
+      if (state == CompletionState::kLive) {
+        return completion_.front().submission;
+      }
+      CountCompletionLocked(state);
+      completion_.pop_front();
+    }
+    return UINT64_MAX;
+  }
+
+  // l88, command processor thread (d3d12_readback_fenced_delivery): the
+  // command processor's guest copy of a complete previous slot. Runs copy()
+  // under the lock only if the key's pending copy is in `read_slot` (not yet
+  // delivered by DeliverCompleted or an ensure call) and marks it delivered;
+  // false when there was nothing left to deliver.
+  template <typename Copy>
+  bool DeliverSlotIfPending(uint64_t key, uint32_t read_slot, Copy&& copy) {
+    std::lock_guard<std::mutex> lock(mutex_);
+    auto it = entries_.find(key);
+    if (it == entries_.end()) {
+      return false;
+    }
+    Entry& e = it->second;
+    if (!e.pending || e.pending_slot != (read_slot & 1)) {
+      return false;
+    }
+    copy();
+    e.pending = false;
+    e.delivered_generation = e.generation;
+    e.delivered_resolve_frame = e.pending_resolve_frame;
+    e.delivered_ever = true;
+    return true;
+  }
+
+  size_t completion_depth() {
+    std::lock_guard<std::mutex> lock(mutex_);
+    return completion_.size();
+  }
+
+  ReadbackCompletionStats PeekCompletionStats() {
+    std::lock_guard<std::mutex> lock(mutex_);
+    return completion_stats_;
+  }
+
+  ReadbackCompletionStats TakeCompletionStats() {
+    std::lock_guard<std::mutex> lock(mutex_);
+    ReadbackCompletionStats taken = completion_stats_;
+    completion_stats_ = {};
+    return taken;
   }
 
   // Any thread.
@@ -285,7 +447,60 @@ class ReadbackPendingTable {
     uint64_t delivered_resolve_frame = 0;
     bool delivered_ever = false;
     uint32_t ensure_lines = 0;
+    // l88: the generation last tracked in the completion FIFO.
+    uint64_t queued_generation = 0;
   };
+
+  struct CompletionEntry {
+    uint64_t submission = 0;
+    uint64_t key = 0;
+    uint64_t generation = 0;
+    uint64_t track_us = 0;
+    uint64_t track_frame = 0;
+  };
+
+  enum class CompletionState : uint8_t {
+    kLive,
+    kSuperseded,
+    kAlready,
+    kDropped,
+  };
+
+  // A live entry is the key's pending copy itself: the same generation and
+  // submission (a key evicted and created again restarts its generations, the
+  // submission tells the copies apart), not yet delivered.
+  CompletionState ClassifyCompletionLocked(const CompletionEntry& c, Entry** out) {
+    auto it = entries_.find(c.key);
+    if (it == entries_.end()) {
+      return CompletionState::kDropped;
+    }
+    Entry& e = it->second;
+    if (e.generation != c.generation || e.pending_submission != c.submission) {
+      return e.generation > c.generation ? CompletionState::kSuperseded : CompletionState::kDropped;
+    }
+    if (e.pending) {
+      *out = &e;
+      return CompletionState::kLive;
+    }
+    return e.delivered_ever && e.delivered_generation == c.generation ? CompletionState::kAlready
+                                                                      : CompletionState::kDropped;
+  }
+
+  void CountCompletionLocked(CompletionState state) {
+    switch (state) {
+      case CompletionState::kSuperseded:
+        ++completion_stats_.superseded;
+        break;
+      case CompletionState::kAlready:
+        ++completion_stats_.already;
+        break;
+      case CompletionState::kDropped:
+        ++completion_stats_.dropped;
+        break;
+      case CompletionState::kLive:
+        break;
+    }
+  }
 
   static uint32_t FrameAge(uint64_t now, uint64_t then) {
     uint64_t age = now > then ? now - then : 0;
@@ -318,6 +533,8 @@ class ReadbackPendingTable {
 
   std::mutex mutex_;
   std::unordered_map<uint64_t, Entry> entries_;
+  std::deque<CompletionEntry> completion_;
+  ReadbackCompletionStats completion_stats_;
   std::atomic<uint64_t> frame_{0};
   std::atomic<uint64_t> next_submission_{1};
 };
@@ -392,6 +609,24 @@ inline std::string ReadbackEnsureReport(const ReadbackEnsureCounters::Snapshot& 
       "ensure_submit_requests={} ensure_submits={}",
       s.calls, s.pending, s.delivered, s.delivered_by_cp, s.timeouts, double(s.wait_us) / 1000.0,
       double(s.max_wait_us) / 1000.0, s.submit_requests, s.submits);
+}
+
+// l88 (KI-074): fields appended to every MCLA_READBACK minute and mark line
+// (always on; fenced = d3d12_readback_fenced_delivery, fifo = the completion
+// FIFO depth now).
+inline std::string FormatReadbackFencedFields(const ReadbackFencedCounters& c,
+                                              const ReadbackCompletionStats& d, bool fenced,
+                                              size_t fifo) {
+  return fmt::format(
+      " fenced={} cad_copies={} cad_unfenced={} cad_unfenced_bytes={} cad_unfenced_served={} "
+      "cad_unwritten={} cad_deferred={} cad_already={} cad_unf_depth={} cad_unf_f36={} "
+      "cad_unf_k8={} cad_unf_other={} done_delivered={} done_bytes={} done_superseded={} "
+      "done_already={} done_dropped={} done_overflow={} done_lat_ms_max={:.3f} "
+      "done_lat_frames_max={} done_fifo={} fence_before_data={} lead2_frames={}",
+      int(fenced), c.cad_copies, c.cad_unfenced, c.cad_unfenced_bytes, c.cad_unfenced_served,
+      c.cad_unwritten, c.cad_deferred, c.cad_already, c.cad_unf_depth, c.cad_unf_f36, c.cad_unf_k8,
+      c.cad_unf_other, d.delivered, d.bytes, d.superseded, d.already, d.dropped, d.overflow,
+      double(d.lat_us_max) / 1000.0, d.lat_frames_max, fifo, c.fence_before_data, c.lead2_frames);
 }
 
 }  // namespace rex::graphics

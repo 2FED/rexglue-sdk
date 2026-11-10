@@ -81,90 +81,6 @@ struct ReadbackSlotState {
   bool slot_elided[2] = {false, false};
 };
 
-struct ReadbackPlanInput {
-  ReadbackPlanMode mode = ReadbackPlanMode::kSome;
-  // Slot 1 - current_index exists, is mapped and is large enough for the
-  // written length (fast and some read it).
-  bool previous_slot_usable = false;
-  // The l55 sync rules force this resolve unless it is a miss
-  // (ShouldForceReadbackSync with cache_miss = false).
-  bool force_unless_miss = false;
-  // d3d12_readback_elide_unread.
-  bool elide_unread = false;
-  // d3d12_readback_sync_steady_fast (some mode, readback_sync.h): this
-  // resolve is steady-exempt and gets a guest copy from the previous slot
-  // whenever that slot is known complete (previous_slot_complete: written,
-  // not elided, its submission fence passed), instead of every 4th resolve;
-  // its own GPU copy is never elided. Ignored by full and fast, and for a
-  // miss or a forced resolve (they read their own slot anyway).
-  // M11-007c: the command processor sets previous_slot_complete after the
-  // bounded fence wait, or forces the resolve (ReadbackSteadyDelivery).
-  bool steady_fast = false;
-  bool previous_slot_complete = false;
-};
-
-struct ReadbackPlan {
-  uint32_t write_index = 0;
-  uint32_t read_index = 0;
-  // full: wait for the queue, read the own slot.
-  bool wait_full = false;
-  // The previous slot is unusable: wait for the queue, read the own slot.
-  bool miss = false;
-  // The previous slot would be read but its copy was elided (only after a
-  // mode switch); handled as a miss.
-  bool guard_miss = false;
-  // The l55 sync rules force a wait and a read of the own slot.
-  bool forced = false;
-  // The guest copy happens now (should_copy).
-  bool copies_now = true;
-  // The GPU copy into slot write_index is recorded.
-  bool record_gpu = true;
-  // resolves_since_copy after this resolve (some mode; other modes keep it).
-  uint32_t next_resolves_since_copy = 0;
-  // steady_fast: the guest copy is a fast copy of the complete previous
-  // slot, or the slot was not known complete and the some cadence applied.
-  bool steady_fast_copy = false;
-  bool steady_fast_skipped = false;
-
-  bool own_slot() const { return read_index == write_index; }
-};
-
-inline ReadbackPlan PlanReadbackResolve(const ReadbackSlotState& state,
-                                        const ReadbackPlanInput& in) {
-  ReadbackPlan plan;
-  plan.write_index = state.current_index & 1;
-  plan.next_resolves_since_copy = state.resolves_since_copy;
-  if (in.mode == ReadbackPlanMode::kFull) {
-    plan.wait_full = true;
-    plan.read_index = plan.write_index;
-    return plan;
-  }
-  const uint32_t previous_index = 1 - plan.write_index;
-  plan.miss = !in.previous_slot_usable;
-  plan.forced = in.force_unless_miss && !plan.miss;
-  bool own = plan.miss || plan.forced;
-  if (in.mode == ReadbackPlanMode::kSome) {
-    if (in.steady_fast && !own) {
-      plan.steady_fast_copy = in.previous_slot_complete;
-      plan.steady_fast_skipped = !in.previous_slot_complete;
-    }
-    plan.copies_now =
-        own || plan.steady_fast_copy || state.resolves_since_copy + 1 >= kReadbackSlotsSomeInterval;
-    plan.next_resolves_since_copy = plan.copies_now ? 0 : state.resolves_since_copy + 1;
-  }
-  // The previous slot is read now only by a guest copy that is not own-slot.
-  if (!own && plan.copies_now && state.slot_elided[previous_index]) {
-    plan.guard_miss = true;
-    own = true;
-  }
-  plan.read_index = own ? plan.write_index : previous_index;
-  if (in.mode == ReadbackPlanMode::kSome && in.elide_unread) {
-    plan.record_gpu =
-        own || in.steady_fast || plan.next_resolves_since_copy + 1 >= kReadbackSlotsSomeInterval;
-  }
-  return plan;
-}
-
 // What a resolve that reads the previous slot finds there (diagnostics:
 // d3d12_livery_diag v1, d3d12_livery_diag2 v2/v3). A slot is written when the
 // last resolve that used it as its own slot recorded its GPU copy; a slot
@@ -190,6 +106,118 @@ inline ReadbackPreviousSlot ClassifyReadbackPreviousSlot(bool slot_elided,
   }
   return submission_written <= submission_completed ? ReadbackPreviousSlot::kComplete
                                                     : ReadbackPreviousSlot::kUnfenced;
+}
+
+struct ReadbackPlanInput {
+  ReadbackPlanMode mode = ReadbackPlanMode::kSome;
+  // Slot 1 - current_index exists, is mapped and is large enough for the
+  // written length (fast and some read it).
+  bool previous_slot_usable = false;
+  // The l55 sync rules force this resolve unless it is a miss
+  // (ShouldForceReadbackSync with cache_miss = false).
+  bool force_unless_miss = false;
+  // d3d12_readback_elide_unread.
+  bool elide_unread = false;
+  // d3d12_readback_sync_steady_fast (some mode, readback_sync.h): this
+  // resolve is steady-exempt and gets a guest copy from the previous slot
+  // whenever that slot is known complete (previous_slot_complete: written,
+  // not elided, its submission fence passed), instead of every 4th resolve;
+  // its own GPU copy is never elided. Ignored by full and fast, and for a
+  // miss or a forced resolve (they read their own slot anyway).
+  // M11-007c: the command processor sets previous_slot_complete after the
+  // bounded fence wait, or forces the resolve (ReadbackSteadyDelivery).
+  bool steady_fast = false;
+  bool previous_slot_complete = false;
+  // l88 (KI-074): the previous slot as the command processor finds it with a
+  // polled fence (ClassifyReadbackPreviousSlot; polling never submits or
+  // waits). Set for some-mode resolves whose cadence copy may be due; it only
+  // feeds ReadbackPlan::cadence_previous unless fenced_cadence is set.
+  ReadbackPreviousSlot previous_polled = ReadbackPreviousSlot::kComplete;
+  // d3d12_readback_fenced_delivery (some mode): a cadence copy whose previous
+  // slot is not known complete is not made (ReadbackPlan::cadence_deferred);
+  // the command processor delivers the slot once its submission completes.
+  bool fenced_cadence = false;
+};
+
+struct ReadbackPlan {
+  uint32_t write_index = 0;
+  uint32_t read_index = 0;
+  // full: wait for the queue, read the own slot.
+  bool wait_full = false;
+  // The previous slot is unusable: wait for the queue, read the own slot.
+  bool miss = false;
+  // The previous slot would be read but its copy was elided (only after a
+  // mode switch); handled as a miss.
+  bool guard_miss = false;
+  // The l55 sync rules force a wait and a read of the own slot.
+  bool forced = false;
+  // The guest copy happens now (should_copy).
+  bool copies_now = true;
+  // The GPU copy into slot write_index is recorded.
+  bool record_gpu = true;
+  // resolves_since_copy after this resolve (some mode; other modes keep it).
+  uint32_t next_resolves_since_copy = 0;
+  // steady_fast: the guest copy is a fast copy of the complete previous
+  // slot, or the slot was not known complete and the some cadence applied.
+  bool steady_fast_copy = false;
+  bool steady_fast_skipped = false;
+  // l88 (KI-074), some mode: the every-4th guest copy from the previous slot
+  // is due (not own slot, not a steady fast copy, the slot not elided);
+  // cadence_previous is in.previous_polled for it. cadence_deferred: with
+  // fenced_cadence that slot was not known complete, so no copy is made now
+  // (copies_now false) and the cadence restarts as if it had copied.
+  bool cadence = false;
+  bool cadence_deferred = false;
+  ReadbackPreviousSlot cadence_previous = ReadbackPreviousSlot::kComplete;
+
+  bool own_slot() const { return read_index == write_index; }
+};
+
+inline ReadbackPlan PlanReadbackResolve(const ReadbackSlotState& state,
+                                        const ReadbackPlanInput& in) {
+  ReadbackPlan plan;
+  plan.write_index = state.current_index & 1;
+  plan.next_resolves_since_copy = state.resolves_since_copy;
+  if (in.mode == ReadbackPlanMode::kFull) {
+    plan.wait_full = true;
+    plan.read_index = plan.write_index;
+    return plan;
+  }
+  const uint32_t previous_index = 1 - plan.write_index;
+  plan.miss = !in.previous_slot_usable;
+  plan.forced = in.force_unless_miss && !plan.miss;
+  bool own = plan.miss || plan.forced;
+  if (in.mode == ReadbackPlanMode::kSome) {
+    if (in.steady_fast && !own) {
+      plan.steady_fast_copy = in.previous_slot_complete;
+      plan.steady_fast_skipped = !in.previous_slot_complete;
+    }
+    plan.copies_now =
+        own || plan.steady_fast_copy || state.resolves_since_copy + 1 >= kReadbackSlotsSomeInterval;
+    // l88: an elided previous slot is the guard miss below, not a cadence copy.
+    plan.cadence =
+        plan.copies_now && !own && !plan.steady_fast_copy && !state.slot_elided[previous_index];
+    if (plan.cadence) {
+      plan.cadence_previous = in.previous_polled;
+      if (in.fenced_cadence && in.previous_polled != ReadbackPreviousSlot::kComplete) {
+        plan.copies_now = false;
+        plan.cadence_deferred = true;
+      }
+    }
+    plan.next_resolves_since_copy =
+        (plan.copies_now || plan.cadence_deferred) ? 0 : state.resolves_since_copy + 1;
+  }
+  // The previous slot is read now only by a guest copy that is not own-slot.
+  if (!own && plan.copies_now && state.slot_elided[previous_index]) {
+    plan.guard_miss = true;
+    own = true;
+  }
+  plan.read_index = own ? plan.write_index : previous_index;
+  if (in.mode == ReadbackPlanMode::kSome && in.elide_unread) {
+    plan.record_gpu =
+        own || in.steady_fast || plan.next_resolves_since_copy + 1 >= kReadbackSlotsSomeInterval;
+  }
+  return plan;
 }
 
 // M11-007c: d3d12_readback_sync_steady_fast_wait_ms. How an exempt resolve
@@ -421,5 +449,84 @@ inline std::string ReadbackReport(const ReadbackCounters& c, const char* kind, c
       double(c.readback_wait_ns) / 1e6, gpu_ms, gpu_ms / frames, c.gpu_blocks,
       c.gpu_blocks_dropped);
 }
+
+// l88 (KI-074) cadence counters, always on (command processor thread),
+// appended to the MCLA_READBACK minute/mark line (FormatReadbackFencedFields
+// in readback_pending.h). Family of a read-back key for the unfenced split:
+// a depth source, a colour source copied as k_32_FLOAT (36, the luminance
+// chain), as k_8 (2), or any other colour format.
+enum class ReadbackFamily : uint8_t {
+  kDepth,
+  kF36,
+  kK8,
+  kOther,
+};
+
+inline ReadbackFamily ClassifyReadbackFamily(bool source_is_color, uint32_t dest_format) {
+  if (!source_is_color) {
+    return ReadbackFamily::kDepth;
+  }
+  if (dest_format == 36) {
+    return ReadbackFamily::kF36;
+  }
+  return dest_format == 2 ? ReadbackFamily::kK8 : ReadbackFamily::kOther;
+}
+
+struct ReadbackFencedCounters {
+  // Cadence copies due (ReadbackPlan::cadence), in both arms.
+  uint64_t cad_copies = 0;
+  // ... whose previous slot was written but its submission not complete at
+  // the polled fence (the KI-074 discriminator), their bytes, and split by
+  // family.
+  uint64_t cad_unfenced = 0;
+  uint64_t cad_unfenced_bytes = 0;
+  uint64_t cad_unf_depth = 0;
+  uint64_t cad_unf_f36 = 0;
+  uint64_t cad_unf_k8 = 0;
+  uint64_t cad_unf_other = 0;
+  // ... whose previous slot holds no recorded copy of its last resolve.
+  uint64_t cad_unwritten = 0;
+  // Guest copies actually made from an unfenced previous slot (the off arm:
+  // cad_unfenced minus copies that found no destination; 0 when fenced).
+  uint64_t cad_unfenced_served = 0;
+  // Fenced arm: cadence copies not made (cadence_deferred), and complete
+  // cadence copies skipped because that copy was already in guest memory.
+  uint64_t cad_deferred = 0;
+  uint64_t cad_already = 0;
+  // Deferred guest fence stores (queued or immediate) while a recorded
+  // read-back copy of a non-exempt key in the same or an earlier submission
+  // was not yet in guest memory.
+  uint64_t fence_before_data = 0;
+  // Frame ends with two or more frames not yet completed by the GPU.
+  uint64_t lead2_frames = 0;
+
+  void CountCadence(const ReadbackPlan& plan, uint32_t length, ReadbackFamily family) {
+    if (!plan.cadence) {
+      return;
+    }
+    ++cad_copies;
+    cad_deferred += plan.cadence_deferred ? 1 : 0;
+    if (plan.cadence_previous == ReadbackPreviousSlot::kUnwritten) {
+      ++cad_unwritten;
+    } else if (plan.cadence_previous == ReadbackPreviousSlot::kUnfenced) {
+      ++cad_unfenced;
+      cad_unfenced_bytes += length;
+      switch (family) {
+        case ReadbackFamily::kDepth:
+          ++cad_unf_depth;
+          break;
+        case ReadbackFamily::kF36:
+          ++cad_unf_f36;
+          break;
+        case ReadbackFamily::kK8:
+          ++cad_unf_k8;
+          break;
+        case ReadbackFamily::kOther:
+          ++cad_unf_other;
+          break;
+      }
+    }
+  }
+};
 
 }  // namespace rex::graphics

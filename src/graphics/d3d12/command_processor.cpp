@@ -203,6 +203,15 @@ REXCVAR_DEFINE_BOOL(d3d12_readback_elide_unread, false, "GPU/D3D12",
                     "are unchanged")
     .lifecycle(rex::cvar::Lifecycle::kHotReload);
 
+REXCVAR_DEFINE_BOOL(d3d12_readback_fenced_delivery, false, "GPU/D3D12",
+                    "M11 l88 (KI-074): with readback_resolve some, an every-4th guest copy from "
+                    "the previous read-back slot is not made while that slot's submission has "
+                    "not completed; instead every recorded read-back copy of a non-exempt key is "
+                    "copied to guest memory by the command processor once its submission has "
+                    "completed, before any deferred fence write of that or a later submission is "
+                    "stored. Never waits or submits")
+    .lifecycle(rex::cvar::Lifecycle::kHotReload);
+
 REXCVAR_DEFINE_BOOL(d3d12_readback_gpu_timing, true, "GPU/D3D12",
                     "M10-002 step 0: GPU timestamps around every recorded read-back block, "
                     "summed into gpu_readback_ms of the MCLA_READBACK v=1 lines")
@@ -1858,6 +1867,7 @@ bool D3D12CommandProcessor::SetupContext() {
   // M11-007c: rex::gpu::ReadbackSyncQueryRange / ReadbackSyncEnsureRange.
   readback_pending_.Clear();
   readback_pending_.SetNextSubmission(submission_current_);
+  readback_fenced_completed_seen_ = 0;
   readback_range_bridge_ = std::make_unique<ReadbackRangeBridge>(*this);
   rex::gpu::SetReadbackRangeProvider(readback_range_bridge_.get());
 
@@ -3327,6 +3337,14 @@ bool D3D12CommandProcessor::DeferGuestFenceWrite(uint32_t address, uint32_t valu
   write.parse_us = LiveryDiag2NowUs();
   const uint64_t completed = submission_fence_->GetCompletedValue();
   if (!fence_defer_queue_.Push(write, completed)) {
+    // l88 (KI-074): the caller stores the fence now; the read-back copies it
+    // covers go first with d3d12_readback_fenced_delivery.
+    if (REXCVAR_GET(d3d12_readback_fenced_delivery)) {
+      DeliverCompletedReadbacks(completed);
+    }
+    if (readback_pending_.OldestUndeliveredSubmission() <= write.submission) {
+      ++readback_fenced_counters_.fence_before_data;
+    }
     return false;
   }
   deferred_memory_writes_pending_ = true;
@@ -3346,9 +3364,22 @@ void D3D12CommandProcessor::FlushDeferredFenceWrites(uint64_t completed, bool wa
     deferred_memory_writes_pending_ = false;
     return;
   }
+  // l88 (KI-074): with d3d12_readback_fenced_delivery the completed read-back
+  // copies reach guest memory before any fence below is stored; in both arms
+  // a store while an older tracked copy is undelivered is counted.
+  uint64_t oldest_undelivered = UINT64_MAX;
+  if (fence_defer_queue_.head_submission() <= completed) {
+    if (REXCVAR_GET(d3d12_readback_fenced_delivery)) {
+      DeliverCompletedReadbacks(completed);
+    }
+    oldest_undelivered = readback_pending_.OldestUndeliveredSubmission();
+  }
   fence_defer_queue_.Flush(
       completed, frame_current_, LiveryDiag2NowUs(), waiting,
       [&](const DeferredFenceWrite& w, uint64_t frames, uint64_t us) {
+        if (oldest_undelivered <= w.submission) {
+          ++readback_fenced_counters_.fence_before_data;
+        }
         StoreDeferredGuestWrite(w.address, w.value);
         if (w.seq < kFenceDeferLines) {
           REXGPU_INFO(
@@ -3360,6 +3391,34 @@ void D3D12CommandProcessor::FlushDeferredFenceWrites(uint64_t completed, bool wa
         }
       });
   deferred_memory_writes_pending_ = !fence_defer_queue_.empty();
+}
+
+void D3D12CommandProcessor::DeliverCompletedReadbacks(uint64_t completed) {
+  // Every tracked copy has a submission above the completed value seen when
+  // it was tracked (recorded into the open submission, or an unfenced slot).
+  if (completed <= readback_fenced_completed_seen_) {
+    return;
+  }
+  readback_fenced_completed_seen_ = completed;
+  rex::perf::ScopedPerfRegion perf_memcpy(perf_split_active_,
+                                          rex::perf::PerfRegion::kReadbackMemcpy);
+  uint64_t start_ns = ReadbackNowNs();
+  uint64_t bytes = 0;
+  size_t delivered = readback_pending_.DeliverCompleted(
+      completed, LiveryDiag2NowUs(), [&](uint32_t base, const void* source, uint32_t length) {
+        uint8_t* destination = memory_->TranslatePhysical(base);
+        if (destination && source) {
+          std::memcpy(destination, source, length);
+          bytes += length;
+        }
+      });
+  if (delivered) {
+    readback_counters_.memcpy_ns += ReadbackNowNs() - start_ns;
+    readback_counters_.bytes_cpu_copied += bytes;
+    if (perf_split_active_) {
+      perf_split_active_->counters.readback_bytes += bytes;
+    }
+  }
 }
 
 void D3D12CommandProcessor::ServiceDeferredFenceWrites(bool waiting, bool may_submit) {
@@ -5063,6 +5122,25 @@ bool D3D12CommandProcessor::IssueCopy_ReadbackResolvePath() {
       plan_input.force_unless_miss = true;
     }
   }
+  // l88 (KI-074): when the every-4th copy may be due, the previous slot as
+  // the polled fence finds it (counters in both arms; with
+  // d3d12_readback_fenced_delivery an incomplete slot is not copied). The
+  // poll never submits or waits.
+  const bool fenced_delivery =
+      plan_input.mode == ReadbackPlanMode::kSome && REXCVAR_GET(d3d12_readback_fenced_delivery);
+  plan_input.fenced_cadence = fenced_delivery;
+  if (plan_input.mode == ReadbackPlanMode::kSome &&
+      rb.resolves_since_copy + 1 >= kReadbackSlotsSomeInterval) {
+    uint32_t previous_index = 1 - rb.current_index;
+    uint64_t previous_submission = rb.submission_written[previous_index];
+    uint64_t completed = submission_completed_;
+    if (previous_submission > completed && submission_fence_) {
+      uint64_t polled = submission_fence_->GetCompletedValue();
+      completed = polled > completed ? polled : completed;
+    }
+    plan_input.previous_polled = ClassifyReadbackPreviousSlot(rb.slot_elided[previous_index],
+                                                              previous_submission, completed);
+  }
   ReadbackSlotState slot_state;
   slot_state.current_index = rb.current_index;
   slot_state.resolves_since_copy = rb.resolves_since_copy;
@@ -5070,6 +5148,14 @@ bool D3D12CommandProcessor::IssueCopy_ReadbackResolvePath() {
   slot_state.slot_elided[1] = rb.slot_elided[1];
   const ReadbackPlan plan = PlanReadbackResolve(slot_state, plan_input);
   readback_counters_.CountPlan(plan, written_length);
+  if (plan.cadence) {
+    const D3D12RenderTargetCache::LastResolveDiagInfo& info =
+        render_target_cache_->last_resolve_diag_info();
+    readback_fenced_counters_.CountCadence(
+        plan, written_length,
+        ClassifyReadbackFamily(info.copy_src_select < xenos::kMaxColorRenderTargets,
+                               info.copy_dest_format));
+  }
   // Counts a resolve that leaves before the guest copy step.
   struct AbortCounter {
     ReadbackCounters* counters;
@@ -5086,7 +5172,12 @@ bool D3D12CommandProcessor::IssueCopy_ReadbackResolvePath() {
   // M11-007c: slot write_index is about to be reallocated or rewritten; a
   // pending copy in it can no longer be delivered by an ensure call.
   readback_pending_.SetFrame(frame_current_);
-  readback_pending_.BeginResolve(resolve_key, write_index);
+  // l88, fenced: an elided resolve that keeps its slot buffer leaves the slot
+  // untouched, so a pending copy in it (a deferred cadence copy awaiting its
+  // fence) stays deliverable.
+  if (!fenced_delivery || plan.record_gpu || size > rb.sizes[write_index]) {
+    readback_pending_.BeginResolve(resolve_key, write_index);
+  }
 
   if (size > rb.sizes[write_index]) {
     const ui::d3d12::D3D12Provider& provider = GetD3D12Provider();
@@ -5373,6 +5464,14 @@ bool D3D12CommandProcessor::IssueCopy_ReadbackResolvePath() {
   if (plan.steady_fast_skipped) {
     ++readback_sync_minute_.steady_fast_skipped;
   }
+  if (plan.cadence_deferred) {
+    // l88: the previous slot's copy is delivered once its submission has
+    // completed (tracked here in case its resolve was exempt then).
+    readback_pending_.TrackCompletion(resolve_key, LiveryDiag2NowUs());
+  }
+  // l88, fenced: a complete cadence copy that DeliverCompleted (or an ensure
+  // call) already put into guest memory is not copied again.
+  bool cadence_already = false;
   if (readback_mode == ReadbackResolveMode::kSome) {
     rb.resolves_since_copy = plan.next_resolves_since_copy;
   }
@@ -5407,23 +5506,36 @@ bool D3D12CommandProcessor::IssueCopy_ReadbackResolvePath() {
         rex::perf::ScopedPerfRegion perf_memcpy(perf_split_active_,
                                                 rex::perf::PerfRegion::kReadbackMemcpy);
         uint64_t memcpy_start_ns = ReadbackNowNs();
-        // M11-007c: under the pending table lock (serialised with ensure
-        // calls); marks a pending copy in read_index delivered.
-        readback_pending_.DeliverByCommandProcessor(resolve_key, read_index, [&]() {
+        auto guest_copy = [&]() {
           std::memcpy(destination, static_cast<uint8_t*>(rb.mapped_data[read_index]),
                       written_length);
-        });
+        };
+        if (fenced_delivery && plan.cadence) {
+          cadence_already =
+              !readback_pending_.DeliverSlotIfPending(resolve_key, read_index, guest_copy);
+        } else {
+          // M11-007c: under the pending table lock (serialised with ensure
+          // calls); marks a pending copy in read_index delivered.
+          readback_pending_.DeliverByCommandProcessor(resolve_key, read_index, guest_copy);
+        }
         readback_counters_.memcpy_ns += ReadbackNowNs() - memcpy_start_ns;
       }
-      readback_counters_.bytes_cpu_copied += written_length;
-      if (perf_split_active_) {
-        perf_split_active_->counters.readback_bytes += written_length;
-      }
-      perf_outcome.copied = true;
-      diag.copied = true;
-      if (plan.steady_fast_copy) {
-        ++readback_sync_minute_.steady_fast_copies;
-        readback_sync_minute_.steady_fast_bytes += written_length;
+      if (cadence_already) {
+        ++readback_fenced_counters_.cad_already;
+      } else {
+        readback_counters_.bytes_cpu_copied += written_length;
+        if (perf_split_active_) {
+          perf_split_active_->counters.readback_bytes += written_length;
+        }
+        perf_outcome.copied = true;
+        diag.copied = true;
+        if (plan.steady_fast_copy) {
+          ++readback_sync_minute_.steady_fast_copies;
+          readback_sync_minute_.steady_fast_bytes += written_length;
+        }
+        if (plan.cadence && plan.cadence_previous == ReadbackPreviousSlot::kUnfenced) {
+          ++readback_fenced_counters_.cad_unfenced_served;
+        }
       }
     } else {
       diag.reason = "no_destination";
@@ -5432,7 +5544,7 @@ bool D3D12CommandProcessor::IssueCopy_ReadbackResolvePath() {
 
   if (perf_outcome.copied) {
     ++readback_counters_.copies_now;
-  } else if (!should_copy) {
+  } else if (!should_copy || cadence_already) {
     ++readback_counters_.copies_deferred;
   } else {
     ++readback_counters_.copies_skipped;
@@ -5455,6 +5567,11 @@ bool D3D12CommandProcessor::IssueCopy_ReadbackResolvePath() {
                                  plan.record_gpu && rb.mapped_data[write_index] != nullptr,
                                  write_index, submission_current_, rb.mapped_data[write_index],
                                  perf_outcome.copied && read_index == write_index);
+    // l88 (KI-074): a recorded copy of a non-exempt key that stays pending
+    // enters the completion FIFO (fence_before_data; fenced delivery).
+    if (plan.record_gpu && !key_info.exempt) {
+      readback_pending_.TrackCompletion(resolve_key, LiveryDiag2NowUs());
+    }
   }
   rb.current_index = 1 - rb.current_index;
   return true;
@@ -5517,6 +5634,11 @@ void D3D12CommandProcessor::CheckSubmissionFence(uint64_t await_submission) {
   }
   if (submission_completed_ < await_submission) {
     REXGPU_ERROR("Failed to await a submission completion Direct3D 12 fence");
+  }
+  // l88 (KI-074): completed read-back copies reach guest memory at every
+  // fence observation (no wait added).
+  if (REXCVAR_GET(d3d12_readback_fenced_delivery)) {
+    DeliverCompletedReadbacks(submission_completed_);
   }
   // M11-007e: after any (synchronous) fence observation, store the deferred
   // fence writes that are due.
@@ -5942,9 +6064,15 @@ bool D3D12CommandProcessor::EndSubmission(bool is_swap) {
     if (submission_fence_) {
       const uint64_t completed = submission_fence_->GetCompletedValue();
       frame_end_submissions_.Push(submission_current_ - 1);
+      const uint64_t frames_in_flight = frame_end_submissions_.InFlight(completed);
       submission_stats_.lead.Sample(SubmissionsInFlight(submission_current_, completed),
-                                    frame_end_submissions_.InFlight(completed));
+                                    frames_in_flight);
+      // l88: frame ends with the CP two or more frames ahead.
+      readback_fenced_counters_.lead2_frames += frames_in_flight >= 2 ? 1 : 0;
     }
+    // l88: drops the completion FIFO entries that are no longer live (also
+    // with d3d12_fence_write_deferred off, which never stores deferred fences).
+    readback_pending_.OldestUndeliveredSubmission();
     // KI-069 freeze watchdog: one completed frame.
     freeze_last_frame_ns_.store(rex::perf::CpScopeNowNs(), std::memory_order_relaxed);
     freeze_frames_.store(freeze_frames_.load(std::memory_order_relaxed) + 1,
@@ -6007,6 +6135,8 @@ bool D3D12CommandProcessor::EndSubmission(bool is_swap) {
         // M10-002 step 0: read-back counters of the minute (always on).
         REXGPU_INFO("{}", ReadbackCountersReport("minute", "minute"));
         readback_counters_ = {};
+        readback_fenced_counters_ = {};
+        readback_pending_.TakeCompletionStats();
         // l79: texture resource creation (placed heaps or committed), always on.
         if (texture_cache_) {
           REXGPU_INFO("MCLA_TEXHEAP v=1 kind=minute {}",
@@ -6355,7 +6485,11 @@ std::string D3D12CommandProcessor::ReadbackCountersReport(const char* kind, cons
              fence_defer_queue_.counters(), REXCVAR_GET(d3d12_fence_write_deferred),
              fence_defer_queue_.size(),
              uint32_t(std::max(REXCVAR_GET(d3d12_fence_defer_min_gap_us), int32_t(0)))) +
-         FormatSubmissionStatsFields(submission_stats_);
+         FormatSubmissionStatsFields(submission_stats_) +
+         // l88 (KI-074): cadence and completion delivery counters (always).
+         FormatReadbackFencedFields(
+             readback_fenced_counters_, readback_pending_.PeekCompletionStats(),
+             REXCVAR_GET(d3d12_readback_fenced_delivery), readback_pending_.completion_depth());
 }
 
 bool D3D12CommandProcessor::InitializePerformanceTelemetry() {

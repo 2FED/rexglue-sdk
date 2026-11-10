@@ -2,9 +2,11 @@
 #include <rex/graphics/readback_range.h>
 #include <rex/graphics/util/readback_pending.h>
 
+#include <algorithm>
 #include <cstdint>
 #include <cstring>
 #include <string>
+#include <utility>
 #include <vector>
 
 namespace rex::graphics::test {
@@ -247,6 +249,188 @@ TEST_CASE("Readback range bridge routes to the provider", "[graphics][readback-p
   rex::gpu::SetReadbackRangeProvider(nullptr);
   CHECK_FALSE(rex::gpu::ReadbackSyncQueryRange(0x2000, 8, &info));
   CHECK(fake.queries == 1);
+}
+
+// l88 (KI-074): the completion FIFO (d3d12_readback_fenced_delivery).
+namespace {
+struct CompletionRig {
+  ReadbackPendingTable table;
+  // Two keys, two slots each; slot bytes are the resolve id.
+  std::vector<uint8_t> slots[2][2];
+  std::vector<uint8_t> guest[2];
+  std::vector<std::pair<uint32_t, uint8_t>> deliveries;  // (key index, byte)
+  uint32_t length = 16;
+
+  CompletionRig() {
+    for (int k = 0; k < 2; ++k) {
+      guest[k].assign(length, 0);
+      for (int s = 0; s < 2; ++s) {
+        slots[k][s].assign(length, 0);
+      }
+    }
+  }
+  static uint32_t Base(int k) { return 0x1000 + 0x100 * uint32_t(k); }
+  uint64_t KeyOf(int k) const { return Key(Base(k), length); }
+  // A resolve of key k recording into `slot` in `submission` (stays pending).
+  void Record(int k, uint32_t slot, uint64_t submission, uint8_t id, bool exempt = false) {
+    table.BeginResolve(KeyOf(k), slot);
+    std::fill(slots[k][slot].begin(), slots[k][slot].end(), id);
+    table.EndResolve(KeyOf(k), Info(Base(k), length, exempt), true, slot, submission,
+                     slots[k][slot].data(), false);
+    if (!exempt) {
+      table.TrackCompletion(KeyOf(k), submission * 1000);
+    }
+  }
+  size_t Deliver(uint64_t completed) {
+    return table.DeliverCompleted(completed, completed * 1000 + 500,
+                                  [&](uint32_t base, const void* src, uint32_t len) {
+                                    int k = base == Base(0) ? 0 : 1;
+                                    REQUIRE(base == Base(k));
+                                    REQUIRE(len == length);
+                                    std::memcpy(guest[k].data(), src, len);
+                                    deliveries.push_back({uint32_t(k), guest[k][0]});
+                                  });
+  }
+};
+}  // namespace
+
+TEST_CASE("Readback completion FIFO delivers the completed prefix in order",
+          "[graphics][readback-pending][readback-fenced]") {
+  CompletionRig rig;
+  rig.table.SetFrame(10);
+  rig.Record(0, 0, 5, 0x51);
+  rig.Record(1, 0, 6, 0x61);
+  rig.Record(0, 1, 7, 0x71);  // supersedes key 0's copy in submission 5
+  CHECK(rig.table.completion_depth() == 3);
+  CHECK(rig.table.OldestUndeliveredSubmission() == 6);  // 5 is superseded
+  // Nothing has completed: nothing is delivered, nothing waits.
+  CHECK(rig.Deliver(4) == 0);
+  CHECK(rig.deliveries.empty());
+  CHECK(rig.Deliver(6) == 1);
+  REQUIRE(rig.deliveries.size() == 1);
+  CHECK(rig.deliveries[0] == std::make_pair(uint32_t(1), uint8_t(0x61)));
+  CHECK(rig.table.OldestUndeliveredSubmission() == 7);
+  rig.table.SetFrame(12);
+  CHECK(rig.Deliver(9) == 1);
+  REQUIRE(rig.deliveries.size() == 2);
+  CHECK(rig.deliveries[1] == std::make_pair(uint32_t(0), uint8_t(0x71)));
+  CHECK(rig.table.OldestUndeliveredSubmission() == UINT64_MAX);
+  CHECK(rig.table.completion_depth() == 0);
+  ReadbackCompletionStats s = rig.table.TakeCompletionStats();
+  CHECK(s.delivered == 2);
+  CHECK(s.bytes == 2 * rig.length);
+  CHECK(s.superseded == 1);
+  CHECK(s.dropped == 0);
+  CHECK(s.lat_frames_max == 2);
+  CHECK(s.lat_us_max == 9500 - 7000);
+  // The delivered copy is no longer pending for an ensure call.
+  ReadbackPendingRef ref;
+  CHECK_FALSE(rig.table.FindPending(CompletionRig::Base(0), 4, &ref));
+  CHECK(rig.table.TakeCompletionStats().delivered == 0);
+}
+
+TEST_CASE("Readback completion FIFO skips copies delivered by the command processor or an ensure",
+          "[graphics][readback-pending][readback-fenced]") {
+  CompletionRig rig;
+  rig.Record(0, 0, 5, 0x51);
+  rig.Record(1, 0, 5, 0x52);
+  // The cadence copy of key 0 (DeliverSlotIfPending) and an ensure on key 1.
+  int cp_copies = 0;
+  CHECK(rig.table.DeliverSlotIfPending(rig.KeyOf(0), 0, [&]() { ++cp_copies; }));
+  CHECK_FALSE(rig.table.DeliverSlotIfPending(rig.KeyOf(0), 0, [&]() { ++cp_copies; }));
+  CHECK(cp_copies == 1);
+  ReadbackPendingRef ref;
+  REQUIRE(rig.table.FindPending(CompletionRig::Base(1), 4, &ref));
+  CHECK(rig.table.DeliverPending(ref, [](uint32_t, const void*, uint32_t) {}) ==
+        ReadbackDeliverResult::kDelivered);
+  CHECK(rig.table.OldestUndeliveredSubmission() == UINT64_MAX);
+  CHECK(rig.Deliver(5) == 0);
+  CHECK(rig.deliveries.empty());
+  ReadbackCompletionStats s = rig.table.TakeCompletionStats();
+  CHECK(s.already == 2);
+  CHECK(s.delivered == 0);
+}
+
+TEST_CASE("Readback completion FIFO drops on BeginResolve, Erase and Clear",
+          "[graphics][readback-pending][readback-fenced]") {
+  CompletionRig rig;
+  rig.Record(0, 0, 5, 0x51);
+  rig.Record(1, 0, 5, 0x61);
+  // Key 0's slot 0 is rewritten (an elided resolve drops it too).
+  rig.table.BeginResolve(rig.KeyOf(0), 0);
+  // Key 1 is evicted.
+  rig.table.Erase(rig.KeyOf(1));
+  CHECK(rig.Deliver(5) == 0);
+  ReadbackCompletionStats s = rig.table.TakeCompletionStats();
+  CHECK(s.dropped == 2);
+  // A key evicted and created again restarts its generations: the old entry
+  // (same generation, older submission) never delivers the new copy early.
+  rig.Record(1, 0, 8, 0x81);  // generation 1, submission 8
+  rig.table.Erase(rig.KeyOf(1));
+  rig.Record(1, 0, 20, 0x91);  // generation 1 again, submission 20
+  CHECK(rig.Deliver(10) == 0);
+  CHECK(rig.deliveries.empty());
+  CHECK(rig.Deliver(20) == 1);
+  REQUIRE(rig.deliveries.size() == 1);
+  CHECK(rig.deliveries[0].second == 0x91);
+  // Clear empties the FIFO.
+  rig.Record(0, 1, 30, 0xA1);
+  CHECK(rig.table.completion_depth() == 1);
+  rig.table.Clear();
+  CHECK(rig.table.completion_depth() == 0);
+  CHECK(rig.Deliver(UINT64_MAX) == 0);
+}
+
+TEST_CASE("Readback completion FIFO tracking rules",
+          "[graphics][readback-pending][readback-fenced]") {
+  CompletionRig rig;
+  // No pending copy: nothing tracked.
+  CHECK_FALSE(rig.table.TrackCompletion(rig.KeyOf(0), 0));
+  // An exempt copy is not tracked by the resolve; tracking it later (its key
+  // deferred a cadence copy) inserts it in submission order, once.
+  rig.Record(0, 0, 5, 0x51, true);
+  rig.Record(1, 0, 9, 0x91);
+  CHECK(rig.table.completion_depth() == 1);
+  CHECK(rig.table.TrackCompletion(rig.KeyOf(0), 0));
+  CHECK(rig.table.TrackCompletion(rig.KeyOf(0), 0));
+  CHECK(rig.table.completion_depth() == 2);
+  CHECK(rig.table.OldestUndeliveredSubmission() == 5);
+  CHECK(rig.Deliver(5) == 1);
+  CHECK(rig.deliveries.back().second == 0x51);
+  CHECK(rig.table.OldestUndeliveredSubmission() == 9);
+  // A copy delivered by its own resolve (delivered_own) is never pending.
+  rig.table.BeginResolve(rig.KeyOf(0), 1);
+  rig.table.EndResolve(rig.KeyOf(0), Info(CompletionRig::Base(0), rig.length, false), true, 1, 12,
+                       rig.slots[0][1].data(), true);
+  CHECK_FALSE(rig.table.TrackCompletion(rig.KeyOf(0), 0));
+  // The cap removes the oldest entries.
+  ReadbackPendingTable big;
+  std::vector<uint8_t> data(4, 0);
+  for (uint32_t i = 0; i < kReadbackCompletionFifoMax + 10; ++i) {
+    uint64_t key = Key(0x10000 + i * 16, 4);
+    big.EndResolve(key, Info(0x10000 + i * 16, 4, false), true, 0, 100 + i, data.data(), false);
+    big.TrackCompletion(key, 0);
+  }
+  CHECK(big.completion_depth() == kReadbackCompletionFifoMax);
+  CHECK(big.PeekCompletionStats().overflow == 10);
+  CHECK(big.OldestUndeliveredSubmission() == 110);
+}
+
+TEST_CASE("Readback fenced fields format", "[graphics][readback-pending][readback-fenced]") {
+  ReadbackFencedCounters c;
+  c.cad_copies = 4;
+  c.cad_unfenced = 2;
+  c.fence_before_data = 3;
+  c.lead2_frames = 1;
+  ReadbackCompletionStats d;
+  d.delivered = 5;
+  d.lat_us_max = 2500;
+  std::string line = FormatReadbackFencedFields(c, d, true, 7);
+  CHECK(line.rfind(" fenced=1 cad_copies=4 cad_unfenced=2 ", 0) == 0);
+  CHECK(line.find(" done_delivered=5 ") != std::string::npos);
+  CHECK(line.find(" done_lat_ms_max=2.500 ") != std::string::npos);
+  CHECK(line.find(" done_fifo=7 fence_before_data=3 lead2_frames=1") != std::string::npos);
+  CHECK(FormatReadbackFencedFields({}, {}, false, 0).rfind(" fenced=0 cad_copies=0 ", 0) == 0);
 }
 
 }  // namespace rex::graphics::test
