@@ -641,6 +641,12 @@ class D3D12CommandProcessor : public CommandProcessor {
   // read-back slot buffer releases, of the current minute.
   FrameLeadLimitStats frame_lead_limit_stats_;
   ReadbackReleaseStats readback_release_stats_;
+  // l91 (KI-074): d3d12_frame_lead_strict waits of the current minute, the
+  // adaptive hold, and the frame-end gauge of the last closed frame (frames in
+  // flight, the closed frame included; the adaptive trigger).
+  FrameLeadStrictStats frame_lead_strict_stats_;
+  FrameLeadAdaptiveState frame_lead_adaptive_;
+  uint64_t last_frame_end_gauge_ = 0;
 
   bool submission_open_ = false;
   // Values of submission_fence_.

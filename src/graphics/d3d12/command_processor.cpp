@@ -221,6 +221,17 @@ REXCVAR_DEFINE_INT32(d3d12_frame_lead_limit, 0, "GPU/D3D12",
     .range(0, 2)
     .lifecycle(rex::cvar::Lifecycle::kHotReload);
 
+REXCVAR_DEFINE_INT32(d3d12_frame_lead_strict, 0, "GPU/D3D12",
+                     "M11 l91 (KI-074): 1 (strict): when opening guest frame F, wait (fence "
+                     "only, at most 100 ms, then it opens anyway) for the closing submission of "
+                     "frame F-1, so at most one frame is on the GPU when a frame ends and no "
+                     "guest fence is stored 2+ frames late. 2 (adaptive): the same wait only "
+                     "while armed by an imminent lead of 2 (the last frame-end gauge read 2, or "
+                     "a queued guest fence is already 2 frames old). 0: off. Independent of "
+                     "d3d12_frame_lead_limit (strict implies limit 1)")
+    .range(0, 2)
+    .lifecycle(rex::cvar::Lifecycle::kHotReload);
+
 REXCVAR_DEFINE_BOOL(d3d12_readback_deferred_release, false, "GPU/D3D12",
                     "M11 l90 (KI-074): read-back slot buffers released by slot growth or "
                     "eviction are released once the current submission has completed "
@@ -5824,6 +5835,54 @@ bool D3D12CommandProcessor::BeginSubmission(bool is_guest_command) {
     }
   }
 
+  // l91 (KI-074, d3d12_frame_lead_strict): strict = frame F also awaits the
+  // closing submission of frame F-1 (fence only, bounded; on a timeout the
+  // frame opens as without it). Submissions complete in order, so after that
+  // wait no earlier frame is on the GPU while F is recorded and at F's end the
+  // frame-end gauge reads at most 1 (F itself); every guest fence of F-1 waits
+  // for a submission no later than F-1's closing one and is stored by the
+  // CheckSubmissionFence below with frame_current_ = F, at most 1 frame late.
+  // Adaptive = the same wait only while armed by an imminent lead of 2
+  // (FrameLeadAdaptiveTrigger: the last frame-end gauge, the deferred fence
+  // queue head). Never reached with the device removed (returned above).
+  if (is_opening_frame) {
+    const FrameLeadStrictMode strict_mode =
+        FrameLeadStrictModeFromCvar(REXCVAR_GET(d3d12_frame_lead_strict));
+    if (strict_mode != FrameLeadStrictMode::kAdaptive) {
+      frame_lead_adaptive_ = {};
+    }
+    const uint64_t strict_await_frame = FrameLeadStrictAwaitFrame(frame_current_, strict_mode);
+    if (strict_await_frame && submission_fence_) {
+      const uint64_t strict_await_submission =
+          closed_frame_submissions_[strict_await_frame % kQueueFrames];
+      // Polled only when the last observed value does not already show it.
+      const bool strict_target_incomplete =
+          strict_await_submission > submission_completed_ &&
+          submission_fence_->GetCompletedValue() < strict_await_submission;
+      bool strict_wait = strict_target_incomplete;
+      if (strict_mode == FrameLeadStrictMode::kAdaptive) {
+        const bool fence_head_pending = !fence_defer_queue_.empty();
+        const bool trigger =
+            FrameLeadAdaptiveTrigger(frame_current_, last_frame_end_gauge_, fence_head_pending,
+                                     fence_head_pending ? fence_defer_queue_.head().frame : 0);
+        frame_lead_strict_stats_.triggers += trigger ? 1 : 0;
+        strict_wait = frame_lead_adaptive_.Decide(trigger, strict_target_incomplete);
+        frame_lead_strict_stats_.skips += (strict_target_incomplete && !strict_wait) ? 1 : 0;
+      }
+      if (strict_wait) {
+        uint64_t strict_wait_us = 0;
+        bool reached;
+        {
+          rex::perf::ScopedPerfRegion perf_fence(perf_split_active_,
+                                                 rex::perf::PerfRegion::kFenceWait);
+          reached = AwaitReadbackSubmissionBounded(strict_await_submission,
+                                                   kFrameLeadLimitWaitTimeoutMs, strict_wait_us);
+        }
+        frame_lead_strict_stats_.NoteWait(strict_wait_us, reached);
+      }
+    }
+  }
+
   // Check the fence - needed for all kinds of submissions (to reclaim transient
   // resources early) and specifically for frames (not to queue too many), and
   // await the availability of the current frame.
@@ -6116,6 +6175,8 @@ bool D3D12CommandProcessor::EndSubmission(bool is_swap) {
                                     frames_in_flight);
       // l88: frame ends with the CP two or more frames ahead.
       readback_fenced_counters_.lead2_frames += frames_in_flight >= 2 ? 1 : 0;
+      // l91: the adaptive d3d12_frame_lead_strict trigger of the next open.
+      last_frame_end_gauge_ = frames_in_flight;
     }
     // l88: drops the completion FIFO entries that are no longer live (also
     // with d3d12_fence_write_deferred off, which never stores deferred fences).
@@ -6193,6 +6254,7 @@ bool D3D12CommandProcessor::EndSubmission(bool is_swap) {
         submission_stats_ = {};
         frame_lead_limit_stats_ = {};
         readback_release_stats_ = {};
+        frame_lead_strict_stats_ = {};
         // M10 watch census (memory_watch_census).
         if (shared_memory_) {
           const std::string watch =
@@ -6542,7 +6604,11 @@ std::string D3D12CommandProcessor::ReadbackCountersReport(const char* kind, cons
          // l90 (KI-074): frame lead limit and read-back slot releases (always).
          FormatFrameLeadLimitFields(frame_lead_limit_stats_, REXCVAR_GET(d3d12_frame_lead_limit),
                                     readback_release_stats_,
-                                    REXCVAR_GET(d3d12_readback_deferred_release));
+                                    REXCVAR_GET(d3d12_readback_deferred_release)) +
+         // l91 (KI-074): strict / adaptive frame lead bound (always).
+         FormatFrameLeadStrictFields(
+             frame_lead_strict_stats_,
+             FrameLeadStrictModeFromCvar(REXCVAR_GET(d3d12_frame_lead_strict)));
 }
 
 bool D3D12CommandProcessor::InitializePerformanceTelemetry() {

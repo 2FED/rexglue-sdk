@@ -128,4 +128,131 @@ inline std::string FormatFrameLeadLimitFields(const FrameLeadLimitStats& s, int3
       r.inflight, r.deferred, r.deferred_inflight);
 }
 
+// l91 (M11 KI-074): d3d12_frame_lead_strict, the strict lead bound.
+//
+// The l90 all-runs table (docs/evidence/M11-l90-ab-invalid-and-all-runs-
+// 20261111.md) separates the flicker runs from the clean runs by the frame-end
+// gauge reaching 2 (lead2_frames > 0) and guest fences stored 2+ frames late
+// (fence_late_f2p > 0); limit 1 above bounds only the open lead and leaves the
+// frame-end gauge at 2 when the GPU is the bottleneck.
+//
+// Strict (mode 1): frame F waits at its open for the closing submission of
+// frame F-1 (fence only, at most kFrameLeadLimitWaitTimeoutMs, never with the
+// device removed). Why this bounds the frame-end gauge to 1: submissions
+// complete in order, so once the closing submission of F-1 has completed every
+// earlier frame has too; F is recorded after that, so when F ends the only
+// frame whose closing submission can still be on the GPU is F itself. And why
+// no guest fence is stored 2+ frames late: a fence parsed in frame p waits for
+// a submission no later than the closing submission of p (the open one, or the
+// last ended one); the open of p+1 waits for exactly that submission and the
+// CheckSubmissionFence that follows flushes the queue with frame_current_ =
+// p+1, i.e. at most 1 frame late. Both hold for every open whose wait did not
+// time out.
+//
+// Adaptive (mode 2): the same wait, but only while "armed". It is armed (for
+// kFrameLeadAdaptiveHoldFrames opens) when lead 2 is imminent by the existing
+// state: the frame-end gauge of F-1 read 2 or more, or the head of the
+// deferred guest fence queue was parsed at frame F-2 or earlier and has not
+// been stored (it is stored 2+ frames late whatever happens now). While armed
+// an open waits when F-1 is not complete; every armed open at which F-1 had
+// already completed (the GPU kept up without the wait) uses up one frame of
+// the hold. Reactive: the frame that shows lead 2 has already happened, so
+// adaptive allows about one gauge-2 frame per arming; it saves waits only
+// when the GPU has slack (in a steadily GPU-bound scene it waits like strict).
+enum class FrameLeadStrictMode : int32_t {
+  kOff = 0,
+  kStrict = 1,
+  kAdaptive = 2,
+};
+
+inline FrameLeadStrictMode FrameLeadStrictModeFromCvar(int32_t value) {
+  if (value == 1) {
+    return FrameLeadStrictMode::kStrict;
+  }
+  if (value == 2) {
+    return FrameLeadStrictMode::kAdaptive;
+  }
+  return FrameLeadStrictMode::kOff;
+}
+
+// Opens of an armed hold that found F-1 already complete before adaptive
+// stops waiting.
+inline constexpr uint32_t kFrameLeadAdaptiveHoldFrames = 30;
+
+// The guest frame whose closing submission frame `frame_opening` awaits in
+// the strict and adaptive modes (F-1), or 0: off, or no earlier frame yet
+// (guest frames start at 1). Pure; F-1 is always inside the ring of closing
+// submissions (queue_frames >= 2).
+inline uint64_t FrameLeadStrictAwaitFrame(uint64_t frame_opening, FrameLeadStrictMode mode) {
+  if (mode == FrameLeadStrictMode::kOff || frame_opening < 2) {
+    return 0;
+  }
+  return frame_opening - 1;
+}
+
+// Adaptive trigger: lead 2 is imminent. prev_frame_end_gauge: the frame-end
+// gauge (frames in flight, the closed frame included) sampled when F-1 ended.
+// fence_head_pending / fence_head_frame: the deferred fence queue is not empty
+// and its head (the oldest unstored write) was parsed in that frame.
+inline bool FrameLeadAdaptiveTrigger(uint64_t frame_opening, uint64_t prev_frame_end_gauge,
+                                     bool fence_head_pending, uint64_t fence_head_frame) {
+  if (prev_frame_end_gauge >= 2) {
+    return true;
+  }
+  return fence_head_pending && fence_head_frame + 2 <= frame_opening;
+}
+
+// The adaptive hold (one per command processor; reset when the mode is not
+// adaptive). Decide returns whether this open waits for F-1.
+struct FrameLeadAdaptiveState {
+  uint32_t hold = 0;
+
+  // trigger: FrameLeadAdaptiveTrigger. target_incomplete: the closing
+  // submission of F-1 has not completed (as polled at this open).
+  bool Decide(bool trigger, bool target_incomplete) {
+    if (trigger) {
+      hold = kFrameLeadAdaptiveHoldFrames;
+    }
+    if (!hold) {
+      return false;
+    }
+    if (!target_incomplete) {
+      --hold;
+      return false;
+    }
+    return true;
+  }
+};
+
+// Counters of the minute (MCLA_READBACK v=1 minute and mark lines, after the
+// l90 fields).
+struct FrameLeadStrictStats {
+  // Opens that actually blocked on the strict / adaptive wait.
+  uint64_t waits = 0;
+  uint64_t wait_us_total = 0;
+  uint64_t wait_us_max = 0;
+  uint64_t timeouts = 0;
+  // Adaptive only: opens at which the trigger fired, and opens with F-1 not
+  // complete that did not wait (not armed).
+  uint64_t triggers = 0;
+  uint64_t skips = 0;
+
+  void NoteWait(uint64_t elapsed_us, bool reached) {
+    ++waits;
+    wait_us_total += elapsed_us;
+    wait_us_max = std::max(wait_us_max, elapsed_us);
+    timeouts += reached ? 0 : 1;
+  }
+};
+
+inline std::string FormatFrameLeadStrictFields(const FrameLeadStrictStats& s,
+                                               FrameLeadStrictMode mode) {
+  return fmt::format(
+      " lead_strict={} lead_strict_waits={} lead_strict_wait_ms_total={:.3f} "
+      "lead_strict_wait_ms_max={:.3f} lead_strict_timeouts={} lead_adaptive_triggers={} "
+      "lead_adaptive_skips={}",
+      int32_t(mode), s.waits, double(s.wait_us_total) / 1000.0, double(s.wait_us_max) / 1000.0,
+      s.timeouts, s.triggers, s.skips);
+}
+
 }  // namespace rex::graphics
