@@ -49,6 +49,7 @@
 #include <rex/graphics/util/readback_pending.h>
 #include <rex/graphics/util/readback_slots.h>
 #include <rex/graphics/util/readback_sync.h>
+#include <rex/graphics/util/frame_lead_limit.h>
 #include <rex/graphics/util/submission_stats.h>
 #include <rex/graphics/xenos.h>
 #include <rex/perf/perf_split.h>
@@ -537,6 +538,9 @@ class D3D12CommandProcessor : public CommandProcessor {
     uint32_t sizes[2] = {0, 0};
     void* mapped_data[2] = {nullptr, nullptr};
     uint64_t submission_written[2] = {0, 0};
+    // l90: the submission of the last GPU copy recorded into the slot buffer
+    // (not cleared by an elided resolve, unlike submission_written).
+    uint64_t submission_last_gpu[2] = {0, 0};
     uint32_t written_size[2] = {0, 0};
     uint32_t current_index = 0;
     uint64_t last_used_frame = 0;
@@ -566,6 +570,10 @@ class D3D12CommandProcessor : public CommandProcessor {
   // instead of whatever the first resolve of that address contained.
   static constexpr uint32_t kReadbackSomeRefreshInterval = 4;
   void EvictOldReadbackBuffers(std::unordered_map<uint64_t, ReadbackBuffer>& buffer_map);
+  // l90: releases (after unmapping) the buffer of slot `index`, immediately or
+  // with d3d12_readback_deferred_release through resources_for_deletion_;
+  // counted in readback_release_stats_. Clears the slot's buffer and mapping.
+  void ReleaseReadbackSlotBuffer(ReadbackBuffer& readback, uint32_t index);
   static constexpr uint32_t kReadbackBufferSizeIncrement = 16 * 1024 * 1024;
   static constexpr size_t kMaxReadbackBuffers = 256;
   static constexpr uint64_t kReadbackBufferEvictionAgeFrames = 60;
@@ -629,6 +637,10 @@ class D3D12CommandProcessor : public CommandProcessor {
   SubmissionEndReason submission_end_reason_ = SubmissionEndReason::kOther;
   FrameEndSubmissionRing<kCpLeadFrameRing> frame_end_submissions_;
   uint64_t submission_begin_us_ = 0;
+  // l90 (KI-074): d3d12_frame_lead_limit waits and the open lead, and the
+  // read-back slot buffer releases, of the current minute.
+  FrameLeadLimitStats frame_lead_limit_stats_;
+  ReadbackReleaseStats readback_release_stats_;
 
   bool submission_open_ = false;
   // Values of submission_fence_.

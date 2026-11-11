@@ -212,6 +212,22 @@ REXCVAR_DEFINE_BOOL(d3d12_readback_fenced_delivery, false, "GPU/D3D12",
                     "stored. Never waits or submits")
     .lifecycle(rex::cvar::Lifecycle::kHotReload);
 
+REXCVAR_DEFINE_INT32(d3d12_frame_lead_limit, 0, "GPU/D3D12",
+                     "M11 l90 (KI-074): when opening a guest frame, at most this many earlier "
+                     "frames may still be on the GPU: frame F also waits (fence only, at most "
+                     "100 ms, then it opens anyway) for the closing submission of frame F-1-N. "
+                     "1: frame F waits for frame F-2. 0 or 2: off (frames wait only for frame "
+                     "F-3, the queue depth)")
+    .range(0, 2)
+    .lifecycle(rex::cvar::Lifecycle::kHotReload);
+
+REXCVAR_DEFINE_BOOL(d3d12_readback_deferred_release, false, "GPU/D3D12",
+                    "M11 l90 (KI-074): read-back slot buffers released by slot growth or "
+                    "eviction are released once the current submission has completed "
+                    "(deferred deletion) instead of immediately, while the GPU may still be "
+                    "copying into them")
+    .lifecycle(rex::cvar::Lifecycle::kHotReload);
+
 REXCVAR_DEFINE_BOOL(d3d12_readback_gpu_timing, true, "GPU/D3D12",
                     "M10-002 step 0: GPU timestamps around every recorded read-back block, "
                     "summed into gpu_readback_ms of the MCLA_READBACK v=1 lines")
@@ -4807,6 +4823,7 @@ bool D3D12CommandProcessor::IssueDraw_MemexportReadbackFastPath(uint32_t total_s
     readback.mapped_data[index] = mapped_data;
     readback.sizes[index] = size;
     readback.submission_written[index] = 0;
+    readback.submission_last_gpu[index] = 0;
     readback.written_size[index] = 0;
     return true;
   };
@@ -4829,6 +4846,7 @@ bool D3D12CommandProcessor::IssueDraw_MemexportReadbackFastPath(uint32_t total_s
     readback_offset += memexport_range.size_bytes;
   }
   readback.submission_written[write_index] = submission_current_;
+  readback.submission_last_gpu[write_index] = submission_current_;
   readback.written_size[write_index] = total_size;
 
   CheckSubmissionFence(0);
@@ -5192,17 +5210,13 @@ bool D3D12CommandProcessor::IssueCopy_ReadbackResolvePath() {
       diag.reason = "readback_buffer_create";
       return true;
     }
-    if (rb.buffers[write_index]) {
-      if (rb.mapped_data[write_index]) {
-        rb.buffers[write_index]->Unmap(0, nullptr);
-        rb.mapped_data[write_index] = nullptr;
-      }
-      rb.buffers[write_index]->Release();
-    }
+    // l90: the old buffer may still be a copy destination on the GPU.
+    ReleaseReadbackSlotBuffer(rb, write_index);
     rb.buffers[write_index] = buffer;
     rb.sizes[write_index] = size;
     // The new buffer holds no recorded copy yet.
     rb.submission_written[write_index] = 0;
+    rb.submission_last_gpu[write_index] = 0;
     rb.written_size[write_index] = 0;
     diag.slot_created = true;
     D3D12_RANGE read_range = {0, size};
@@ -5371,6 +5385,9 @@ bool D3D12CommandProcessor::IssueCopy_ReadbackResolvePath() {
   // the true state of the slots.
   rb.submission_written[write_index] = plan.record_gpu ? submission_current_ : 0;
   rb.written_size[write_index] = plan.record_gpu ? written_length : 0;
+  if (plan.record_gpu) {
+    rb.submission_last_gpu[write_index] = submission_current_;
+  }
 
   perf_readback_gpu.End();
   // The plan's read slot: the own slot for full, a miss (previous slot
@@ -5782,11 +5799,41 @@ bool D3D12CommandProcessor::BeginSubmission(bool is_guest_command) {
     return false;
   }
 
+  // l90 (KI-074, d3d12_frame_lead_limit): also await the closing submission of
+  // frame F-1-N (fence only, bounded; on a timeout the frame opens as without
+  // the limit). The CheckSubmissionFence below then observes the fence, flushes
+  // the due deferred fence writes and reclaims, as after its own wait.
+  if (is_opening_frame) {
+    const uint64_t lead_await_frame = FrameLeadLimitAwaitFrame(
+        frame_current_, REXCVAR_GET(d3d12_frame_lead_limit), uint64_t(kQueueFrames));
+    if (lead_await_frame && frame_current_ - lead_await_frame < kQueueFrames) {
+      const uint64_t lead_await_submission =
+          closed_frame_submissions_[lead_await_frame % kQueueFrames];
+      if (lead_await_submission > submission_completed_ && submission_fence_ &&
+          submission_fence_->GetCompletedValue() < lead_await_submission) {
+        uint64_t lead_wait_us = 0;
+        bool reached;
+        {
+          rex::perf::ScopedPerfRegion perf_fence(perf_split_active_,
+                                                 rex::perf::PerfRegion::kFenceWait);
+          reached = AwaitReadbackSubmissionBounded(lead_await_submission,
+                                                   kFrameLeadLimitWaitTimeoutMs, lead_wait_us);
+        }
+        frame_lead_limit_stats_.NoteWait(lead_wait_us, reached);
+      }
+    }
+  }
+
   // Check the fence - needed for all kinds of submissions (to reclaim transient
   // resources early) and specifically for frames (not to queue too many), and
   // await the availability of the current frame.
   CheckSubmissionFence(is_opening_frame ? closed_frame_submissions_[frame_current_ % kQueueFrames]
                                         : 0);
+  if (is_opening_frame) {
+    // l90: earlier frames still on the GPU while this frame is recorded (as
+    // CheckSubmissionFence just observed the fence; no extra poll).
+    frame_lead_limit_stats_.NoteOpen(frame_end_submissions_.InFlight(submission_completed_));
+  }
   // TODO(Triang3l): If failed to await (completed submission < awaited frame
   // submission), do something like dropping the draw command that wanted to
   // open the frame.
@@ -6144,6 +6191,8 @@ bool D3D12CommandProcessor::EndSubmission(bool is_swap) {
         }
         fence_defer_queue_.TakeCounters();
         submission_stats_ = {};
+        frame_lead_limit_stats_ = {};
+        readback_release_stats_ = {};
         // M10 watch census (memory_watch_census).
         if (shared_memory_) {
           const std::string watch =
@@ -6489,7 +6538,11 @@ std::string D3D12CommandProcessor::ReadbackCountersReport(const char* kind, cons
          // l88 (KI-074): cadence and completion delivery counters (always).
          FormatReadbackFencedFields(
              readback_fenced_counters_, readback_pending_.PeekCompletionStats(),
-             REXCVAR_GET(d3d12_readback_fenced_delivery), readback_pending_.completion_depth());
+             REXCVAR_GET(d3d12_readback_fenced_delivery), readback_pending_.completion_depth()) +
+         // l90 (KI-074): frame lead limit and read-back slot releases (always).
+         FormatFrameLeadLimitFields(frame_lead_limit_stats_, REXCVAR_GET(d3d12_frame_lead_limit),
+                                    readback_release_stats_,
+                                    REXCVAR_GET(d3d12_readback_deferred_release));
 }
 
 bool D3D12CommandProcessor::InitializePerformanceTelemetry() {
@@ -7867,20 +7920,41 @@ void D3D12CommandProcessor::EvictOldReadbackBuffers(
       readback_pending_.Erase(it->first);
     }
     for (uint32_t i = 0; i < 2; ++i) {
-      if (readback.buffers[i]) {
-        if (readback.mapped_data[i]) {
-          readback.buffers[i]->Unmap(0, nullptr);
-        }
-        readback.buffers[i]->Release();
-      }
-      readback.buffers[i] = nullptr;
-      readback.mapped_data[i] = nullptr;
+      // l90: with more than kMaxReadbackBuffers keys a recently used slot
+      // buffer may still be a copy destination on the GPU.
+      ReleaseReadbackSlotBuffer(readback, i);
       readback.sizes[i] = 0;
       readback.submission_written[i] = 0;
+      readback.submission_last_gpu[i] = 0;
       readback.written_size[i] = 0;
     }
     it = buffer_map.erase(it);
   }
+}
+
+void D3D12CommandProcessor::ReleaseReadbackSlotBuffer(ReadbackBuffer& readback, uint32_t index) {
+  ID3D12Resource* buffer = readback.buffers[index];
+  if (buffer) {
+    if (readback.mapped_data[index]) {
+      buffer->Unmap(0, nullptr);
+    }
+    uint64_t completed = submission_completed_;
+    const uint64_t last_gpu = readback.submission_last_gpu[index];
+    if (last_gpu > completed && submission_fence_) {
+      // Releases are rare (slot growth, eviction): poll for the counter.
+      completed = std::max(completed, submission_fence_->GetCompletedValue());
+    }
+    const ReadbackReleaseDecision decision = PlanReadbackBufferRelease(
+        last_gpu, completed, REXCVAR_GET(d3d12_readback_deferred_release));
+    readback_release_stats_.Note(decision);
+    if (decision.deferred) {
+      resources_for_deletion_.emplace_back(GetCurrentSubmission(), buffer);
+    } else {
+      buffer->Release();
+    }
+  }
+  readback.buffers[index] = nullptr;
+  readback.mapped_data[index] = nullptr;
 }
 
 ID3D12Resource* D3D12CommandProcessor::RequestReadbackBuffer(uint32_t size) {
