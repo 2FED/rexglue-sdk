@@ -18,6 +18,7 @@
 #include <utility>
 #include <vector>
 
+#include <rex/memory/read_watch.h>
 #include <rex/memory/utils.h>
 #include <rex/ppc/context.h>  // PPCFunc type (minimal header)
 #include <rex/system/mmio_handler.h>
@@ -306,6 +307,19 @@ class PhysicalHeap : public BaseHeap {
 
   uint32_t GetPhysicalAddress(uint32_t address) const;
 
+  // l92 (M11 KI-074) read watch (Memory::ReadWatchDeliver): the host system
+  // pages of this alias that hold [physical_address, physical_address +
+  // length), and a page's canonical host protection: read-only while the page
+  // is write-watched, else the guest protection (no access when not
+  // committed). Caller holds the global critical region.
+  void ReadWatchSystemPages(uint32_t physical_address, uint32_t length,
+                            std::vector<uint32_t>& out) const;
+  rex::memory::PageAccess ReadWatchCanonicalAccess(uint32_t system_page) const;
+  uint8_t* ReadWatchSystemPageHost(uint32_t system_page) const {
+    return membase_ + heap_base_ + size_t(system_page) * system_page_size_;
+  }
+  uint32_t system_page_size() const { return system_page_size_; }
+
  protected:
   VirtualHeap* parent_heap_;
 
@@ -547,6 +561,56 @@ class Memory {
   // Returns false if guest_address is outside every registered module range.
   bool SetFunction(uint32_t guest_address, PPCFunc* host_function);
   bool HasAnyFunctionTable() const;
+
+  //==========================================================================
+  // l92 (M11 KI-074): read watch of read-back deliveries (read_watch.h)
+  //==========================================================================
+  // After a delivery of `key` (bytes [physical_address, + length) written
+  // through the physical view): arms the key (its pages in the A0/C0/E0
+  // aliases become no access) unless it is still armed or `arm_allowed` is
+  // false. Any thread; takes the global critical region.
+  void ReadWatchDeliver(uint64_t key, uint32_t physical_address, uint32_t length, bool arm_allowed);
+  // Restores every armed page and forgets all keys (switch off).
+  void ReadWatchDisarmAll();
+  // The command processor clock recorded into hits.
+  void ReadWatchSetClock(uint64_t frame, uint64_t submission) {
+    read_watch_frame_.store(frame, std::memory_order_relaxed);
+    read_watch_submission_.store(submission, std::memory_order_relaxed);
+  }
+  bool ReadWatchActive() const { return read_watch_active_.load(std::memory_order_relaxed); }
+  // Moves the buffered hits into `out` (appends) and returns how many.
+  size_t ReadWatchTakeHits(std::vector<ReadWatchHit>& out);
+  ReadWatchCounters ReadWatchTakeCounters();
+  size_t ReadWatchArmedKeys();
+  // The recompiled guest function whose host code most closely precedes
+  // `host_address` (from the function table; built once on first use, never
+  // from the fault handler). False when the address is outside the
+  // recompiled code range of the table.
+  bool NearestGuestFunction(uint64_t host_address, uint32_t* guest_function, uint64_t* host_offset);
+
+ private:
+  // Fault side, under the global critical region: true when the fault hit an
+  // armed page (it is restored and the hit recorded).
+  bool ReadWatchHandleFault(void* host_address, bool is_write);
+  // Protects (arm) or releases (disarm) the pages of one entry in all three
+  // aliases. Caller holds the global critical region.
+  void ReadWatchArmEntry(ReadWatchEntry& entry);
+  void ReadWatchDisarmEntry(ReadWatchEntry& entry);
+  PhysicalHeap* ReadWatchAlias(uint32_t alias);
+
+  std::atomic<bool> read_watch_active_{false};
+  std::atomic<uint64_t> read_watch_frame_{0};
+  std::atomic<uint64_t> read_watch_submission_{0};
+  // Protected by global_critical_region_.
+  ReadWatchRegistry read_watch_registry_;
+  ReadWatchPageOwnership read_watch_pages_;
+  std::vector<ReadWatchHit> read_watch_hits_;
+  ReadWatchCounters read_watch_counters_;
+  std::mutex nearest_function_mutex_;
+  bool nearest_function_built_ = false;
+  std::vector<std::pair<uint64_t, uint32_t>> nearest_function_map_;
+  uint64_t nearest_function_host_min_ = 0;
+  uint64_t nearest_function_host_max_ = 0;
 
  private:
   int MapViews(uint8_t* mapping_base);

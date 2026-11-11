@@ -232,6 +232,29 @@ REXCVAR_DEFINE_INT32(d3d12_frame_lead_strict, 0, "GPU/D3D12",
     .range(0, 2)
     .lifecycle(rex::cvar::Lifecycle::kHotReload);
 
+REXCVAR_DEFINE_BOOL(d3d12_readback_read_watch, false, "GPU/D3D12",
+                    "M11 l92 (KI-074 probe): after every guest-memory delivery of a read-back "
+                    "key, its pages in the guest virtual views become no access until the first "
+                    "access; that access is logged once (MCLA_RB_READ: key, address, host and "
+                    "nearest guest function, guest lr, thread, ages) and the pages get their "
+                    "protection back. Diagnostic only: one page fault per key per delivery")
+    .lifecycle(rex::cvar::Lifecycle::kHotReload);
+
+REXCVAR_DEFINE_INT32(d3d12_readback_age_inject, 0, "GPU/D3D12",
+                     "M11 l92 (KI-074 probe): with readback_resolve some, an every-4th guest copy "
+                     "of a non-exempt read-back key that falls due is held for this many frames "
+                     "(the guest bytes become that many frames older; nothing waits). 0: off")
+    .range(0, 8)
+    .lifecycle(rex::cvar::Lifecycle::kHotReload);
+
+REXCVAR_DEFINE_INT32(d3d12_occlusion_query_bounded_ms, 0, "GPU/D3D12",
+                     "M11 l92: 0 (default): a guest occlusion query end waits for the GPU without "
+                     "a bound (as before). N > 0: that wait lasts at most N ms; on a timeout the "
+                     "query returns the previous result of the same address (or the fallback "
+                     "result), counted")
+    .range(0, 1000)
+    .lifecycle(rex::cvar::Lifecycle::kHotReload);
+
 REXCVAR_DEFINE_BOOL(d3d12_readback_deferred_release, false, "GPU/D3D12",
                     "M11 l90 (KI-074): read-back slot buffers released by slot growth or "
                     "eviction are released once the current submission has completed "
@@ -401,11 +424,12 @@ bool D3D12CommandProcessor::ExecutePacketType3_EVENT_WRITE_ZPD(memory::RingBuffe
     return true;
   }
 
-  auto write_fallback_result = [sample_counts, kQueryFinished]() -> bool {
+  auto write_fallback_result = [this, sample_counts, kQueryFinished]() -> bool {
     auto fake_sample_count = REXCVAR_GET(query_occlusion_fake_sample_count);
     if (fake_sample_count < 0) {
       return true;
     }
+    ++occlusion_query_stats_.fake_results;
     bool is_end_via_z_pass =
         sample_counts->ZPass_A == kQueryFinished && sample_counts->ZPass_B == kQueryFinished;
     bool is_end_via_z_fail =
@@ -3437,8 +3461,16 @@ void D3D12CommandProcessor::DeliverCompletedReadbacks(uint64_t completed) {
         if (destination && source) {
           std::memcpy(destination, source, length);
           bytes += length;
+          if (read_watch_was_enabled_) {
+            // l92: armed below, outside the pending table lock.
+            read_watch_delivered_.emplace_back(base, length);
+          }
         }
       });
+  for (const auto& [base, length] : read_watch_delivered_) {
+    ReadWatchDeliver(MakeReadbackResolveKey(base, length), base, length);
+  }
+  read_watch_delivered_.clear();
   if (delivered) {
     readback_counters_.memcpy_ns += ReadbackNowNs() - start_ns;
     readback_counters_.bytes_cpu_copied += bytes;
@@ -3446,6 +3478,129 @@ void D3D12CommandProcessor::DeliverCompletedReadbacks(uint64_t completed) {
       perf_split_active_->counters.readback_bytes += bytes;
     }
   }
+}
+
+void D3D12CommandProcessor::ReadWatchDeliver(uint64_t key, uint32_t base, uint32_t length) {
+  if (!memory_ || !REXCVAR_GET(d3d12_readback_read_watch)) {
+    return;
+  }
+  memory_->ReadWatchDeliver(key, base, length,
+                            read_watch_arm_allowed_.load(std::memory_order_relaxed));
+}
+
+namespace {
+// l92: "module+0xRVA" of a host address (file name only, never a path).
+std::string ReadWatchHostModule(uint64_t host_pc, bool* main_module) {
+  *main_module = false;
+  HMODULE module = nullptr;
+  if (!host_pc ||
+      !GetModuleHandleExW(
+          GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
+          reinterpret_cast<LPCWSTR>(uintptr_t(host_pc)), &module) ||
+      !module) {
+    return fmt::format("?+0x{:X}", host_pc);
+  }
+  *main_module = module == GetModuleHandleW(nullptr);
+  wchar_t path[MAX_PATH] = {};
+  const DWORD length = GetModuleFileNameW(module, path, MAX_PATH);
+  std::string name;
+  for (DWORD i = 0; i < length && i < MAX_PATH; ++i) {
+    if (path[i] == L'\\' || path[i] == L'/') {
+      name.clear();
+    } else {
+      name += path[i] < 0x80 ? char(path[i]) : '?';
+    }
+  }
+  if (name.empty()) {
+    name = "?";
+  }
+  return fmt::format("{}+0x{:X}", name, host_pc - uint64_t(reinterpret_cast<uintptr_t>(module)));
+}
+}  // namespace
+
+void D3D12CommandProcessor::ReadWatchService(bool minute) {
+  if (!memory_) {
+    return;
+  }
+  const bool on = REXCVAR_GET(d3d12_readback_read_watch);
+  if (on != read_watch_was_enabled_) {
+    read_watch_was_enabled_ = on;
+    REXGPU_INFO("MCLA_RB_READ v={} kind={} frame={} line_cap={} fault_cap={}",
+                rex::memory::kReadWatchLineVersion, on ? "start" : "stop", frame_current_,
+                rex::memory::kReadWatchLineCapPerMinute, rex::memory::kReadWatchFaultCapPerMinute);
+    if (on) {
+      read_watch_budget_ = {};
+      read_watch_minute_keys_.clear();
+      read_watch_minute_readers_.clear();
+      memory_->ReadWatchTakeCounters();
+    }
+  }
+  const bool active = memory_->ReadWatchActive();
+  if (!on && active) {
+    // Switched off (or armed by a late ensure call): every page back.
+    memory_->ReadWatchDisarmAll();
+  }
+  if (on) {
+    memory_->ReadWatchSetClock(frame_current_, submission_current_);
+  }
+  if (on || active) {
+    read_watch_hits_scratch_.clear();
+    memory_->ReadWatchTakeHits(read_watch_hits_scratch_);
+    for (const rex::memory::ReadWatchHit& hit : read_watch_hits_scratch_) {
+      read_watch_budget_.NoteFaults(1);
+      ++read_watch_minute_keys_[hit.key];
+      bool main_module = false;
+      const std::string host = ReadWatchHostModule(hit.host_pc, &main_module);
+      uint32_t guest_function = 0;
+      uint64_t guest_offset = 0;
+      const bool resolved =
+          main_module && memory_->NearestGuestFunction(hit.host_pc, &guest_function, &guest_offset);
+      ++read_watch_minute_readers_[resolved ? fmt::format("{:08X}", guest_function) : host];
+      if (read_watch_budget_.TakeLine()) {
+        REXGPU_INFO(
+            "MCLA_RB_READ v={} key={:08X}:{} addr={:08X} phys={:08X} in_range={} write={} "
+            "guest_pc={:08X} guest_fn_host_off=0x{:X} host_pc={} lr={:08X} thread={} "
+            "host_thread={} frame={} age_frames={} age_submissions={} collateral={}",
+            rex::memory::kReadWatchLineVersion, ReadbackKeyAddress(hit.key),
+            ReadbackKeyLength(hit.key), hit.fault_guest, hit.fault_physical, int(hit.in_range),
+            int(hit.is_write), resolved ? guest_function : 0u, resolved ? guest_offset : 0, host,
+            uint32_t(hit.guest_lr), hit.guest_thread, hit.host_thread, hit.fault_frame,
+            rex::memory::ReadWatchAge(hit.fault_frame, hit.deliver_frame),
+            rex::memory::ReadWatchAge(hit.fault_submission, hit.deliver_submission),
+            hit.collateral);
+      }
+    }
+    read_watch_arm_allowed_.store(read_watch_budget_.ArmAllowed(), std::memory_order_relaxed);
+  }
+  if (!minute) {
+    return;
+  }
+  const rex::memory::ReadWatchCounters c = memory_->ReadWatchTakeCounters();
+  if (on || c.deliveries || c.faults || !read_watch_minute_keys_.empty()) {
+    REXGPU_INFO(
+        "MCLA_RB_READ v={} kind=minute frame={} on={} rb_read_faults={} rb_read_writes={} "
+        "rb_read_collateral={} deliveries={} arms={} refreshes={} suppressed={} full={} "
+        "arm_pages={} arm_shared_pages={} arm_mismatch_pages={} protect_calls={} "
+        "restore_calls={} protect_failures={} hits_dropped={} lines={} lines_dropped={} "
+        "armed_keys={} keys_hit={} top_keys={} top_readers={}",
+        rex::memory::kReadWatchLineVersion, frame_current_, int(on), c.faults, c.write_faults,
+        c.collateral, c.deliveries, c.arms, c.refreshes, c.suppressed, c.full, c.arm_pages,
+        c.arm_shared_pages, c.arm_mismatch_pages, c.protect_calls, c.restore_calls,
+        c.protect_failures, c.hits_dropped, read_watch_budget_.lines,
+        read_watch_budget_.lines_dropped, memory_->ReadWatchArmedKeys(),
+        read_watch_minute_keys_.size(),
+        rex::memory::FormatReadWatchTop(read_watch_minute_keys_, 8,
+                                        [](uint64_t key) {
+                                          return fmt::format("{:08X}:{}", ReadbackKeyAddress(key),
+                                                             ReadbackKeyLength(key));
+                                        }),
+        rex::memory::FormatReadWatchTop(read_watch_minute_readers_, 8,
+                                        [](const std::string& reader) { return reader; }));
+  }
+  read_watch_budget_.ResetMinute();
+  read_watch_minute_keys_.clear();
+  read_watch_minute_readers_.clear();
+  read_watch_arm_allowed_.store(true, std::memory_order_relaxed);
 }
 
 void D3D12CommandProcessor::ServiceDeferredFenceWrites(bool waiting, bool may_submit) {
@@ -3599,6 +3754,7 @@ rex::gpu::ReadbackSyncEnsureResult D3D12CommandProcessor::ReadbackRangeBridge::E
         });
     if (delivered == ReadbackDeliverResult::kDelivered) {
       any_delivered = true;
+      p.ReadWatchDeliver(ref.key, ReadbackKeyAddress(ref.key), ReadbackKeyLength(ref.key));
     } else if (delivered == ReadbackDeliverResult::kAlreadyDelivered) {
       any_delivered = true;
       by_cp = true;
@@ -5175,7 +5331,19 @@ bool D3D12CommandProcessor::IssueCopy_ReadbackResolvePath() {
   slot_state.resolves_since_copy = rb.resolves_since_copy;
   slot_state.slot_elided[0] = rb.slot_elided[0];
   slot_state.slot_elided[1] = rb.slot_elided[1];
+  // l92 (KI-074): d3d12_readback_age_inject holds due cadence copies of
+  // non-exempt keys (0: no hold, the plan is unchanged).
+  if (plan_input.mode == ReadbackPlanMode::kSome && !diag.sync_rules.steady_exempt) {
+    plan_input.age_inject_frames = uint32_t(std::clamp(
+        REXCVAR_GET(d3d12_readback_age_inject), int32_t(0), int32_t(kReadbackAgeInjectMaxFrames)));
+    plan_input.age_inject_due_frame = rb.age_inject_due_frame;
+    plan_input.frame = frame_current_;
+  }
   const ReadbackPlan plan = PlanReadbackResolve(slot_state, plan_input);
+  rb.age_inject_due_frame = plan.next_age_inject_due_frame;
+  if (plan.age_injected) {
+    ++readback_age_injected_;
+  }
   readback_counters_.CountPlan(plan, written_length);
   if (plan.cadence) {
     const D3D12RenderTargetCache::LastResolveDiagInfo& info =
@@ -5564,6 +5732,8 @@ bool D3D12CommandProcessor::IssueCopy_ReadbackResolvePath() {
         if (plan.cadence && plan.cadence_previous == ReadbackPreviousSlot::kUnfenced) {
           ++readback_fenced_counters_.cad_unfenced_served;
         }
+        // l92: the key's bytes just reached guest memory.
+        ReadWatchDeliver(resolve_key, written_address, written_length);
       }
     } else {
       diag.reason = "no_destination";
@@ -5922,6 +6092,10 @@ bool D3D12CommandProcessor::BeginSubmission(bool is_guest_command) {
     submission_open_ = true;
     submission_begin_us_ = LiveryDiag2NowUs();
     readback_sync_submission_draws_ = 0;
+    if (read_watch_was_enabled_) {
+      // l92: the read watch ages count from this clock.
+      memory_->ReadWatchSetClock(frame_current_, submission_current_);
+    }
 
     // Start a new deferred command list - will submit it to the real one in the
     // end of the submission (when async pipeline creation requests are
@@ -5977,6 +6151,8 @@ bool D3D12CommandProcessor::BeginSubmission(bool is_guest_command) {
 
   if (is_opening_frame) {
     frame_open_ = true;
+    // l92 (KI-074): read watch switch, clock and hit lines.
+    ReadWatchService(false);
 
     // Reset bindings that depend on the data stored in the pools.
     std::memset(current_float_constant_map_vertex_, 0, sizeof(current_float_constant_map_vertex_));
@@ -6255,6 +6431,10 @@ bool D3D12CommandProcessor::EndSubmission(bool is_swap) {
         frame_lead_limit_stats_ = {};
         readback_release_stats_ = {};
         frame_lead_strict_stats_ = {};
+        occlusion_query_stats_ = {};
+        readback_age_injected_ = 0;
+        // l92 (KI-074): read watch minute line (while on, or after a stop).
+        ReadWatchService(true);
         // M10 watch census (memory_watch_census).
         if (shared_memory_) {
           const std::string watch =
@@ -6608,7 +6788,15 @@ std::string D3D12CommandProcessor::ReadbackCountersReport(const char* kind, cons
          // l91 (KI-074): strict / adaptive frame lead bound (always).
          FormatFrameLeadStrictFields(
              frame_lead_strict_stats_,
-             FrameLeadStrictModeFromCvar(REXCVAR_GET(d3d12_frame_lead_strict)));
+             FrameLeadStrictModeFromCvar(REXCVAR_GET(d3d12_frame_lead_strict))) +
+         // l92: occlusion query drains and held cadence copies (always).
+         FormatOcclusionQueryFields(
+             occlusion_query_stats_,
+             OcclusionQueryBoundMs(REXCVAR_GET(d3d12_occlusion_query_bounded_ms))) +
+         FormatReadbackAgeInjectFields(
+             readback_age_injected_,
+             uint32_t(std::clamp(REXCVAR_GET(d3d12_readback_age_inject), int32_t(0),
+                                 int32_t(kReadbackAgeInjectMaxFrames))));
 }
 
 bool D3D12CommandProcessor::InitializePerformanceTelemetry() {
@@ -8163,6 +8351,7 @@ bool D3D12CommandProcessor::BeginGuestOcclusionQuery(uint32_t sample_count_addre
   active_occlusion_query_.sample_count_address = sample_count_address;
   active_occlusion_query_.host_index = host_index;
   active_occlusion_query_.valid = true;
+  ++occlusion_query_stats_.begins;
   return true;
 }
 
@@ -8190,17 +8379,50 @@ bool D3D12CommandProcessor::EndGuestOcclusionQuery(
     return false;
   }
 
+  ++occlusion_query_stats_.ends;
   uint64_t query_submission = submission_current_ ? submission_current_ - 1 : 0;
-  CheckSubmissionFence(query_submission);
-  if (submission_completed_ < query_submission) {
-    return false;
+  // l92: the drain is counted; d3d12_occlusion_query_bounded_ms bounds it.
+  const uint32_t bound_ms = OcclusionQueryBoundMs(REXCVAR_GET(d3d12_occlusion_query_bounded_ms));
+  const uint64_t drain_start_us = LiveryDiag2NowUs();
+  if (bound_ms) {
+    uint64_t waited_us = 0;
+    if (AwaitReadbackSubmissionBounded(query_submission, bound_ms, waited_us)) {
+      // Completed: observes the fence (reclaims) without waiting.
+      CheckSubmissionFence(query_submission);
+    } else if (submission_fence_ && submission_fence_->GetCompletedValue() >= query_submission) {
+      CheckSubmissionFence(query_submission);
+    }
+  } else {
+    CheckSubmissionFence(query_submission);
   }
-  if (!occlusion_query_readback_mapping_) {
-    return false;
+  occlusion_query_stats_.NoteDrain(LiveryDiag2NowUs() - drain_start_us);
+  auto previous = occlusion_query_previous_.find(sample_count_address);
+  const bool reached =
+      submission_completed_ >= query_submission && occlusion_query_readback_mapping_;
+  switch (
+      DecideOcclusionQueryResult(bound_ms, reached, previous != occlusion_query_previous_.end())) {
+    case OcclusionQueryResult::kRead:
+      break;
+    case OcclusionQueryResult::kPrevious:
+      ++occlusion_query_stats_.timeouts;
+      ++occlusion_query_stats_.previous_results;
+      WriteGuestOcclusionResult(sample_counts, previous->second);
+      return true;
+    case OcclusionQueryResult::kFallback:
+      if (bound_ms) {
+        ++occlusion_query_stats_.timeouts;
+      }
+      return false;
   }
 
   uint64_t samples = occlusion_query_readback_mapping_[host_index];
   samples = NormalizeOcclusionSamples(samples);
+  if (bound_ms) {
+    if (occlusion_query_previous_.size() >= 4096) {
+      occlusion_query_previous_.clear();
+    }
+    occlusion_query_previous_[sample_count_address] = samples;
+  }
   WriteGuestOcclusionResult(sample_counts, samples);
   return true;
 }

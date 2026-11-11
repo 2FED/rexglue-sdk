@@ -11,6 +11,7 @@ add_executable(unit_tests
     audio/xma_canary_fixes_test.cpp
     memory/access_diagnostics_test.cpp
     memory/watch_census_test.cpp
+    memory/read_watch_test.cpp
     memory/physical_mapping_test.cpp
     memory/heap_allocation_test.cpp
     input/sdl_slot_mapping_test.cpp
@@ -49,6 +50,7 @@ add_executable(unit_tests
     graphics/deferred_fence_writes_test.cpp
     graphics/submission_stats_test.cpp
     graphics/frame_lead_limit_test.cpp
+    graphics/l92_probes_test.cpp
     graphics/cp_freeze_watchdog_test.cpp
     graphics/fetch_identity_test.cpp
     graphics/bulk_register_writes_test.cpp

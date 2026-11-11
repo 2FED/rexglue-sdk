@@ -102,6 +102,10 @@ class MMIOHandler {
   // lock contention and watch recovery, but not OS exception delivery time.
   MemoryAccessDiagnosticSnapshot GetAccessDiagnosticSnapshot() const;
 
+  // l92 (M11 KI-074, read watch): the host instruction address of the access
+  // violation whose callback runs on this thread; 0 outside a callback.
+  static uint64_t CurrentFaultPc();
+
  protected:
   MMIOHandler(uint8_t* virtual_membase, uint8_t* physical_membase, uint8_t* membase_end,
               HostToGuestVirtual host_to_guest_virtual, const void* host_to_guest_virtual_context,

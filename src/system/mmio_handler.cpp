@@ -378,6 +378,15 @@ bool MMIOHandler::TryDecodeLoadStore(const uint8_t* p, DecodedLoadStore& decoded
 #endif  // REX_ARCH
 }
 
+namespace {
+// l92: set around access_violation_callback_ (read watch hit attribution).
+thread_local uint64_t current_fault_pc = 0;
+}  // namespace
+
+uint64_t MMIOHandler::CurrentFaultPc() {
+  return current_fault_pc;
+}
+
 bool MMIOHandler::ExceptionCallbackThunk(arch::Exception* ex, void* data) {
   return reinterpret_cast<MMIOHandler*>(data)->ExceptionCallback(ex);
 }
@@ -484,8 +493,10 @@ bool MMIOHandler::ExceptionCallback(arch::Exception* ex) {
     if (access_violation_callback_) {
       const auto callback_begin = is_write ? std::chrono::steady_clock::now()
                                           : std::chrono::steady_clock::time_point{};
+      current_fault_pc = uint64_t(ex->pc());
       const bool handled = access_violation_callback_(
           std::move(lock), access_violation_callback_context_, fault_host_address, is_write);
+      current_fault_pc = 0;
       if (is_write) {
         callback_us = static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::microseconds>(
                                                std::chrono::steady_clock::now() - callback_begin)

@@ -25,6 +25,7 @@
 #include <rex/system/function_dispatcher.h>
 #include <rex/perf/perf_split.h>
 #include <rex/system/mmio_handler.h>
+#include <rex/system/thread_state.h>
 #include <rex/system/watch_census.h>
 #include <rex/system/xmemory.h>
 #include <rex/thread.h>
@@ -552,6 +553,13 @@ bool Memory::AccessViolationCallback(std::unique_lock<std::recursive_mutex> glob
       reinterpret_cast<size_t>(host_address) >= reinterpret_cast<size_t>(physical_membase_)) {
     return false;
   }
+  // l92 (KI-074): a page armed by the read watch (no access) is restored and
+  // the access re-executes; a write to a write-watched page then faults again
+  // into the write-watch path below.
+  if (read_watch_active_.load(std::memory_order_relaxed) &&
+      ReadWatchHandleFault(host_address, is_write)) {
+    return true;
+  }
   uint32_t virtual_address = HostToGuestVirtual(host_address);
   BaseHeap* heap = LookupHeap(virtual_address);
   if (!heap) {
@@ -650,6 +658,346 @@ bool Memory::AccessViolationCallbackThunk(
     void* host_address, bool is_write) {
   return reinterpret_cast<memory::Memory*>(context)->AccessViolationCallback(
       std::move(global_lock_locked_once), host_address, is_write);
+}
+
+PhysicalHeap* Memory::ReadWatchAlias(uint32_t alias) {
+  switch (alias) {
+    case 0:
+      return &heaps_.vA0000000;
+    case 1:
+      return &heaps_.vC0000000;
+    case 2:
+      return &heaps_.vE0000000;
+    default:
+      return nullptr;
+  }
+}
+
+void Memory::ReadWatchArmEntry(ReadWatchEntry& entry) {
+  std::vector<uint32_t> pages;
+  for (uint32_t alias = 0; alias < 3; ++alias) {
+    PhysicalHeap* heap = ReadWatchAlias(alias);
+    heap->ReadWatchSystemPages(entry.base, entry.length, pages);
+    const size_t system_page_size = heap->system_page_size();
+    uint32_t run_first = 0;
+    uint32_t run_count = 0;
+    const auto flush = [&]() {
+      if (!run_count) {
+        return;
+      }
+      ++read_watch_counters_.protect_calls;
+      if (!rex::memory::Protect(heap->ReadWatchSystemPageHost(run_first),
+                                size_t(run_count) * system_page_size,
+                                rex::memory::PageAccess::kNoAccess, nullptr)) {
+        // The pages keep their (canonical) protection; releasing them later
+        // sets the same protection again.
+        ++read_watch_counters_.protect_failures;
+      }
+      run_count = 0;
+    };
+    // Host protection as VirtualQuery reports it, walked region by region.
+    uint8_t* query_begin = nullptr;
+    uint8_t* query_end = nullptr;
+    rex::memory::PageAccess query_access = rex::memory::PageAccess::kNoAccess;
+    for (uint32_t system_page : pages) {
+      const uint64_t id = ReadWatchPageId(alias, system_page);
+      if (read_watch_pages_.Held(id)) {
+        // Already no access for another armed key on the same page.
+        flush();
+        read_watch_pages_.Acquire(id);
+        entry.held.push_back(id);
+        ++read_watch_counters_.arm_shared_pages;
+        continue;
+      }
+      const rex::memory::PageAccess canonical = heap->ReadWatchCanonicalAccess(system_page);
+      if (canonical == rex::memory::PageAccess::kNoAccess) {
+        flush();
+        continue;
+      }
+      uint8_t* host = heap->ReadWatchSystemPageHost(system_page);
+      if (host < query_begin || host >= query_end) {
+        size_t region_length = system_page_size;
+        if (!rex::memory::QueryProtect(host, region_length, query_access)) {
+          query_begin = query_end = nullptr;
+          flush();
+          ++read_watch_counters_.arm_mismatch_pages;
+          continue;
+        }
+        query_begin = host;
+        query_end = host + std::max(region_length, system_page_size);
+      }
+      if (query_access != canonical) {
+        // Stale or foreign protection: never touched, never restored.
+        flush();
+        ++read_watch_counters_.arm_mismatch_pages;
+        continue;
+      }
+      read_watch_pages_.Acquire(id);
+      entry.held.push_back(id);
+      ++read_watch_counters_.arm_pages;
+      if (run_count && run_first + run_count == system_page) {
+        ++run_count;
+      } else {
+        flush();
+        run_first = system_page;
+        run_count = 1;
+      }
+    }
+    flush();
+  }
+}
+
+void Memory::ReadWatchDisarmEntry(ReadWatchEntry& entry) {
+  std::vector<uint64_t> release;
+  release.reserve(entry.held.size());
+  for (uint64_t id : entry.held) {
+    if (read_watch_pages_.Release(id)) {
+      release.push_back(id);
+    }
+  }
+  entry.held.clear();
+  std::sort(release.begin(), release.end());
+  // Runs of consecutive pages of one alias with the same canonical
+  // protection, recomputed now (it may have changed while armed).
+  size_t i = 0;
+  while (i < release.size()) {
+    const uint32_t alias = uint32_t(release[i] >> 32);
+    PhysicalHeap* heap = ReadWatchAlias(alias);
+    const uint32_t first = uint32_t(release[i]);
+    const rex::memory::PageAccess access = heap->ReadWatchCanonicalAccess(first);
+    size_t count = 1;
+    while (i + count < release.size() && uint32_t(release[i + count] >> 32) == alias &&
+           uint32_t(release[i + count]) == first + count &&
+           heap->ReadWatchCanonicalAccess(first + uint32_t(count)) == access) {
+      ++count;
+    }
+    ++read_watch_counters_.restore_calls;
+    if (!rex::memory::Protect(heap->ReadWatchSystemPageHost(first),
+                              count * heap->system_page_size(), access, nullptr)) {
+      ++read_watch_counters_.protect_failures;
+    }
+    i += count;
+  }
+}
+
+void Memory::ReadWatchDeliver(uint64_t key, uint32_t physical_address, uint32_t length,
+                              bool arm_allowed) {
+  if (!length) {
+    return;
+  }
+  auto lock = global_critical_region_.Acquire();
+  read_watch_active_.store(true, std::memory_order_relaxed);
+  ++read_watch_counters_.deliveries;
+  ReadWatchEntry* entry = read_watch_registry_.GetOrAdd(key, physical_address, length);
+  if (!entry) {
+    ++read_watch_counters_.full;
+    return;
+  }
+  const uint64_t frame = read_watch_frame_.load(std::memory_order_relaxed);
+  const uint64_t submission = read_watch_submission_.load(std::memory_order_relaxed);
+  switch (ReadWatchOnDeliver(entry->state, frame, submission, arm_allowed)) {
+    case ReadWatchDeliverAction::kArm:
+      ++read_watch_counters_.arms;
+      ReadWatchArmEntry(*entry);
+      if (entry->held.empty()) {
+        // Nothing could be protected: try again on the next delivery.
+        entry->state.armed = false;
+      }
+      break;
+    case ReadWatchDeliverAction::kRefresh: {
+      ++read_watch_counters_.refreshes;
+      // A write-watch change may have replaced the no access of a page; then
+      // arm the key again (one query per refresh).
+      if (!entry->held.empty()) {
+        const uint64_t id = entry->held.front();
+        PhysicalHeap* heap = ReadWatchAlias(uint32_t(id >> 32));
+        size_t region_length = heap->system_page_size();
+        rex::memory::PageAccess access;
+        if (rex::memory::QueryProtect(heap->ReadWatchSystemPageHost(uint32_t(id)), region_length,
+                                      access) &&
+            access != rex::memory::PageAccess::kNoAccess) {
+          ReadWatchDisarmEntry(*entry);
+          ReadWatchArmEntry(*entry);
+          if (entry->held.empty()) {
+            entry->state.armed = false;
+          }
+        }
+      }
+      break;
+    }
+    case ReadWatchDeliverAction::kSuppressed:
+      ++read_watch_counters_.suppressed;
+      break;
+  }
+}
+
+bool Memory::ReadWatchHandleFault(void* host_address, bool is_write) {
+  if (reinterpret_cast<size_t>(host_address) < reinterpret_cast<size_t>(virtual_membase_) ||
+      reinterpret_cast<size_t>(host_address) >= reinterpret_cast<size_t>(physical_membase_)) {
+    return false;
+  }
+  const uint32_t virtual_address = HostToGuestVirtual(host_address);
+  BaseHeap* base_heap = LookupHeap(virtual_address);
+  if (!base_heap || base_heap->heap_type() != memory::HeapType::kGuestPhysical) {
+    return false;
+  }
+  uint32_t alias = UINT32_MAX;
+  for (uint32_t a = 0; a < 3; ++a) {
+    if (ReadWatchAlias(a) == base_heap) {
+      alias = a;
+    }
+  }
+  if (alias == UINT32_MAX) {
+    return false;
+  }
+  PhysicalHeap* heap = ReadWatchAlias(alias);
+  const uintptr_t host_base = reinterpret_cast<uintptr_t>(heap->ReadWatchSystemPageHost(0));
+  const uintptr_t host = reinterpret_cast<uintptr_t>(host_address);
+  if (host < host_base) {
+    return false;
+  }
+  const uint64_t id =
+      ReadWatchPageId(alias, uint32_t((host - host_base) / heap->system_page_size()));
+  if (!read_watch_pages_.Held(id)) {
+    return false;
+  }
+  const uint32_t physical = heap->GetPhysicalAddress(virtual_address);
+  std::vector<size_t> holders;
+  size_t hit = SIZE_MAX;
+  for (size_t i = 0; i < read_watch_registry_.size(); ++i) {
+    const ReadWatchEntry& e = read_watch_registry_.at(i);
+    if (!e.state.armed || std::find(e.held.begin(), e.held.end(), id) == e.held.end()) {
+      continue;
+    }
+    holders.push_back(i);
+    if (hit == SIZE_MAX && e.ContainsPhysical(physical)) {
+      hit = i;
+    }
+  }
+  if (holders.empty()) {
+    // Held without an armed holder (cannot happen): give the page back.
+    ReadWatchEntry orphan;
+    orphan.held.push_back(id);
+    read_watch_pages_.Acquire(id);
+    ReadWatchDisarmEntry(orphan);
+    return true;
+  }
+  const bool in_range = hit != SIZE_MAX;
+  if (!in_range) {
+    hit = holders.front();
+  }
+  ReadWatchHit record;
+  {
+    const ReadWatchEntry& e = read_watch_registry_.at(hit);
+    record.key = e.key;
+    record.deliver_frame = e.state.frame;
+    record.deliver_submission = e.state.submission;
+  }
+  record.fault_guest = virtual_address;
+  record.fault_physical = physical;
+  record.is_write = is_write;
+  record.in_range = in_range;
+  record.collateral = uint32_t(holders.size() - 1);
+  record.host_pc = runtime::MMIOHandler::CurrentFaultPc();
+  if (runtime::ThreadState* thread_state = runtime::ThreadState::Get()) {
+    record.guest_lr = thread_state->context()->lr;
+    record.guest_thread = thread_state->thread_id();
+  }
+  record.host_thread = rex::thread::current_thread_system_id();
+  record.fault_frame = read_watch_frame_.load(std::memory_order_relaxed);
+  record.fault_submission = read_watch_submission_.load(std::memory_order_relaxed);
+  for (size_t i : holders) {
+    ReadWatchEntry& e = read_watch_registry_.at(i);
+    ReadWatchOnFault(e.state);
+    ReadWatchDisarmEntry(e);
+  }
+  ++read_watch_counters_.faults;
+  read_watch_counters_.write_faults += is_write ? 1 : 0;
+  read_watch_counters_.collateral += holders.size() - 1;
+  if (read_watch_hits_.size() < kReadWatchHitRing) {
+    read_watch_hits_.push_back(record);
+  } else {
+    ++read_watch_counters_.hits_dropped;
+  }
+  return true;
+}
+
+void Memory::ReadWatchDisarmAll() {
+  auto lock = global_critical_region_.Acquire();
+  for (size_t i = 0; i < read_watch_registry_.size(); ++i) {
+    ReadWatchEntry& e = read_watch_registry_.at(i);
+    if (e.state.armed) {
+      e.state.armed = false;
+      ReadWatchDisarmEntry(e);
+    }
+  }
+  read_watch_registry_.Clear();
+  read_watch_pages_.Clear();
+  read_watch_active_.store(false, std::memory_order_relaxed);
+}
+
+size_t Memory::ReadWatchTakeHits(std::vector<ReadWatchHit>& out) {
+  auto lock = global_critical_region_.Acquire();
+  const size_t count = read_watch_hits_.size();
+  out.insert(out.end(), read_watch_hits_.begin(), read_watch_hits_.end());
+  read_watch_hits_.clear();
+  return count;
+}
+
+ReadWatchCounters Memory::ReadWatchTakeCounters() {
+  auto lock = global_critical_region_.Acquire();
+  ReadWatchCounters counters = read_watch_counters_;
+  read_watch_counters_ = {};
+  return counters;
+}
+
+size_t Memory::ReadWatchArmedKeys() {
+  auto lock = global_critical_region_.Acquire();
+  return read_watch_registry_.armed_count();
+}
+
+bool Memory::NearestGuestFunction(uint64_t host_address, uint32_t* guest_function,
+                                  uint64_t* host_offset) {
+  std::lock_guard<std::mutex> lock(nearest_function_mutex_);
+  if (!nearest_function_built_) {
+    nearest_function_built_ = true;
+    std::vector<FunctionTableEntry> tables;
+    {
+      std::lock_guard<std::mutex> tables_lock(function_tables_mutex_);
+      tables = function_tables_;
+    }
+    for (const FunctionTableEntry& table : tables) {
+      for (uint32_t offset = 0; offset < table.code_size; offset += 4) {
+        PPCFunc* host = *TranslateVirtual<PPCFunc**>(table.table_base + offset * 2);
+        if (host) {
+          nearest_function_map_.emplace_back(uint64_t(reinterpret_cast<uintptr_t>(host)),
+                                             table.code_base + offset);
+        }
+      }
+    }
+    // Lowest guest address first among equal host starts (folded code).
+    std::sort(nearest_function_map_.begin(), nearest_function_map_.end());
+    if (!nearest_function_map_.empty()) {
+      nearest_function_host_min_ = nearest_function_map_.front().first;
+      nearest_function_host_max_ = nearest_function_map_.back().first;
+    }
+  }
+  // At most 1 MiB past the last function start (a host address in another
+  // module is not attributed).
+  if (nearest_function_map_.empty() || host_address < nearest_function_host_min_ ||
+      host_address > nearest_function_host_max_ + (1u << 20)) {
+    return false;
+  }
+  auto it = std::upper_bound(nearest_function_map_.begin(), nearest_function_map_.end(),
+                             std::pair<uint64_t, uint32_t>(host_address, UINT32_MAX));
+  --it;
+  // Step back to the first entry with this host start (lowest guest).
+  while (it != nearest_function_map_.begin() && std::prev(it)->first == it->first) {
+    --it;
+  }
+  *guest_function = it->second;
+  *host_offset = host_address - it->first;
+  return true;
 }
 
 bool Memory::TriggerPhysicalMemoryCallbacks(
@@ -2312,6 +2660,56 @@ bool PhysicalHeap::TriggerCallbacks(std::unique_lock<std::recursive_mutex> globa
   }
 
   return true;
+}
+
+void PhysicalHeap::ReadWatchSystemPages(uint32_t physical_address, uint32_t length,
+                                        std::vector<uint32_t>& out) const {
+  // The page range of EnableAccessCallbacks.
+  out.clear();
+  const uint32_t physical_address_offset = GetPhysicalAddress(heap_base_);
+  if (physical_address < physical_address_offset) {
+    if (physical_address_offset - physical_address >= length) {
+      return;
+    }
+    length -= physical_address_offset - physical_address;
+    physical_address = physical_address_offset;
+  }
+  const uint32_t heap_relative_address = physical_address - physical_address_offset;
+  if (heap_relative_address >= heap_size_) {
+    return;
+  }
+  length = std::min(length, heap_size_ - heap_relative_address);
+  if (length == 0) {
+    return;
+  }
+  const uint32_t first = (heap_relative_address + host_address_offset()) / system_page_size_;
+  const uint32_t last =
+      std::min((heap_relative_address + length - 1 + host_address_offset()) / system_page_size_,
+               system_page_count_ - 1);
+  for (uint32_t i = first; i <= last; ++i) {
+    out.push_back(i);
+  }
+}
+
+rex::memory::PageAccess PhysicalHeap::ReadWatchCanonicalAccess(uint32_t system_page) const {
+  const uint32_t guest_page_number =
+      rex::sat_sub(system_page * system_page_size_, host_address_offset()) >> page_size_shift_;
+  if (guest_page_number >= page_table_.size() || system_page >= system_page_count_) {
+    return rex::memory::PageAccess::kNoAccess;
+  }
+  const PageEntry& page = page_table_[guest_page_number];
+  if (!(page.state & memory::kMemoryAllocationCommit)) {
+    return rex::memory::PageAccess::kNoAccess;
+  }
+  const rex::memory::PageAccess access = ToPageAccess(page.current_protect);
+  if (access == rex::memory::PageAccess::kNoAccess) {
+    return access;
+  }
+  if (system_page_flags_[system_page >> 6].notify_on_invalidation &
+      (uint64_t(1) << (system_page & 63))) {
+    return rex::memory::PageAccess::kReadOnly;
+  }
+  return access;
 }
 
 uint32_t PhysicalHeap::GetPhysicalAddress(uint32_t address) const {

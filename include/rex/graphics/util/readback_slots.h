@@ -137,7 +137,20 @@ struct ReadbackPlanInput {
   // slot is not known complete is not made (ReadbackPlan::cadence_deferred);
   // the command processor delivers the slot once its submission completes.
   bool fenced_cadence = false;
+  // l92 (KI-074) d3d12_readback_age_inject (some mode, set by the command
+  // processor only for non-exempt keys): an every-4th cadence copy that falls
+  // due is held for this many frames (no copy, the counter stays due, so the
+  // first resolve at least age_inject_frames frames later copies the
+  // previous slot as usual). The guest bytes of the key are then that many
+  // frames older; nothing waits. age_inject_due_frame is the key's state: the
+  // frame its held copy first fell due (kReadbackAgeInjectNone: none).
+  uint32_t age_inject_frames = 0;
+  uint64_t age_inject_due_frame = UINT64_MAX;
+  uint64_t frame = 0;
 };
+
+inline constexpr uint64_t kReadbackAgeInjectNone = UINT64_MAX;
+inline constexpr uint32_t kReadbackAgeInjectMaxFrames = 8;
 
 struct ReadbackPlan {
   uint32_t write_index = 0;
@@ -169,6 +182,10 @@ struct ReadbackPlan {
   bool cadence = false;
   bool cadence_deferred = false;
   ReadbackPreviousSlot cadence_previous = ReadbackPreviousSlot::kComplete;
+  // l92: the due cadence copy was held (age_inject_frames), and the key's
+  // held-since frame after this resolve.
+  bool age_injected = false;
+  uint64_t next_age_inject_due_frame = UINT64_MAX;
 
   bool own_slot() const { return read_index == write_index; }
 };
@@ -178,6 +195,7 @@ inline ReadbackPlan PlanReadbackResolve(const ReadbackSlotState& state,
   ReadbackPlan plan;
   plan.write_index = state.current_index & 1;
   plan.next_resolves_since_copy = state.resolves_since_copy;
+  plan.next_age_inject_due_frame = in.age_inject_due_frame;
   if (in.mode == ReadbackPlanMode::kFull) {
     plan.wait_full = true;
     plan.read_index = plan.write_index;
@@ -197,6 +215,18 @@ inline ReadbackPlan PlanReadbackResolve(const ReadbackSlotState& state,
     // l88: an elided previous slot is the guard miss below, not a cadence copy.
     plan.cadence =
         plan.copies_now && !own && !plan.steady_fast_copy && !state.slot_elided[previous_index];
+    if (plan.cadence && in.age_inject_frames) {
+      // l92: hold the due copy until age_inject_frames frames have passed
+      // since it first fell due.
+      const uint64_t due =
+          in.age_inject_due_frame == kReadbackAgeInjectNone ? in.frame : in.age_inject_due_frame;
+      if (in.frame < due || in.frame - due < in.age_inject_frames) {
+        plan.copies_now = false;
+        plan.cadence = false;
+        plan.age_injected = true;
+        plan.next_age_inject_due_frame = due;
+      }
+    }
     if (plan.cadence) {
       plan.cadence_previous = in.previous_polled;
       if (in.fenced_cadence && in.previous_polled != ReadbackPreviousSlot::kComplete) {
@@ -204,8 +234,17 @@ inline ReadbackPlan PlanReadbackResolve(const ReadbackSlotState& state,
         plan.cadence_deferred = true;
       }
     }
-    plan.next_resolves_since_copy =
-        (plan.copies_now || plan.cadence_deferred) ? 0 : state.resolves_since_copy + 1;
+    if (plan.age_injected) {
+      // Stays due: the next resolve of the key tries the copy again.
+      plan.next_resolves_since_copy = state.resolves_since_copy;
+    } else {
+      plan.next_resolves_since_copy =
+          (plan.copies_now || plan.cadence_deferred) ? 0 : state.resolves_since_copy + 1;
+    }
+    if (plan.copies_now || plan.cadence_deferred) {
+      // Any guest copy (or a deferred cadence copy) ends a hold.
+      plan.next_age_inject_due_frame = kReadbackAgeInjectNone;
+    }
   }
   // The previous slot is read now only by a guest copy that is not own-slot.
   if (!own && plan.copies_now && state.slot_elided[previous_index]) {

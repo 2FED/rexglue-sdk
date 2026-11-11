@@ -46,6 +46,13 @@ REXCVAR_DEFINE_INT32(mcla_guest_vblank_hz, 0 /*MCLA_VBLANK_DEFAULT*/, "GPU",
     .range(0, 1000)
     .lifecycle(rex::cvar::Lifecycle::kHotReload);
 
+REXCVAR_DEFINE_BOOL(mcla_locked_tearing_off, false, "GPU",
+                    "M11 l92 (KI-076): with the stock (Locked) vblank rate "
+                    "(mcla_guest_vblank_hz 0) also turn d3d12_allow_variable_refresh_rate_and_"
+                    "tearing off at startup unless it was set explicitly, as unlocked frame "
+                    "rates already do (no DXGI_PRESENT_ALLOW_TEARING in Locked)")
+    .lifecycle(rex::cvar::Lifecycle::kRequiresRestart);
+
 REXCVAR_DEFINE_INT32(mcla_guest_vblank_unlock_delay_s, 45, "GPU",
                      "Seconds after start before mcla_guest_vblank_hz applies; the "
                      "frame-counted legal and logo screens keep the stock rate until then.")
@@ -189,6 +196,12 @@ X_STATUS GraphicsSystem::SetupGuestGpu(runtime::FunctionDispatcher* function_dis
       !rex::cvar::HasNonDefaultValue("d3d12_allow_variable_refresh_rate_and_tearing")) {
     if (rex::cvar::SetFlagByName("d3d12_allow_variable_refresh_rate_and_tearing", "false")) {
       REXGPU_INFO("MCLA unlocked frame rate: presentation tearing disabled");
+    }
+  } else if (REXCVAR_GET(mcla_guest_vblank_hz) <= 0 && REXCVAR_GET(mcla_locked_tearing_off) &&
+             !rex::cvar::HasNonDefaultValue("d3d12_allow_variable_refresh_rate_and_tearing")) {
+    // l92 (KI-076): the same rule for the stock (Locked) rate.
+    if (rex::cvar::SetFlagByName("d3d12_allow_variable_refresh_rate_and_tearing", "false")) {
+      REXGPU_INFO("MCLA locked frame rate: presentation tearing disabled");
     }
   }
 

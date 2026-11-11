@@ -10,6 +10,7 @@
  */
 
 #include <algorithm>
+#include <chrono>
 #include <climits>
 #include <cmath>
 #include <memory>
@@ -32,6 +33,20 @@
 
 REXCVAR_DEFINE_BOOL(d3d12_allow_variable_refresh_rate_and_tearing, true, "UI/D3D12",
                     "Allow variable refresh rate and tearing");
+
+REXCVAR_DEFINE_BOOL(d3d12_present_stats, false, "UI/D3D12",
+                    "M11 l92 (KI-076): one MCLA_PRESENT_STATS line per minute: monitor refresh, "
+                    "swap-chain tearing flag, presents, refreshes per displayed frame from "
+                    "IDXGISwapChain::GetFrameStatistics (sampled after every present) and a CPU "
+                    "present-interval histogram")
+    .lifecycle(rex::cvar::Lifecycle::kHotReload);
+
+REXCVAR_DEFINE_INT32(d3d12_present_sync_interval, 0, "UI/D3D12",
+                     "M11 l92 (KI-076): Present sync interval. 0: as before (flip at the next "
+                     "vblank, tearing flag when the swap chain allows it). 1: wait for one vblank "
+                     "(DXGI_PRESENT_ALLOW_TEARING is then never passed)")
+    .range(0, 1)
+    .lifecycle(rex::cvar::Lifecycle::kHotReload);
 
 namespace rex::ui::d3d12 {
 
@@ -1173,13 +1188,32 @@ Presenter::PaintResult D3D12Presenter::PaintAndPresentImpl(bool execute_ui_drawe
   // fullscreen is ever used in, the allow tearing flag must not be passed in
   // fullscreen, but DXGI fullscreen is largely unneeded with the flip
   // presentation model used in Direct3D 12).
+  // l92 (KI-076): d3d12_present_sync_interval (0 keeps the call above).
+  const uint32_t present_sync_interval =
+      PresentSyncInterval(REXCVAR_GET(d3d12_present_sync_interval));
+  if (int32_t(present_sync_interval) != present_sync_interval_logged_) {
+    if (present_sync_interval_logged_ >= 0 || present_sync_interval) {
+      REXLOG_INFO("MCLA_PRESENT_STATS v={} kind=sync_interval value={}", kPresentStatsLineVersion,
+                  present_sync_interval);
+    }
+    present_sync_interval_logged_ = int32_t(present_sync_interval);
+  }
   HRESULT present_result = paint_context_.swap_chain->Present(
-      0, DXGI_PRESENT_RESTART |
-             (paint_context_.swap_chain_allows_tearing ? DXGI_PRESENT_ALLOW_TEARING : 0));
+      present_sync_interval,
+      DXGI_PRESENT_RESTART | (PresentMayPassAllowTearing(present_sync_interval,
+                                                         paint_context_.swap_chain_allows_tearing)
+                                  ? DXGI_PRESENT_ALLOW_TEARING
+                                  : 0));
   // Even if presentation has failed, work might have been enqueued anyway
   // internally before the failure according to Jesse Natalie from the DirectX
   // Discord server.
   paint_context_.present_submission_tracker.NextSubmission();
+  if (SUCCEEDED(present_result) && REXCVAR_GET(d3d12_present_stats)) {
+    NotePresentStats(present_sync_interval);
+  } else if (present_stats_was_enabled_ && !REXCVAR_GET(d3d12_present_stats)) {
+    present_stats_was_enabled_ = false;
+    present_stats_ = {};
+  }
   if (SUCCEEDED(present_result)) {
     uint64_t last_presented_guest_output_sequence =
         last_presented_guest_output_sequence_.load(std::memory_order_relaxed);
@@ -1577,6 +1611,60 @@ bool D3D12Presenter::InitializeSurfaceIndependent() {
   }
 
   return InitializeCommonSurfaceIndependent();
+}
+
+void D3D12Presenter::NotePresentStats(uint32_t sync_interval) {
+  IDXGISwapChain3* swap_chain = paint_context_.swap_chain.Get();
+  if (!swap_chain) {
+    return;
+  }
+  const uint64_t now_us = uint64_t(std::chrono::duration_cast<std::chrono::microseconds>(
+                                       std::chrono::steady_clock::now().time_since_epoch())
+                                       .count());
+  if (!present_stats_was_enabled_) {
+    present_stats_was_enabled_ = true;
+    present_stats_ = {};
+    REXLOG_INFO("MCLA_PRESENT_STATS v={} kind=start", kPresentStatsLineVersion);
+  }
+  present_stats_.NotePresent(now_us);
+  DXGI_FRAME_STATISTICS statistics = {};
+  const HRESULT statistics_result = swap_chain->GetFrameStatistics(&statistics);
+  if (SUCCEEDED(statistics_result)) {
+    present_stats_.NoteStatistics(PresentStatsSample::kOk, statistics.PresentCount,
+                                  statistics.SyncRefreshCount);
+  } else if (statistics_result == DXGI_ERROR_FRAME_STATISTICS_DISJOINT) {
+    present_stats_.NoteStatistics(PresentStatsSample::kDisjoint, 0, 0);
+  } else {
+    present_stats_.NoteStatistics(PresentStatsSample::kFailed, 0, 0);
+  }
+  if (!present_stats_.MinuteDue(now_us)) {
+    return;
+  }
+  // Monitor refresh of the output that holds most of the swap chain.
+  uint32_t refresh_hz = 0;
+  Microsoft::WRL::ComPtr<IDXGIOutput> output;
+  if (SUCCEEDED(swap_chain->GetContainingOutput(&output)) && output) {
+    DXGI_OUTPUT_DESC output_desc = {};
+    if (SUCCEEDED(output->GetDesc(&output_desc))) {
+      MONITORINFOEXW monitor_info = {};
+      monitor_info.cbSize = sizeof(monitor_info);
+      if (GetMonitorInfoW(output_desc.Monitor, &monitor_info)) {
+        DEVMODEW mode = {};
+        mode.dmSize = sizeof(mode);
+        if (EnumDisplaySettingsW(monitor_info.szDevice, ENUM_CURRENT_SETTINGS, &mode)) {
+          refresh_hz = mode.dmDisplayFrequency;
+        }
+      }
+    }
+  }
+  DXGI_SWAP_CHAIN_DESC1 desc = {};
+  uint32_t flags = 0;
+  if (SUCCEEDED(swap_chain->GetDesc1(&desc))) {
+    flags = desc.Flags;
+  }
+  REXLOG_INFO("{}", present_stats_.FormatLine(refresh_hz, paint_context_.swap_chain_allows_tearing,
+                                              sync_interval, flags));
+  present_stats_.ResetMinute(now_us);
 }
 
 }  // namespace rex::ui::d3d12

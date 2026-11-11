@@ -45,6 +45,7 @@
 #include <rex/graphics/util/livery_diag.h>
 #include <rex/graphics/readback_range.h>
 #include <rex/graphics/util/livery_diag2.h>
+#include <rex/graphics/util/occlusion_query_stats.h>
 #include <rex/graphics/util/deferred_fence_writes.h>
 #include <rex/graphics/util/readback_pending.h>
 #include <rex/graphics/util/readback_slots.h>
@@ -52,6 +53,7 @@
 #include <rex/graphics/util/frame_lead_limit.h>
 #include <rex/graphics/util/submission_stats.h>
 #include <rex/graphics/xenos.h>
+#include <rex/memory/read_watch.h>
 #include <rex/perf/perf_split.h>
 #include <rex/system/kernel_state.h>
 #include <rex/ui/d3d12/d3d12_descriptor_heap_pool.h>
@@ -369,6 +371,12 @@ class D3D12CommandProcessor : public CommandProcessor {
   // read-back copy whose submission is <= completed into guest memory (no
   // waits; only when completed advanced since the last call).
   void DeliverCompletedReadbacks(uint64_t completed);
+  // l92 (KI-074, d3d12_readback_read_watch): arms the read watch of a key
+  // just copied to guest memory (any thread; nothing while the switch is off).
+  void ReadWatchDeliver(uint64_t key, uint32_t base, uint32_t length);
+  // Command processor thread, every frame open: switch changes, the clock,
+  // hit lines; with `minute` the MCLA_RB_READ minute line.
+  void ReadWatchService(bool minute);
   // M11-007e: polls the fence, flushes, and (may_submit) ends the open
   // submission when the queue head waits for it and the command processor
   // is waiting or the GPU has run out of work.
@@ -560,6 +568,9 @@ class D3D12CommandProcessor : public CommandProcessor {
     // (steady_skip_episodes / steady_skip_longest) of the key.
     uint32_t steady_shadow_since_copy = 0;
     uint32_t steady_skip_run = 0;
+    // l92 (d3d12_readback_age_inject): the frame the key's held cadence copy
+    // first fell due (kReadbackAgeInjectNone: none).
+    uint64_t age_inject_due_frame = kReadbackAgeInjectNone;
     // M11-007b shape filter: the shape of the key's last evaluated resolve.
     bool shape_known = false;
     ReadbackSyncKeyShape shape;
@@ -645,6 +656,19 @@ class D3D12CommandProcessor : public CommandProcessor {
   // adaptive hold, and the frame-end gauge of the last closed frame (frames in
   // flight, the closed frame included; the adaptive trigger).
   FrameLeadStrictStats frame_lead_strict_stats_;
+  // l92 (KI-074 probes): occlusion query drains of the minute and the last
+  // result per guest address (bounded mode), held cadence copies of the
+  // minute (d3d12_readback_age_inject), and the read watch state.
+  OcclusionQueryStats occlusion_query_stats_;
+  std::unordered_map<uint32_t, uint64_t> occlusion_query_previous_;
+  uint64_t readback_age_injected_ = 0;
+  bool read_watch_was_enabled_ = false;
+  std::atomic<bool> read_watch_arm_allowed_{true};
+  rex::memory::ReadWatchBudget read_watch_budget_;
+  std::unordered_map<uint64_t, uint64_t> read_watch_minute_keys_;
+  std::unordered_map<std::string, uint64_t> read_watch_minute_readers_;
+  std::vector<rex::memory::ReadWatchHit> read_watch_hits_scratch_;
+  std::vector<std::pair<uint32_t, uint32_t>> read_watch_delivered_;
   FrameLeadAdaptiveState frame_lead_adaptive_;
   uint64_t last_frame_end_gauge_ = 0;
 

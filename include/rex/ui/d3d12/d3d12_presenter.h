@@ -19,6 +19,7 @@
 #include <rex/math.h>
 #include <rex/ui/d3d12/d3d12_provider.h>
 #include <rex/ui/d3d12/d3d12_submission_tracker.h>
+#include <rex/ui/present_stats.h>
 #include <rex/ui/presenter.h>
 #include <rex/ui/surface.h>
 
@@ -321,6 +322,12 @@ class D3D12Presenter final : public Presenter {
   // don't advance this telemetry.
   std::atomic<uint64_t> last_presented_guest_output_sequence_{0};
   uint64_t successful_guest_output_present_count_ = 0;
+
+  // l92 (M11 KI-076): d3d12_present_stats (serialized by paint ownership).
+  void NotePresentStats(uint32_t sync_interval);
+  PresentStatsAccumulator present_stats_;
+  bool present_stats_was_enabled_ = false;
+  int32_t present_sync_interval_logged_ = -1;
 
 #if defined(REX_HAS_FIDELITYFX_RUNTIME) && REX_HAS_FIDELITYFX_RUNTIME
   void* temporal_upscaler_context_ = nullptr;
