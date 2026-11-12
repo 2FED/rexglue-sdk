@@ -15,6 +15,7 @@
 #include <cinttypes>
 #include <cmath>
 #include <cstring>
+#include <optional>
 #include <string_view>
 
 #include <fmt/format.h>
@@ -123,6 +124,11 @@ CommandProcessor::CommandProcessor(GraphicsSystem* graphics_system,
       wrm_wake_event_(rex::thread::Event::CreateAutoResetEvent(false)) {
   assert_not_null(write_ptr_index_event_);
   assert_not_null(wrm_wake_event_);
+  // M11 l96 cp_draw_packet_tsc: start of the TSC rate calibration.
+  tsc_calibration_tsc_ = rex::perf::ReadTsc();
+  tsc_calibration_ns_ = uint64_t(std::chrono::duration_cast<std::chrono::nanoseconds>(
+                                     std::chrono::steady_clock::now().time_since_epoch())
+                                     .count());
 }
 
 void CommandProcessor::NotifyWaitRegMemWake() {
@@ -169,6 +175,19 @@ GraphicsPerformanceDiagnosticSnapshot CommandProcessor::GetPerformanceDiagnostic
       performance_command_draw_packet_count_.load(std::memory_order_relaxed);
   snapshot.command_draw_packet_us =
       performance_command_draw_packet_us_.load(std::memory_order_relaxed);
+  // M11 l96 cp_draw_packet_tsc: the TSC-timed draw packets, converted with
+  // the TSC rate measured since the processor was created.
+  if (const uint64_t ticks =
+          performance_command_draw_packet_tsc_ticks_.load(std::memory_order_relaxed)) {
+    const uint64_t now_ns = uint64_t(std::chrono::duration_cast<std::chrono::nanoseconds>(
+                                         std::chrono::steady_clock::now().time_since_epoch())
+                                         .count());
+    const double mhz = rex::perf::TscMhz(rex::perf::ReadTsc() - tsc_calibration_tsc_,
+                                         now_ns - tsc_calibration_ns_);
+    if (mhz > 0.0) {
+      snapshot.command_draw_packet_us += uint64_t(double(ticks) / mhz);
+    }
+  }
   snapshot.command_swap_packet_count =
       performance_command_swap_packet_count_.load(std::memory_order_relaxed);
   snapshot.command_swap_packet_us =
@@ -869,13 +888,97 @@ void CommandProcessor::ExecutePacket(uint32_t ptr, uint32_t count) {
   } while (reader.read_count());
 }
 
+// M11 l96 census: the opcode values the census header hardcodes.
+static_assert(cp_census_opcode::kDrawIndx == PM4_DRAW_INDX);
+static_assert(cp_census_opcode::kDrawIndx2 == PM4_DRAW_INDX_2);
+static_assert(cp_census_opcode::kImLoad == PM4_IM_LOAD);
+static_assert(cp_census_opcode::kImLoadImmediate == PM4_IM_LOAD_IMMEDIATE);
+static_assert(cp_census_opcode::kSetConstant == PM4_SET_CONSTANT);
+static_assert(cp_census_opcode::kSetConstant2 == PM4_SET_CONSTANT2);
+static_assert(cp_census_opcode::kLoadAluConstant == PM4_LOAD_ALU_CONSTANT);
+static_assert(cp_census_opcode::kSetShaderConstants == PM4_SET_SHADER_CONSTANTS);
+static_assert(cp_census_opcode::kWaitRegMem == PM4_WAIT_REG_MEM);
+static_assert(cp_census_opcode::kEventWrite == PM4_EVENT_WRITE);
+static_assert(cp_census_opcode::kEventWriteShd == PM4_EVENT_WRITE_SHD);
+static_assert(cp_census_opcode::kEventWriteExt == PM4_EVENT_WRITE_EXT);
+static_assert(cp_census_opcode::kEventWriteZpd == PM4_EVENT_WRITE_ZPD);
+static_assert(cp_census_opcode::kXeSwap == PM4_XE_SWAP);
+static_assert(cp_census_opcode::kIndirectBuffer == PM4_INDIRECT_BUFFER);
+static_assert(cp_census_opcode::kIndirectBufferPfd == PM4_INDIRECT_BUFFER_PFD);
+static_assert(cp_census_opcode::kNop == PM4_NOP);
+static_assert(cp_census_opcode::kMeInit == PM4_ME_INIT);
+static_assert(cp_census_opcode::kInterrupt == PM4_INTERRUPT);
+static_assert(cp_census_opcode::kRegRmw == PM4_REG_RMW);
+static_assert(cp_census_opcode::kRegToMem == PM4_REG_TO_MEM);
+static_assert(cp_census_opcode::kMemWrite == PM4_MEM_WRITE);
+static_assert(cp_census_opcode::kCondWrite == PM4_COND_WRITE);
+static_assert(cp_census_opcode::kVizQuery == PM4_VIZ_QUERY);
+static_assert(cp_census_opcode::kInvalidateState == PM4_INVALIDATE_STATE);
+static_assert(cp_census_opcode::kWaitForIdle == PM4_WAIT_FOR_IDLE);
+static_assert(cp_census_opcode::kContextUpdate == PM4_CONTEXT_UPDATE);
+static_assert(cp_census_opcode::kSetBinMask == PM4_SET_BIN_MASK);
+static_assert(cp_census_opcode::kSetBinSelect == PM4_SET_BIN_SELECT);
+static_assert(cp_census_opcode::kSetBinMaskLo == PM4_SET_BIN_MASK_LO);
+static_assert(cp_census_opcode::kSetBinMaskHi == PM4_SET_BIN_MASK_HI);
+static_assert(cp_census_opcode::kSetBinSelectLo == PM4_SET_BIN_SELECT_LO);
+static_assert(cp_census_opcode::kSetBinSelectHi == PM4_SET_BIN_SELECT_HI);
+
+CommandProcessor::PacketTiming CommandProcessor::BeginPacketTiming(
+    rex::perf::PerfPacketClass packet_class) {
+  PacketTiming timing;
+  const bool draw_tsc = draw_packet_tsc_ && packet_class == rex::perf::PerfPacketClass::kDraw;
+  if (packet_perf_) {
+    if (!PacketClassTimed(packet_class) ||
+        (!PacketClassTimedAlways(packet_class) && !packet_sampler_.Next())) {
+      return timing;
+    }
+    timing.perf = packet_perf_;
+    timing.charged = packet_perf_->charged;
+  } else if (!draw_tsc) {
+    return timing;
+  }
+  timing.on = true;
+  timing.start = rex::perf::ReadTsc();
+  return timing;
+}
+
+void CommandProcessor::EndPacketTiming(rex::perf::PerfPacketClass packet_class,
+                                       const PacketTiming& timing) {
+  if (!timing.on) {
+    return;
+  }
+  const uint64_t now = rex::perf::ReadTsc();
+  const uint64_t duration = now >= timing.start ? now - timing.start : 0;
+  const size_t index = size_t(packet_class);
+  const bool draw = packet_class == rex::perf::PerfPacketClass::kDraw;
+  if (timing.perf) {
+    const uint64_t nested = timing.perf->charged - timing.charged;
+    ++packet_counters_.class_sampled[index];
+    packet_counters_.class_ticks[index] += duration > nested ? duration - nested : 0;
+    if (draw) {
+      packet_counters_.draw_packet_ticks += duration;
+    }
+  }
+  if (draw && draw_packet_tsc_) {
+    // Single writer (this thread): plain read-modify-write, no lock prefix.
+    ++packet_counters_.draw_packet_tsc_packets;
+    performance_command_draw_packet_count_.store(
+        performance_command_draw_packet_count_.load(std::memory_order_relaxed) + 1,
+        std::memory_order_relaxed);
+    performance_command_draw_packet_tsc_ticks_.store(
+        performance_command_draw_packet_tsc_ticks_.load(std::memory_order_relaxed) + duration,
+        std::memory_order_relaxed);
+  }
+}
+
 bool CommandProcessor::ExecutePacket(memory::RingBuffer* reader) {
   if (deferred_memory_writes_pending_) {
-    PollDeferredMemoryWrites(false);
+    PollDeferredMemoryWritesAtPacket();
   }
   const uint32_t packet = reader->ReadAndSwap<uint32_t>();
   const uint32_t packet_type = packet >> 30;
   if (packet == 0) {
+    ++packet_counters_.zero;
     trace_writer_.WritePacketStart(uint32_t(reader->read_ptr() - 4), 1);
     trace_writer_.WritePacketEnd();
     return true;
@@ -885,11 +988,22 @@ bool CommandProcessor::ExecutePacket(memory::RingBuffer* reader) {
     REXGPU_WARN("GPU packet is CDCDCDCD - probably read uninitialized memory!");
   }
 
+  ++packet_counters_.type[packet_type];
   switch (packet_type) {
-    case 0x00:
-      return ExecutePacketType0(reader, packet);
-    case 0x01:
-      return ExecutePacketType1(reader, packet);
+    case 0x00: {
+      ++packet_counters_.class_count[size_t(rex::perf::PerfPacketClass::kType0)];
+      const PacketTiming timing = BeginPacketTiming(rex::perf::PerfPacketClass::kType0);
+      const bool result = ExecutePacketType0(reader, packet);
+      EndPacketTiming(rex::perf::PerfPacketClass::kType0, timing);
+      return result;
+    }
+    case 0x01: {
+      ++packet_counters_.class_count[size_t(rex::perf::PerfPacketClass::kType1)];
+      const PacketTiming timing = BeginPacketTiming(rex::perf::PerfPacketClass::kType1);
+      const bool result = ExecutePacketType1(reader, packet);
+      EndPacketTiming(rex::perf::PerfPacketClass::kType1, timing);
+      return result;
+    }
     case 0x02:
       return ExecutePacketType2(reader, packet);
     case 0x03:
@@ -965,6 +1079,9 @@ bool CommandProcessor::ExecutePacketType3(memory::RingBuffer* reader, uint32_t p
     return false;
   }
 
+  // M11 l96 census: opcodes include predicated-out packets, classes do not.
+  ++packet_counters_.opcode[opcode];
+
   // To handle nesting behavior when tracing we special case indirect buffers.
   if (opcode == PM4_INDIRECT_BUFFER) {
     trace_writer_.WritePacketStart(uint32_t(reader->read_ptr() - 4), 2);
@@ -983,6 +1100,10 @@ bool CommandProcessor::ExecutePacketType3(memory::RingBuffer* reader, uint32_t p
       return true;
     }
   }
+
+  const rex::perf::PerfPacketClass packet_class = ClassifyType3Opcode(opcode);
+  ++packet_counters_.class_count[size_t(packet_class)];
+  const PacketTiming packet_timing = BeginPacketTiming(packet_class);
 
   bool result = false;
   switch (opcode) {
@@ -1117,6 +1238,7 @@ bool CommandProcessor::ExecutePacketType3(memory::RingBuffer* reader, uint32_t p
       reader->AdvanceRead(count * sizeof(uint32_t));
       break;
   }
+  EndPacketTiming(packet_class, packet_timing);
 
   trace_writer_.WritePacketEnd();
   if (opcode == PM4_XE_SWAP) {
@@ -1723,8 +1845,12 @@ bool CommandProcessor::ExecutePacketType3Draw(memory::RingBuffer* reader, uint32
 
 bool CommandProcessor::ExecutePacketType3_DRAW_INDX(memory::RingBuffer* reader, uint32_t packet,
                                                     uint32_t count) {
-  const ScopedPerformanceDiagnostic diagnostic_scope(performance_command_draw_packet_count_,
-                                                     performance_command_draw_packet_us_);
+  // M11 l96 cp_draw_packet_tsc: on the TSC path EndPacketTiming records it.
+  std::optional<ScopedPerformanceDiagnostic> diagnostic_scope;
+  if (!draw_packet_tsc_) {
+    diagnostic_scope.emplace(performance_command_draw_packet_count_,
+                             performance_command_draw_packet_us_);
+  }
   // "initiate fetch of index buffer and draw"
   // Generally used by Xbox 360 Direct3D 9 for kDMA and kAutoIndex sources.
   // With a viz query token as the first one.
@@ -1742,8 +1868,12 @@ bool CommandProcessor::ExecutePacketType3_DRAW_INDX(memory::RingBuffer* reader, 
 
 bool CommandProcessor::ExecutePacketType3_DRAW_INDX_2(memory::RingBuffer* reader, uint32_t packet,
                                                       uint32_t count) {
-  const ScopedPerformanceDiagnostic diagnostic_scope(performance_command_draw_packet_count_,
-                                                     performance_command_draw_packet_us_);
+  // M11 l96 cp_draw_packet_tsc: on the TSC path EndPacketTiming records it.
+  std::optional<ScopedPerformanceDiagnostic> diagnostic_scope;
+  if (!draw_packet_tsc_) {
+    diagnostic_scope.emplace(performance_command_draw_packet_count_,
+                             performance_command_draw_packet_us_);
+  }
   // "draw using supplied indices in packet"
   // Generally used by Xbox 360 Direct3D 9 for kAutoIndex source.
   // No viz query token.
@@ -1852,8 +1982,11 @@ bool CommandProcessor::ExecutePacketType3_IM_LOAD(memory::RingBuffer* reader, ui
   assert_true(start == 0);
 
   trace_writer_.WriteMemoryRead(CpuToGpu(addr), size_dwords * 4);
+  // M11 l96: a pointer-based load (the memo of shader_im_load_memo applies).
+  shader_load_pointer_based_ = true;
   auto shader =
       LoadShader(shader_type, addr, memory_->TranslatePhysical<uint32_t*>(addr), size_dwords);
+  shader_load_pointer_based_ = false;
   switch (shader_type) {
     case xenos::ShaderType::kVertex:
       active_vertex_shader_ = shader;

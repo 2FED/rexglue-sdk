@@ -18,6 +18,7 @@
 #include <utility>
 
 #include <rex/assert.h>
+#include <rex/content_log.h>
 #include <rex/cvar.h>
 #include <rex/dbg.h>
 #include <rex/perf/counter.h>
@@ -121,6 +122,36 @@ REXCVAR_DEFINE_BOOL(cp_bulk_register_writes, false, "GPU/D3D12",
                     "registers are copied in one step, registers with a side effect still go "
                     "through the per-register path in order. Counters regs_bulk/regs_single/"
                     "bulk_runs in MCLA_PERF_SPLIT. Applied at the next frame")
+    .lifecycle(rex::cvar::Lifecycle::kHotReload);
+
+REXCVAR_DEFINE_INT32(cp_fence_poll_interval, 0, "GPU/D3D12",
+                     "M11 l96: rate limit of the deferred fence-write service at PM4 packet "
+                     "boundaries and draws while deferred fence writes are pending. 0 polls at "
+                     "every one (the previous behaviour); N polls when N such points have "
+                     "passed or 20 us have elapsed. WAIT_REG_MEM, the idle loop and the guest "
+                     "swap always poll; a fence is only ever stored later, never earlier. "
+                     "Counters fence_polls* in MCLA_PERF_SPLIT. Applied at the next frame")
+    .range(0, 4096)
+    .lifecycle(rex::cvar::Lifecycle::kHotReload);
+
+REXCVAR_DEFINE_BOOL(cp_draw_packet_tsc, false, "GPU/D3D12",
+                    "M11 l96: time the draw-packet diagnostic (command_draw_packet_us, "
+                    "draw_packet_ms) with the TSC instead of two steady_clock reads per draw "
+                    "packet. Applied at the next frame")
+    .lifecycle(rex::cvar::Lifecycle::kHotReload);
+
+REXCVAR_DEFINE_BOOL(shader_im_load_memo, false, "GPU/D3D12",
+                    "M11 l96: memoise pointer-based IM_LOAD packets by shader type, guest "
+                    "address, length and 8 guard dwords of the ucode, skipping the hash of the "
+                    "whole ucode on a hit. Guest memory writes are not tracked (see "
+                    "shader_im_load_memo_verify). Counters im_memo_* in MCLA_PERF_SPLIT. "
+                    "Applied at the next frame")
+    .lifecycle(rex::cvar::Lifecycle::kHotReload);
+
+REXCVAR_DEFINE_BOOL(shader_im_load_memo_verify, false, "GPU/D3D12",
+                    "M11 l96 diagnostic: with shader_im_load_memo, still hash the ucode on every "
+                    "memo hit, use the hashed result and count differences (im_memo_mismatch "
+                    "in MCLA_PERF_SPLIT)")
     .lifecycle(rex::cvar::Lifecycle::kHotReload);
 
 REXCVAR_DEFINE_BOOL(d3d12_fetch_identity_verify, false, "GPU/D3D12",
@@ -1923,6 +1954,9 @@ bool D3D12CommandProcessor::SetupContext() {
   readback_range_bridge_ = std::make_unique<ReadbackRangeBridge>(*this);
   rex::gpu::SetReadbackRangeProvider(readback_range_bridge_.get());
 
+  // M11 l96: the cost of the clock sources on this system (MCLA_CLOCK).
+  LogCpClockBench();
+
   return true;
 }
 
@@ -1958,6 +1992,8 @@ void D3D12CommandProcessor::ShutdownContext() {
   }
   readback_pending_.Clear();
   FreezeWatchdogStop();
+  // M11 l96: the memo points at shaders of the pipeline cache destroyed below.
+  shader_load_memo_.Clear();
   PerfSplitShutdown();
   AwaitAllQueueOperationsCompletion();
   // M11-007e: the GPU is idle; store whatever is left (also after a failed
@@ -2124,14 +2160,22 @@ void D3D12CommandProcessor::ShutdownContext() {
 }
 
 void D3D12CommandProcessor::WriteRegister(uint32_t index, uint32_t value) {
-  // M11-016: whether a fetch-constant write leaves the stored value unchanged
-  // (read before the base class stores it).
+  // The stored value before the base class stores the new one.
+  const uint32_t old_value =
+      index < RegisterFile::kRegisterCount ? register_file_->values[index] : 0;
+  // M11-016: whether a fetch-constant write leaves the stored value unchanged.
   const bool unchanged = index >= XE_GPU_REG_SHADER_CONSTANT_FETCH_00_0 &&
-                         index <= XE_GPU_REG_SHADER_CONSTANT_FETCH_31_5 &&
-                         register_file_->values[index] == value;
+                         index <= XE_GPU_REG_SHADER_CONSTANT_FETCH_31_5 && old_value == value;
   CommandProcessor::WriteRegister(index, value);
+  // M11 l96 draw identity census.
+  draw_identity_.dirty.NoteWrite(index, old_value, value);
 
   if (index >= XE_GPU_REG_SHADER_CONSTANT_000_X && index <= XE_GPU_REG_SHADER_CONSTANT_511_W) {
+    // M11 l96 census.
+    ++packet_counters_.alu_dw_written;
+    if (old_value == value) {
+      ++packet_counters_.alu_dw_unchanged;
+    }
     if (frame_open_) {
       uint32_t float_constant_index = (index - XE_GPU_REG_SHADER_CONSTANT_000_X) >> 2;
       if (float_constant_index >= 256) {
@@ -2176,6 +2220,39 @@ void D3D12CommandProcessor::InvalidateFetchDwords(uint32_t first_fetch_dword,
 void D3D12CommandProcessor::LatchFetchIdentityOptions() {
   fetch_identity_cache_ = REXCVAR_GET(d3d12_fetch_identity_cache);
   bulk_register_writes_ = REXCVAR_GET(cp_bulk_register_writes);
+  // M11 l96 lever 1 (one MCLA_CP_LEVER line at setup and at every change).
+  {
+    const uint32_t fence_poll_interval =
+        uint32_t(std::max(REXCVAR_GET(cp_fence_poll_interval), int32_t(0)));
+    const bool draw_packet_tsc = REXCVAR_GET(cp_draw_packet_tsc);
+    const bool memo = REXCVAR_GET(shader_im_load_memo);
+    const bool memo_verify = REXCVAR_GET(shader_im_load_memo_verify);
+    const uint64_t now_ns = uint64_t(std::chrono::duration_cast<std::chrono::nanoseconds>(
+                                         std::chrono::steady_clock::now().time_since_epoch())
+                                         .count());
+    const double tsc_mhz = rex::perf::TscMhz(rex::perf::ReadTsc() - tsc_calibration_tsc_,
+                                             now_ns - tsc_calibration_ns_);
+    if (!cp_lever_latched_ || fence_poll_interval != fence_poll_gate_.interval() ||
+        draw_packet_tsc != draw_packet_tsc_ || memo != shader_load_memo_on_ ||
+        memo_verify != shader_load_memo_verify_) {
+      if (memo && !shader_load_memo_on_) {
+        shader_load_memo_.Clear();
+      }
+      if (!cp_lever_latched_ || fence_poll_interval != fence_poll_gate_.interval()) {
+        fence_poll_gate_.Configure(fence_poll_interval, FencePollMaxTicks(tsc_mhz));
+      }
+      cp_lever_latched_ = true;
+      REXGPU_INFO(
+          "MCLA_CP_LEVER v=1 fence_poll_interval={} fence_poll_max_us={} draw_packet_tsc={} "
+          "im_memo={} im_memo_verify={} frame={}",
+          fence_poll_interval, kFencePollMaxUs, int(draw_packet_tsc), int(memo), int(memo_verify),
+          frame_current_);
+    }
+    fence_poll_gate_.SetMaxTicks(FencePollMaxTicks(tsc_mhz));
+    draw_packet_tsc_ = draw_packet_tsc;
+    shader_load_memo_on_ = memo;
+    shader_load_memo_verify_ = memo_verify;
+  }
   if (texture_cache_) {
     texture_cache_->SetFetchIdentityOptions(fetch_identity_cache_,
                                             REXCVAR_GET(d3d12_fetch_identity_verify));
@@ -2217,7 +2294,12 @@ void D3D12CommandProcessor::WriteRegistersFromMem(uint32_t start_index, uint32_t
 
   if (start_index >= XE_GPU_REG_SHADER_CONSTANT_000_X &&
       end_index <= XE_GPU_REG_SHADER_CONSTANT_511_W) {
-    memory::copy_and_swap(register_file_->values + start_index, base, num_registers);
+    // M11 l96 census: the same store as copy_and_swap, counting the dwords
+    // whose value does not change.
+    packet_counters_.alu_dw_written += num_registers;
+    packet_counters_.alu_dw_unchanged +=
+        StoreSwappedCountUnchanged(register_file_->values + start_index, base, num_registers);
+    draw_identity_.dirty.const_written = true;
     if (frame_open_) {
       uint32_t first_float_constant = (start_index - XE_GPU_REG_SHADER_CONSTANT_000_X) >> 2;
       uint32_t last_float_constant = (end_index - XE_GPU_REG_SHADER_CONSTANT_000_X) >> 2;
@@ -2243,6 +2325,7 @@ void D3D12CommandProcessor::WriteRegistersFromMem(uint32_t start_index, uint32_t
 
   if (start_index >= XE_GPU_REG_SHADER_CONSTANT_BOOL_000_031 &&
       end_index <= XE_GPU_REG_SHADER_CONSTANT_LOOP_31) {
+    draw_identity_.dirty.const_written = true;
     memory::copy_and_swap(register_file_->values + start_index, base, num_registers);
     cbuffer_binding_bool_loop_.up_to_date = false;
     return;
@@ -2250,6 +2333,7 @@ void D3D12CommandProcessor::WriteRegistersFromMem(uint32_t start_index, uint32_t
 
   if (start_index >= XE_GPU_REG_SHADER_CONSTANT_FETCH_00_0 &&
       end_index <= XE_GPU_REG_SHADER_CONSTANT_FETCH_31_5) {
+    draw_identity_.dirty.const_written = true;
     uint32_t first_fetch_dword = start_index - XE_GPU_REG_SHADER_CONSTANT_FETCH_00_0;
     if (fetch_identity_cache_) {
       // M11-016: store and invalidate only the dwords whose value changes.
@@ -2287,6 +2371,10 @@ void D3D12CommandProcessor::WriteRegistersFromMem(uint32_t start_index, uint32_t
     static const BulkRegisterWriteTable bulk_table_logged = make_table(true);
     auto* gpu_logger = ::rex::GetLoggerRaw(::rex::log::gpu());
     const bool unknown_logged = gpu_logger && gpu_logger->should_log(spdlog::level::debug);
+    // M11 l96 draw identity: the plain registers are stored without the
+    // per-register path.
+    NoteDrawStateRange(draw_identity_.dirty, register_file_->values, RegisterFile::kRegisterCount,
+                       start_index, base, num_registers);
     WriteRegisterRunsBulk(
         register_file_->values, unknown_logged ? bulk_table_logged : bulk_table, start_index, base,
         num_registers, [this](uint32_t index, uint32_t value) { WriteRegister(index, value); },
@@ -2315,6 +2403,12 @@ void D3D12CommandProcessor::IssueSwap(uint32_t frontbuffer_ptr, uint32_t frontbu
                                       uint32_t frontbuffer_height) {
   SCOPE_profile_cpu_f("gpu");
   rex::perf::ScopedPerfRegion perf_present(perf_split_active_, rex::perf::PerfRegion::kPresent);
+  // M11 l96 cp_fence_poll_interval: the guest swap (frame boundary) always
+  // services the deferred fence writes.
+  if (deferred_memory_writes_pending_ && fence_poll_gate_.interval()) {
+    fence_poll_gate_.ShouldPoll(FencePollPoint::kFrame, [] { return rex::perf::ReadTsc(); });
+    ServiceDeferredFenceWrites(false, false);
+  }
   vertex_buffers_in_sync_[0] = 0;
   vertex_buffers_in_sync_[1] = 0;
 
@@ -2772,7 +2866,33 @@ void D3D12CommandProcessor::OnPrimaryBufferEnd() {
 
 Shader* D3D12CommandProcessor::LoadShader(xenos::ShaderType shader_type, uint32_t guest_address,
                                           const uint32_t* host_address, uint32_t dword_count) {
-  return pipeline_cache_->LoadShader(shader_type, host_address, dword_count);
+  // M11 l96 census and shader_im_load_memo.
+  const bool pointer_based = shader_load_pointer_based_;
+  if (pointer_based) {
+    ++packet_counters_.im_loads;
+  } else {
+    ++packet_counters_.im_load_imm;
+  }
+  packet_counters_.im_load_dw += dword_count;
+  auto hash_load = [&]() -> const void* {
+    ++packet_counters_.im_load_hashes;
+    rex::perf::PerfSplitAccumulator* perf = perf_split_active_;
+    if (!perf || !packet_sampler_.Next()) {
+      return pipeline_cache_->LoadShader(shader_type, host_address, dword_count);
+    }
+    const uint64_t start = rex::perf::ReadTsc();
+    const void* shader = pipeline_cache_->LoadShader(shader_type, host_address, dword_count);
+    const uint64_t end = rex::perf::ReadTsc();
+    ++packet_counters_.im_load_hash_sampled;
+    packet_counters_.im_load_hash_ticks += end >= start ? end - start : 0;
+    return shader;
+  };
+  const void* shader = pointer_based && shader_load_memo_on_
+                           ? MemoizedShaderLoad(shader_load_memo_, shader_load_memo_verify_,
+                                                uint32_t(shader_type), guest_address, host_address,
+                                                dword_count, hash_load, packet_counters_)
+                           : hash_load();
+  return static_cast<D3D12Shader*>(const_cast<void*>(shader));
 }
 
 namespace {
@@ -3349,6 +3469,7 @@ void D3D12CommandProcessor::HonourReadbackEnsureSubmitRequest() {
 void D3D12CommandProcessor::OnIdlePoll() {
   HonourReadbackEnsureSubmitRequest();
   if (deferred_memory_writes_pending_) {
+    fence_poll_gate_.ShouldPoll(FencePollPoint::kIdle, [] { return rex::perf::ReadTsc(); });
     ServiceDeferredFenceWrites(true, true);
   }
 }
@@ -3604,10 +3725,45 @@ void D3D12CommandProcessor::ReadWatchService(bool minute) {
   read_watch_arm_allowed_.store(true, std::memory_order_relaxed);
 }
 
+void D3D12CommandProcessor::ServiceDeferredFenceWritesGated(FencePollPoint point, bool waiting,
+                                                            bool may_submit) {
+  if (!fence_poll_gate_.ShouldPoll(point, [] { return rex::perf::ReadTsc(); })) {
+    ++packet_counters_.fence_polls_skipped;
+    return;
+  }
+  const bool draw = point == FencePollPoint::kDraw;
+  if (draw) {
+    ++packet_counters_.fence_polls_draw;
+  } else {
+    ++packet_counters_.fence_polls_pkt;
+  }
+  rex::perf::PerfSplitAccumulator* perf = perf_split_active_;
+  if (!perf || !packet_sampler_.Next()) {
+    ServiceDeferredFenceWrites(waiting, may_submit);
+    return;
+  }
+  const uint64_t start = rex::perf::ReadTsc();
+  const uint64_t charged = perf->charged;
+  ServiceDeferredFenceWrites(waiting, may_submit);
+  const uint64_t end = rex::perf::ReadTsc();
+  const uint64_t duration = end >= start ? end - start : 0;
+  const uint64_t nested = perf->charged - charged;
+  const uint64_t ticks = duration > nested ? duration - nested : 0;
+  if (draw) {
+    ++packet_counters_.fence_poll_draw_sampled;
+    packet_counters_.fence_poll_draw_ticks += ticks;
+  } else {
+    ++packet_counters_.fence_poll_pkt_sampled;
+    packet_counters_.fence_poll_pkt_ticks += ticks;
+  }
+}
+
 void D3D12CommandProcessor::ServiceDeferredFenceWrites(bool waiting, bool may_submit) {
   if (!submission_fence_) {
     return;
   }
+  // M11 l96 census: one completed-value read per service.
+  ++packet_counters_.fence_polls;
   const uint64_t completed = submission_fence_->GetCompletedValue();
   FlushDeferredFenceWrites(completed, waiting);
   if (fence_defer_queue_.empty()) {
@@ -3654,11 +3810,20 @@ void D3D12CommandProcessor::ServiceDeferredFenceWrites(bool waiting, bool may_su
 }
 
 void D3D12CommandProcessor::PollDeferredMemoryWrites(bool waiting) {
+  // Called by WAIT_REG_MEM only since l96 (packet boundaries use
+  // PollDeferredMemoryWritesAtPacket): always polls.
+  fence_poll_gate_.ShouldPoll(FencePollPoint::kWaitRegMem, [] { return rex::perf::ReadTsc(); });
   // Packet boundaries only flush; WAIT_REG_MEM (waiting) may also submit.
   ServiceDeferredFenceWrites(waiting, waiting);
 }
 
+void D3D12CommandProcessor::PollDeferredMemoryWritesAtPacket() {
+  // M11 l96: an optional poll point (cp_fence_poll_interval); only flushes.
+  ServiceDeferredFenceWritesGated(FencePollPoint::kPacket, false, false);
+}
+
 bool D3D12CommandProcessor::WaitIdleForDeferredMemoryWrites(rex::thread::WaitHandle* wake) {
+  fence_poll_gate_.ShouldPoll(FencePollPoint::kIdle, [] { return rex::perf::ReadTsc(); });
   ServiceDeferredFenceWrites(true, true);
   if (fence_defer_queue_.empty() || !submission_fence_ || !fence_defer_event_) {
     return false;
@@ -3935,6 +4100,14 @@ rex::perf::PerfSplitInputs D3D12CommandProcessor::PerfSplitCollectInputs() {
   in.counters.regs_bulk = bulk_register_counters_.regs_bulk;
   in.counters.regs_single = bulk_register_counters_.regs_single;
   in.counters.bulk_runs = bulk_register_counters_.bulk_runs;
+  // M11 l96 census and the CP thread's cycle count.
+  in.counters.packets = packet_counters_;
+  {
+    ULONG64 cycles = 0;
+    if (QueryThreadCycleTime(GetCurrentThread(), &cycles)) {
+      in.cp_cycles = cycles;
+    }
+  }
   PerfSplitThreadTimes(GetCurrentThread(), in.cp_user_100ns, in.cp_kernel_100ns);
   PerfSplitThreadTimes(static_cast<HANDLE>(deferred_command_list_.WorkerNativeHandle()),
                        in.replay_user_100ns, in.replay_kernel_100ns);
@@ -3984,8 +4157,110 @@ void D3D12CommandProcessor::PerfSplitEmit(const std::string& reason) {
   window.reason = reason;
   window.sample_div = perf_split_mode_ >= 2 ? 1 : rex::perf::kPerfSplitSampleDivisor;
   REXGPU_INFO("{}", rex::perf::FormatPerfSplitLine(window));
+  {
+    // M11 l96: the census detail of the same window.
+    CpPacketsLineOptions options;
+    options.fence_poll_interval = fence_poll_gate_.interval();
+    options.draw_packet_tsc = draw_packet_tsc_;
+    options.im_memo = shader_load_memo_on_;
+    options.im_memo_verify = shader_load_memo_verify_;
+    REXGPU_INFO("{}", FormatCpPacketsLine(reason, window.seq, perf_split_previous_.counters.packets,
+                                          current.counters.packets, window.tsc_mhz, options,
+                                          ReadCpSchedstat()));
+  }
   rex::perf::PublishPerfSplitSnapshot(window);
   perf_split_previous_ = current;
+}
+
+std::optional<CpSchedstat> D3D12CommandProcessor::ReadCpSchedstat() {
+  // M11 l96: the CP thread's Linux run-queue statistics, only under Wine /
+  // Proton (Z: maps the host root there) and only while the read works.
+  if (!cp_sched_available_) {
+    return std::nullopt;
+  }
+  if (!rex::content_log::RunningUnderWine()) {
+    cp_sched_available_ = false;
+    return std::nullopt;
+  }
+  std::optional<CpSchedstat> parsed;
+  DWORD error = 0;
+  HANDLE file = CreateFileW(L"Z:\\proc\\thread-self\\schedstat", GENERIC_READ,
+                            FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr, OPEN_EXISTING,
+                            FILE_ATTRIBUTE_NORMAL, nullptr);
+  if (file != INVALID_HANDLE_VALUE) {
+    char buffer[128];
+    DWORD read = 0;
+    if (ReadFile(file, buffer, DWORD(sizeof(buffer) - 1), &read, nullptr)) {
+      parsed = ParseSchedstat(std::string_view(buffer, read));
+    } else {
+      error = GetLastError();
+    }
+    CloseHandle(file);
+  } else {
+    error = GetLastError();
+  }
+  if (!parsed) {
+    cp_sched_available_ = false;
+    REXGPU_INFO("MCLA_CP_PACKETS v=1 kind=sched_unavailable error={}", error);
+    return std::nullopt;
+  }
+  std::optional<CpSchedstat> delta;
+  if (cp_sched_have_previous_) {
+    delta = SchedstatDelta(cp_sched_previous_, *parsed);
+  }
+  cp_sched_previous_ = *parsed;
+  cp_sched_have_previous_ = true;
+  return delta;
+}
+
+void D3D12CommandProcessor::LogCpClockBench() {
+  constexpr uint32_t kCalls = 100000;
+  CpClockBench bench;
+  bench.calls = kCalls;
+  bench.tsc_invariant = rex::perf::HasInvariantTsc();
+  bench.wine = rex::content_log::RunningUnderWine();
+  LARGE_INTEGER frequency{};
+  if (QueryPerformanceFrequency(&frequency)) {
+    bench.qpf = uint64_t(frequency.QuadPart);
+  }
+  auto now_ns = [] {
+    return uint64_t(std::chrono::duration_cast<std::chrono::nanoseconds>(
+                        std::chrono::steady_clock::now().time_since_epoch())
+                        .count());
+  };
+  const uint64_t tsc_begin = rex::perf::ReadTsc();
+  const uint64_t ns_begin = now_ns();
+  {
+    volatile int64_t sink = 0;
+    const uint64_t t0 = now_ns();
+    for (uint32_t i = 0; i < kCalls; ++i) {
+      LARGE_INTEGER value;
+      QueryPerformanceCounter(&value);
+      sink = value.QuadPart;
+    }
+    bench.qpc_ns = double(now_ns() - t0) / double(kCalls);
+    (void)sink;
+  }
+  {
+    volatile int64_t sink = 0;
+    const uint64_t t0 = now_ns();
+    for (uint32_t i = 0; i < kCalls; ++i) {
+      sink = std::chrono::steady_clock::now().time_since_epoch().count();
+    }
+    bench.steady_ns = double(now_ns() - t0) / double(kCalls);
+    (void)sink;
+  }
+  {
+    volatile uint64_t sink = 0;
+    const uint64_t t0 = now_ns();
+    for (uint32_t i = 0; i < kCalls; ++i) {
+      sink = rex::perf::ReadTsc();
+    }
+    bench.rdtsc_ns = double(now_ns() - t0) / double(kCalls);
+    (void)sink;
+  }
+  bench.tsc_mhz = rex::perf::TscMhz(rex::perf::ReadTsc() - tsc_begin, now_ns() - ns_begin);
+  REXGPU_INFO("{}", FormatCpClockLine(bench));
 }
 
 void D3D12CommandProcessor::PerfSplitFrameClose(bool minute_boundary) {
@@ -4006,12 +4281,15 @@ void D3D12CommandProcessor::PerfSplitFrameClose(bool minute_boundary) {
     perf_split_mode_ = mode;
     perf_split_.mode = mode;
     perf_split_active_ = mode ? &perf_split_ : nullptr;
+    // M11 l96: packet timing of the census.
+    packet_perf_ = perf_split_active_;
     shared_memory_->SetPerfSplitAccumulator(perf_split_active_,
                                             rex::thread::current_thread_system_id());
     rex::perf::SetPerfSplitActiveMode(mode);
     if (mode) {
       // The first window starts now.
       perf_split_previous_ = PerfSplitCollectInputs();
+      ReadCpSchedstat();
     }
     return;
   }
@@ -4216,6 +4494,7 @@ void D3D12CommandProcessor::PerfSplitShutdown() {
     PerfSplitEmit("exit");
     perf_split_mode_ = 0;
     perf_split_active_ = nullptr;
+    packet_perf_ = nullptr;
     if (shared_memory_) {
       shared_memory_->SetPerfSplitAccumulator(nullptr, 0);
     }
@@ -4350,9 +4629,10 @@ bool D3D12CommandProcessor::IssueDraw(xenos::PrimitiveType primitive_type, uint3
   MaybeKickReadbackSyncSubmission();
   HonourReadbackEnsureSubmitRequest();
   // M11-007e: a draw boundary; end the open submission early when the GPU
-  // has run out of work and a deferred fence waits for it.
+  // has run out of work and a deferred fence waits for it. M11 l96: an
+  // optional poll point (cp_fence_poll_interval).
   if (deferred_memory_writes_pending_) {
-    ServiceDeferredFenceWrites(false, true);
+    ServiceDeferredFenceWritesGated(FencePollPoint::kDraw, false, true);
   }
   if (!BeginSubmission(true)) {
     return false;
@@ -4542,6 +4822,19 @@ bool D3D12CommandProcessor::IssueDraw(xenos::PrimitiveType primitive_type, uint3
     return false;
   }
   perf_chain.Mark(rex::perf::PerfPhase::kBindings);
+  // M11 l96 draw identity census (draws that reached this point).
+  {
+    uint64_t render_target_key = CensusMixKey(bound_depth_and_color_render_target_bits,
+                                              render_target_cache_->LastUpdateRenderTargetKey());
+    if (host_render_targets_used) {
+      for (const uint32_t format : bound_depth_and_color_render_target_formats) {
+        render_target_key = CensusMixKey(render_target_key, format);
+      }
+    }
+    draw_identity_.Evaluate(uint64_t(reinterpret_cast<uintptr_t>(pipeline_handle)),
+                            render_target_key, active_vertex_shader(), active_pixel_shader(),
+                            packet_counters_);
+  }
   // Must not call anything that can change the descriptor heap from now on!
 
   // Ensure vertex buffers are resident.
@@ -7512,6 +7805,8 @@ bool D3D12CommandProcessor::UpdateBindings(const D3D12Shader* vertex_shader,
       return false;
     }
     std::memcpy(system_constants, &system_constants_, sizeof(system_constants_));
+    ++packet_counters_.cb_uploads;
+    packet_counters_.cb_upload_bytes += sizeof(system_constants_);
     cbuffer_binding_system_.up_to_date = true;
     current_graphics_root_up_to_date_ &= ~(1u << root_parameter_system_constants);
   }
@@ -7541,6 +7836,9 @@ bool D3D12CommandProcessor::UpdateBindings(const D3D12Shader* vertex_shader,
     }
     cbuffer_binding_float_vertex_.up_to_date = true;
     current_graphics_root_up_to_date_ &= ~(1u << root_parameter_float_constants_vertex);
+    ++packet_counters_.cb_uploads;
+    packet_counters_.cb_upload_bytes +=
+        sizeof(float) * 4 * std::max(float_constant_count_vertex, uint32_t(1));
   }
   if (!cbuffer_binding_float_pixel_.up_to_date) {
     uint8_t* float_constants = constant_buffer_pool_->Request(
@@ -7568,6 +7866,9 @@ bool D3D12CommandProcessor::UpdateBindings(const D3D12Shader* vertex_shader,
     }
     cbuffer_binding_float_pixel_.up_to_date = true;
     current_graphics_root_up_to_date_ &= ~(1u << root_parameter_float_constants_pixel);
+    ++packet_counters_.cb_uploads;
+    packet_counters_.cb_upload_bytes +=
+        sizeof(float) * 4 * std::max(float_constant_count_pixel, uint32_t(1));
   }
   if (!cbuffer_binding_bool_loop_.up_to_date) {
     constexpr uint32_t kBoolLoopConstantsSize = (8 + 32) * sizeof(uint32_t);
@@ -7581,6 +7882,8 @@ bool D3D12CommandProcessor::UpdateBindings(const D3D12Shader* vertex_shader,
                 kBoolLoopConstantsSize);
     cbuffer_binding_bool_loop_.up_to_date = true;
     current_graphics_root_up_to_date_ &= ~(1u << root_parameter_bool_loop_constants);
+    ++packet_counters_.cb_uploads;
+    packet_counters_.cb_upload_bytes += kBoolLoopConstantsSize;
   }
   if (!cbuffer_binding_fetch_.up_to_date) {
     constexpr uint32_t kFetchConstantsSize = 32 * 6 * sizeof(uint32_t);
@@ -7593,6 +7896,8 @@ bool D3D12CommandProcessor::UpdateBindings(const D3D12Shader* vertex_shader,
     std::memcpy(fetch_constants, &regs[XE_GPU_REG_SHADER_CONSTANT_FETCH_00_0], kFetchConstantsSize);
     cbuffer_binding_fetch_.up_to_date = true;
     current_graphics_root_up_to_date_ &= ~(1u << root_parameter_fetch_constants);
+    ++packet_counters_.cb_uploads;
+    packet_counters_.cb_upload_bytes += kFetchConstantsSize;
   }
 
   //
@@ -7806,6 +8111,10 @@ bool D3D12CommandProcessor::UpdateBindings(const D3D12Shader* vertex_shader,
     }
 
     if (!cbuffer_binding_descriptor_indices_vertex_.up_to_date) {
+      // M11 l96 draw identity: texture / sampler bindings rewritten.
+      if (texture_count_vertex || sampler_count_vertex) {
+        draw_identity_.bindings_written = true;
+      }
       uint32_t* descriptor_indices = reinterpret_cast<uint32_t*>(constant_buffer_pool_->Request(
           frame_current_,
           std::max(texture_count_vertex + sampler_count_vertex, size_t(1)) * sizeof(uint32_t),
@@ -7837,6 +8146,10 @@ bool D3D12CommandProcessor::UpdateBindings(const D3D12Shader* vertex_shader,
     }
 
     if (!cbuffer_binding_descriptor_indices_pixel_.up_to_date) {
+      // M11 l96 draw identity: texture / sampler bindings rewritten.
+      if (texture_count_pixel || sampler_count_pixel) {
+        draw_identity_.bindings_written = true;
+      }
       uint32_t* descriptor_indices = reinterpret_cast<uint32_t*>(constant_buffer_pool_->Request(
           frame_current_,
           std::max(texture_count_pixel + sampler_count_pixel, size_t(1)) * sizeof(uint32_t),
@@ -7979,6 +8292,12 @@ bool D3D12CommandProcessor::UpdateBindings(const D3D12Shader* vertex_shader,
       write_samplers_pixel = sampler_count_pixel != 0;
       bindful_samplers_written_vertex_ = false;
       bindful_samplers_written_pixel_ = false;
+    }
+
+    // M11 l96 draw identity: texture / sampler bindings rewritten.
+    if (write_textures_vertex || write_textures_pixel || write_samplers_vertex ||
+        write_samplers_pixel) {
+      draw_identity_.bindings_written = true;
     }
 
     // Write the descriptors.

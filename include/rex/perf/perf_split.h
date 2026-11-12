@@ -228,6 +228,89 @@ enum class PerfDrawExit : uint8_t {
   kPipelineSkip,  // skipped because its pipeline is still being created
 };
 
+// M11 l96 packet classes of the PM4 census (see PerfPacketCounters). Type-2
+// packets (NOPs) are only counted by type; INDIRECT_BUFFER is counted but
+// never timed (its time is that of the packets nested in it, which are timed
+// on their own).
+enum class PerfPacketClass : uint8_t {
+  kType0,       // type-0 register writes (one register or a range)
+  kType1,       // type-1 two-register writes
+  kDraw,        // DRAW_INDX, DRAW_INDX_2 (every packet timed)
+  kImLoad,      // IM_LOAD, IM_LOAD_IMMEDIATE
+  kConstant,    // SET_CONSTANT, SET_CONSTANT2, LOAD_ALU_CONSTANT, SET_SHADER_CONSTANTS
+  kWaitRegMem,  // WAIT_REG_MEM (every packet timed; the time includes its waits)
+  kEventWrite,  // EVENT_WRITE, EVENT_WRITE_SHD, EVENT_WRITE_EXT, EVENT_WRITE_ZPD
+  kSwap,        // XE_SWAP (every packet timed)
+  kIndirect,    // INDIRECT_BUFFER, INDIRECT_BUFFER_PFD (count only)
+  kOther,       // every other type-3 opcode
+  kCount,
+};
+
+inline constexpr const char* kPerfPacketClassNames[size_t(PerfPacketClass::kCount)] = {
+    "t0", "t1", "draw", "imload", "const", "wrm", "event", "swap", "indirect", "other"};
+
+inline constexpr size_t kPerfPacketOpcodeCount = 128;
+
+// M11 l96 command-processor census (cumulative, CP thread only, plain
+// integers; counted whether or not the split is on, timed only while it is
+// on). Copied into PerfSplitCounters::packets at collection.
+struct PerfPacketCounters {
+  // Packets by header type 0..3; `zero` = zero dwords (type-0 headers of
+  // value 0, which are skipped as no-ops before the type dispatch).
+  uint64_t type[4] = {};
+  uint64_t zero = 0;
+  // Type-3 packets by opcode (header bits 8..14), including predicated-out
+  // ones.
+  uint64_t opcode[kPerfPacketOpcodeCount] = {};
+  // Per class: packets, timed packets, and TSC ticks of the timed packets
+  // exclusive of the perf-split regions charged inside them.
+  uint64_t class_count[size_t(PerfPacketClass::kCount)] = {};
+  uint64_t class_sampled[size_t(PerfPacketClass::kCount)] = {};
+  uint64_t class_ticks[size_t(PerfPacketClass::kCount)] = {};
+  // Draw packets: inclusive TSC ticks (regions included).
+  uint64_t draw_packet_ticks = 0;
+  // Draw packets timed on the TSC path of cp_draw_packet_tsc.
+  uint64_t draw_packet_tsc_packets = 0;
+  // Deferred fence service (ServiceDeferredFenceWrites calls = completed
+  // fence value reads) and its packet-boundary / per-draw sources, the
+  // optional polls skipped by cp_fence_poll_interval and the sampled cost.
+  uint64_t fence_polls = 0;
+  uint64_t fence_polls_pkt = 0;
+  uint64_t fence_polls_draw = 0;
+  uint64_t fence_polls_skipped = 0;
+  uint64_t fence_poll_pkt_sampled = 0;
+  uint64_t fence_poll_pkt_ticks = 0;
+  uint64_t fence_poll_draw_sampled = 0;
+  uint64_t fence_poll_draw_ticks = 0;
+  // Shader loads: pointer IM_LOAD, IM_LOAD_IMMEDIATE, ucode dwords of both,
+  // ucode hashes (XXH3 + map lookup) and their sampled cost; the IM_LOAD memo
+  // (shader_im_load_memo).
+  uint64_t im_loads = 0;
+  uint64_t im_load_imm = 0;
+  uint64_t im_load_dw = 0;
+  uint64_t im_load_hashes = 0;
+  uint64_t im_load_hash_sampled = 0;
+  uint64_t im_load_hash_ticks = 0;
+  uint64_t im_memo_hit = 0;
+  uint64_t im_memo_miss = 0;
+  uint64_t im_memo_inval = 0;
+  uint64_t im_memo_mismatch = 0;
+  // Float (ALU) constant dwords written and those whose value did not
+  // change; constant-buffer uploads in UpdateBindings and their bytes.
+  uint64_t alu_dw_written = 0;
+  uint64_t alu_dw_unchanged = 0;
+  uint64_t cb_uploads = 0;
+  uint64_t cb_upload_bytes = 0;
+  // Draw identity (draws that reached the end of the bindings phase).
+  uint64_t draws_ident = 0;
+  uint64_t draws_state_same = 0;
+  uint64_t draws_value_same = 0;
+  uint64_t draws_pso_same = 0;
+  uint64_t draws_rt_same = 0;
+  uint64_t draws_tex_same = 0;
+  uint64_t draws_const_only = 0;
+};
+
 // Cumulative CP-thread counters (since the process started; only advanced
 // while the split is on).
 struct PerfSplitCounters {
@@ -267,6 +350,8 @@ struct PerfSplitCounters {
   uint64_t regs_bulk = 0;
   uint64_t regs_single = 0;
   uint64_t bulk_runs = 0;
+  // M11 l96 census (copied from the command processor at collection).
+  PerfPacketCounters packets;
 };
 
 class PerfSplitAccumulator {
@@ -474,6 +559,8 @@ struct PerfSplitInputs {
   uint64_t write_fault_us = 0;
   uint64_t gpu_busy_us = 0;
   uint64_t gpu_submissions = 0;
+  // M11 l96: QueryThreadCycleTime of the CP thread.
+  uint64_t cp_cycles = 0;
 };
 
 // X-macro field list of one window: (name, kind). kind Count = integer
@@ -481,7 +568,8 @@ struct PerfSplitInputs {
 // The order is the MCLA_PERF_SPLIT v=1 field order after the header fields.
 // Fields are only ever appended (M11-016 added fetch_dw_written ..
 // smp_memo_miss after gpu_submissions, l82 regs_bulk .. bulk_runs after
-// smp_memo_miss), so v=1 parsers keyed by name keep working.
+// smp_memo_miss, l96 pkt_t0 .. cp_mcycles after bulk_runs), so v=1 parsers
+// keyed by name keep working.
 #define REX_PERF_SPLIT_FIELDS(X) \
   X(frames, Count)               \
   X(draws, Count)                \
@@ -552,7 +640,52 @@ struct PerfSplitInputs {
   X(smp_memo_miss, Count)        \
   X(regs_bulk, Count)            \
   X(regs_single, Count)          \
-  X(bulk_runs, Count)
+  X(bulk_runs, Count)            \
+  X(pkt_t0, Count)               \
+  X(pkt_t1, Count)               \
+  X(pkt_t2, Count)               \
+  X(pkt_t3, Count)               \
+  X(pkt_zero, Count)             \
+  X(pkt_sampled, Count)          \
+  X(pkt_draw, Ms)                \
+  X(draw_pkt_tsc, Ms)            \
+  X(draw_pkt_outside, Ms)        \
+  X(pkt_t0, Ms)                  \
+  X(pkt_t1, Ms)                  \
+  X(pkt_imload, Ms)              \
+  X(pkt_const, Ms)               \
+  X(pkt_wrm, Ms)                 \
+  X(pkt_event, Ms)               \
+  X(pkt_swap, Ms)                \
+  X(pkt_other, Ms)               \
+  X(fence_polls, Count)          \
+  X(fence_polls_pkt, Count)      \
+  X(fence_polls_draw, Count)     \
+  X(fence_polls_skipped, Count)  \
+  X(fence_poll_pkt, Ms)          \
+  X(fence_poll_draw, Ms)         \
+  X(packets_unattributed, Ms)    \
+  X(im_loads, Count)             \
+  X(im_load_imm, Count)          \
+  X(im_load_dw, Count)           \
+  X(im_load_hashes, Count)       \
+  X(im_load_hash, Ms)            \
+  X(im_memo_hit, Count)          \
+  X(im_memo_miss, Count)         \
+  X(im_memo_inval, Count)        \
+  X(im_memo_mismatch, Count)     \
+  X(alu_dw_written, Count)       \
+  X(alu_dw_unchanged, Count)     \
+  X(cb_uploads, Count)           \
+  X(cb_upload, Kb)               \
+  X(draws_ident, Count)          \
+  X(draws_state_same, Count)     \
+  X(draws_value_same, Count)     \
+  X(draws_pso_same, Count)       \
+  X(draws_rt_same, Count)        \
+  X(draws_tex_same, Count)       \
+  X(draws_const_only, Count)     \
+  X(cp_mcycles, Count)
 
 struct PerfSplitWindow {
   uint64_t seq = 0;
@@ -713,6 +846,87 @@ inline PerfSplitWindow ComputePerfSplitWindow(const PerfSplitInputs& previous,
   w.regs_bulk = Delta(c.regs_bulk, p.regs_bulk);
   w.regs_single = Delta(c.regs_single, p.regs_single);
   w.bulk_runs = Delta(c.bulk_runs, p.bulk_runs);
+
+  // M11 l96 census.
+  const PerfPacketCounters& cq = c.packets;
+  const PerfPacketCounters& pq = p.packets;
+  w.pkt_t0 = Delta(cq.type[0], pq.type[0]);
+  w.pkt_t1 = Delta(cq.type[1], pq.type[1]);
+  w.pkt_t2 = Delta(cq.type[2], pq.type[2]);
+  w.pkt_t3 = Delta(cq.type[3], pq.type[3]);
+  w.pkt_zero = Delta(cq.zero, pq.zero);
+  // Timed (scaled) milliseconds of a packet class: sampled exclusive ticks
+  // scaled by packets / timed packets (1 for the classes timed on every
+  // packet).
+  auto class_ms = [&](PerfPacketClass k) {
+    const size_t i = size_t(k);
+    return ScaleSampled(TicksToMs(Delta(cq.class_ticks[i], pq.class_ticks[i]), mhz),
+                        Delta(cq.class_count[i], pq.class_count[i]),
+                        Delta(cq.class_sampled[i], pq.class_sampled[i]));
+  };
+  w.pkt_sampled = 0;
+  for (size_t i = 0; i < size_t(PerfPacketClass::kCount); ++i) {
+    const PerfPacketClass k = PerfPacketClass(i);
+    if (k != PerfPacketClass::kDraw && k != PerfPacketClass::kWaitRegMem &&
+        k != PerfPacketClass::kSwap) {
+      w.pkt_sampled += Delta(cq.class_sampled[i], pq.class_sampled[i]);
+    }
+  }
+  w.pkt_draw_ms = class_ms(PerfPacketClass::kDraw);
+  w.draw_pkt_tsc_ms = TicksToMs(Delta(cq.draw_packet_ticks, pq.draw_packet_ticks), mhz);
+  // Draw-packet time outside the (scaled) draw phases; both exclude regions.
+  w.draw_pkt_outside_ms = w.pkt_draw_ms - w.draw_ms;
+  w.pkt_t0_ms = class_ms(PerfPacketClass::kType0);
+  w.pkt_t1_ms = class_ms(PerfPacketClass::kType1);
+  w.pkt_imload_ms = class_ms(PerfPacketClass::kImLoad);
+  w.pkt_const_ms = class_ms(PerfPacketClass::kConstant);
+  w.pkt_wrm_ms = class_ms(PerfPacketClass::kWaitRegMem);
+  w.pkt_event_ms = class_ms(PerfPacketClass::kEventWrite);
+  w.pkt_swap_ms = class_ms(PerfPacketClass::kSwap);
+  w.pkt_other_ms = class_ms(PerfPacketClass::kOther);
+  w.fence_polls = Delta(cq.fence_polls, pq.fence_polls);
+  w.fence_polls_pkt = Delta(cq.fence_polls_pkt, pq.fence_polls_pkt);
+  w.fence_polls_draw = Delta(cq.fence_polls_draw, pq.fence_polls_draw);
+  w.fence_polls_skipped = Delta(cq.fence_polls_skipped, pq.fence_polls_skipped);
+  w.fence_poll_pkt_ms =
+      ScaleSampled(TicksToMs(Delta(cq.fence_poll_pkt_ticks, pq.fence_poll_pkt_ticks), mhz),
+                   w.fence_polls_pkt, Delta(cq.fence_poll_pkt_sampled, pq.fence_poll_pkt_sampled));
+  w.fence_poll_draw_ms = ScaleSampled(
+      TicksToMs(Delta(cq.fence_poll_draw_ticks, pq.fence_poll_draw_ticks), mhz), w.fence_polls_draw,
+      Delta(cq.fence_poll_draw_sampled, pq.fence_poll_draw_sampled));
+  // packets_other minus everything the census attributes to it: the timed
+  // packet classes outside the draws, the draw-packet time outside the draw
+  // phases, the WAIT_REG_MEM packet time beyond its waits and the
+  // packet-boundary fence polls (the per-draw polls are inside p_setup).
+  const double wrm_waits_ms = w.wrm_reg_ms + w.wrm_mem_ms;
+  w.packets_unattributed_ms = w.packets_other_ms -
+                              (w.pkt_t0_ms + w.pkt_t1_ms + w.pkt_imload_ms + w.pkt_const_ms +
+                               w.pkt_event_ms + w.pkt_swap_ms + w.pkt_other_ms) -
+                              w.draw_pkt_outside_ms - std::max(0.0, w.pkt_wrm_ms - wrm_waits_ms) -
+                              w.fence_poll_pkt_ms;
+  w.im_loads = Delta(cq.im_loads, pq.im_loads);
+  w.im_load_imm = Delta(cq.im_load_imm, pq.im_load_imm);
+  w.im_load_dw = Delta(cq.im_load_dw, pq.im_load_dw);
+  w.im_load_hashes = Delta(cq.im_load_hashes, pq.im_load_hashes);
+  w.im_load_hash_ms =
+      ScaleSampled(TicksToMs(Delta(cq.im_load_hash_ticks, pq.im_load_hash_ticks), mhz),
+                   w.im_load_hashes, Delta(cq.im_load_hash_sampled, pq.im_load_hash_sampled));
+  w.im_memo_hit = Delta(cq.im_memo_hit, pq.im_memo_hit);
+  w.im_memo_miss = Delta(cq.im_memo_miss, pq.im_memo_miss);
+  w.im_memo_inval = Delta(cq.im_memo_inval, pq.im_memo_inval);
+  w.im_memo_mismatch = Delta(cq.im_memo_mismatch, pq.im_memo_mismatch);
+  w.alu_dw_written = Delta(cq.alu_dw_written, pq.alu_dw_written);
+  w.alu_dw_unchanged = Delta(cq.alu_dw_unchanged, pq.alu_dw_unchanged);
+  w.cb_uploads = Delta(cq.cb_uploads, pq.cb_uploads);
+  w.cb_upload_kb = Delta(cq.cb_upload_bytes, pq.cb_upload_bytes) / 1024;
+  w.draws_ident = Delta(cq.draws_ident, pq.draws_ident);
+  w.draws_state_same = Delta(cq.draws_state_same, pq.draws_state_same);
+  w.draws_value_same = Delta(cq.draws_value_same, pq.draws_value_same);
+  w.draws_pso_same = Delta(cq.draws_pso_same, pq.draws_pso_same);
+  w.draws_rt_same = Delta(cq.draws_rt_same, pq.draws_rt_same);
+  w.draws_tex_same = Delta(cq.draws_tex_same, pq.draws_tex_same);
+  w.draws_const_only = Delta(cq.draws_const_only, pq.draws_const_only);
+  w.cp_mcycles = Delta(current.cp_cycles, previous.cp_cycles) / 1000000;
   return w;
 }
 

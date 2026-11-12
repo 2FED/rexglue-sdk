@@ -180,6 +180,22 @@ class RenderTargetCache {
   // each.
   uint32_t GetLastUpdateBoundRenderTargets(uint32_t* depth_and_color_formats_out = nullptr) const;
 
+  // M11 l96 draw identity: a key of the render targets bound by the last
+  // successful update (their objects, depth first); 0 off the host
+  // render-target path, where the render targets are register state.
+  uint64_t LastUpdateRenderTargetKey() const {
+    if (GetPath() != Path::kHostRenderTargets) {
+      return 0;
+    }
+    uint64_t key = 0;
+    for (size_t i = 0; i < 1 + xenos::kMaxColorRenderTargets; ++i) {
+      key = (key ^
+             uint64_t(reinterpret_cast<uintptr_t>(last_update_accumulated_render_targets_[i]))) *
+            0x100000001B3ull;
+    }
+    return key;
+  }
+
  protected:
   RenderTargetCache(const RegisterFile& register_file, const memory::Memory& memory,
                     TraceWriter* trace_writer, uint32_t draw_resolution_scale_x,

@@ -17,6 +17,7 @@
 #include <functional>
 #include <memory>
 #include <mutex>
+#include <optional>
 #include <queue>
 #include <string>
 #include <string_view>
@@ -26,6 +27,7 @@
 #include <rex/graphics/register_file.h>
 #include <rex/graphics/registers.h>
 #include <rex/graphics/trace_writer.h>
+#include <rex/graphics/util/cp_packet_census.h>
 #include <rex/graphics/util/wait_reg_mem_stats.h>
 #include <rex/graphics/xenos.h>
 #include <rex/memory.h>
@@ -331,6 +333,9 @@ class CommandProcessor {
   // (waiting = false) and in every WAIT_REG_MEM poll (waiting = true once
   // the packet really waits, after its first poll).
   virtual void PollDeferredMemoryWrites(bool /*waiting*/) {}
+  // M11 l96: the packet-boundary call of the above (a backend may rate-limit
+  // it with cp_fence_poll_interval; WAIT_REG_MEM keeps calling the above).
+  virtual void PollDeferredMemoryWritesAtPacket() { PollDeferredMemoryWrites(false); }
   // Idle loop, after the spin phase, while deferred_memory_writes_pending_:
   // true when the backend waited itself (bounded, waking on wake too), so
   // the idle loop skips its own ring-only wait.
@@ -463,6 +468,34 @@ class CommandProcessor {
   std::atomic<uint64_t> performance_command_swap_packet_us_{0};
   std::atomic<uint64_t> performance_command_interrupt_packet_count_{0};
   std::atomic<uint64_t> performance_command_interrupt_packet_us_{0};
+  // M11 l96 cp_draw_packet_tsc: draw-packet time measured with the TSC
+  // (converted to microseconds in the snapshot with a TSC rate calibrated
+  // since the processor was created).
+  std::atomic<uint64_t> performance_command_draw_packet_tsc_ticks_{0};
+  uint64_t tsc_calibration_tsc_ = 0;
+  uint64_t tsc_calibration_ns_ = 0;
+
+  // M11 l96 packet census (command processor thread only; see
+  // rex/graphics/util/cp_packet_census.h). Counted always; packets are timed
+  // only while packet_perf_ is set (the backend sets it while d3d12_perf_split
+  // is on): draw, WAIT_REG_MEM and swap packets every time, the other classes
+  // on a 1-in-16 sample, exclusive of the perf-split regions inside them.
+  rex::perf::PerfPacketCounters packet_counters_;
+  CpPacketSampler packet_sampler_;
+  rex::perf::PerfSplitAccumulator* packet_perf_ = nullptr;
+  // cp_draw_packet_tsc (latched by the backend at every frame start): the
+  // draw-packet diagnostic uses the TSC instead of two steady_clock reads.
+  bool draw_packet_tsc_ = false;
+  // True during the LoadShader call of a pointer-based IM_LOAD.
+  bool shader_load_pointer_based_ = false;
+  struct PacketTiming {
+    rex::perf::PerfSplitAccumulator* perf = nullptr;
+    uint64_t start = 0;
+    uint64_t charged = 0;
+    bool on = false;
+  };
+  PacketTiming BeginPacketTiming(rex::perf::PerfPacketClass packet_class);
+  void EndPacketTiming(rex::perf::PerfPacketClass packet_class, const PacketTiming& timing);
 
   // Some titles submit writes beyond the emulated register file range in PM4
   // packets. Preserve these values so dependent packet logic can still observe

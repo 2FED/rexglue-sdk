@@ -245,6 +245,7 @@ class D3D12CommandProcessor : public CommandProcessor {
   // M11-007e d3d12_fence_write_deferred (deferred_fence_writes.h).
   bool DeferGuestFenceWrite(uint32_t address, uint32_t value) override;
   void PollDeferredMemoryWrites(bool waiting) override;
+  void PollDeferredMemoryWritesAtPacket() override;
   bool WaitIdleForDeferredMemoryWrites(rex::thread::WaitHandle* wake) override;
 
   Shader* LoadShader(xenos::ShaderType shader_type, uint32_t guest_address,
@@ -904,6 +905,25 @@ class D3D12CommandProcessor : public CommandProcessor {
   BulkRegisterWriteCounters bulk_register_counters_;
   void PerfSplitEmit(const std::string& reason);
   void PerfSplitShutdown();
+
+  // M11 l96 lever 1 (latched with LatchFetchIdentityOptions): the fence poll
+  // gate of cp_fence_poll_interval, the IM_LOAD memo of shader_im_load_memo
+  // (shader_im_load_memo_verify), the draw identity census, the MCLA_CP_PACKETS
+  // line's run-queue statistics (Wine only) and the start-up MCLA_CLOCK line.
+  FencePollGate fence_poll_gate_;
+  ShaderLoadMemo shader_load_memo_;
+  bool shader_load_memo_on_ = false;
+  bool shader_load_memo_verify_ = false;
+  bool cp_lever_latched_ = false;
+  DrawIdentityTracker draw_identity_;
+  bool cp_sched_available_ = true;
+  bool cp_sched_have_previous_ = false;
+  CpSchedstat cp_sched_previous_;
+  std::optional<CpSchedstat> ReadCpSchedstat();
+  void LogCpClockBench();
+  // The optional fence poll points (packet boundary, draw) through the gate,
+  // with the census counts and the sampled cost.
+  void ServiceDeferredFenceWritesGated(FencePollPoint point, bool waiting, bool may_submit);
 
   // KI-069 CP freeze watchdog (d3d12_cp_freeze_watchdog_ms). The CP thread
   // publishes the frame counter and the IssueCopy state; the watchdog thread
