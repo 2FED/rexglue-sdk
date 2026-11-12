@@ -35,6 +35,7 @@
 #include <rex/thread.h>
 #include <rex/ui/d3d12/d3d12_presenter.h>
 #include <rex/ui/d3d12/d3d12_util.h>
+#include <rex/ui/low_latency.h>
 
 REXCVAR_DEFINE_BOOL(d3d12_bindless, true, "GPU/D3D12", "Use bindless resources where available")
     .lifecycle(rex::cvar::Lifecycle::kRequiresRestart);
@@ -6067,6 +6068,8 @@ bool D3D12CommandProcessor::BeginSubmission(bool is_guest_command) {
   // submission), do something like dropping the draw command that wanted to
   // open the frame.
   if (is_opening_frame) {
+    // l95: low-latency render submit start (a no-op while off).
+    rex::ui::low_latency::OnRenderSubmitStart();
     const uint32_t performance_slot = uint32_t(frame_current_ % kQueueFrames);
     ConsumePerformanceTimestamp(performance_slot);
     if (performance_timestamp_query_heap_ && rex::perf::IsFrameAuditEnabled()) {
@@ -6354,6 +6357,9 @@ bool D3D12CommandProcessor::EndSubmission(bool is_swap) {
       // l91: the adaptive d3d12_frame_lead_strict trigger of the next open.
       last_frame_end_gauge_ = frames_in_flight;
     }
+    // l95: low-latency render submit end of this swap (a no-op while off),
+    // with the frame-end lead gauge for the MCLA_LOWLAT minute line.
+    rex::ui::low_latency::OnRenderSubmitEnd(last_frame_end_gauge_);
     // l88: drops the completion FIFO entries that are no longer live (also
     // with d3d12_fence_write_deferred off, which never stores deferred fences).
     readback_pending_.OldestUndeliveredSubmission();

@@ -23,6 +23,7 @@
 #include <rex/ui/d3d12/d3d12_presenter.h>
 #include <rex/ui/d3d12/d3d12_provider.h>
 #include <rex/ui/d3d12/d3d12_util.h>
+#include <rex/ui/low_latency.h>
 #include <rex/ui/surface_win.h>
 
 #if defined(REX_HAS_FIDELITYFX_RUNTIME) && REX_HAS_FIDELITYFX_RUNTIME
@@ -1198,12 +1199,18 @@ Presenter::PaintResult D3D12Presenter::PaintAndPresentImpl(bool execute_ui_drawe
     }
     present_sync_interval_logged_ = int32_t(present_sync_interval);
   }
+  // l95: low-latency present markers, once per guest frame (frame 0 = off or no
+  // new guest image).
+  const uint64_t low_latency_frame_id =
+      guest_output_drawn_sequence ? guest_output_properties.frame_id : 0;
+  low_latency::OnPresentStart(low_latency_frame_id);
   HRESULT present_result = paint_context_.swap_chain->Present(
       present_sync_interval,
       DXGI_PRESENT_RESTART | (PresentMayPassAllowTearing(present_sync_interval,
                                                          paint_context_.swap_chain_allows_tearing)
                                   ? DXGI_PRESENT_ALLOW_TEARING
                                   : 0));
+  low_latency::OnPresentEnd(low_latency_frame_id);
   // Even if presentation has failed, work might have been enqueued anyway
   // internally before the failure according to Jesse Natalie from the DirectX
   // Discord server.

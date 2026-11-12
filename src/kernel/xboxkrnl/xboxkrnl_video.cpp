@@ -34,6 +34,7 @@
 #include <rex/system/xthread.h>
 #include <rex/system/xtypes.h>
 #include <rex/ui/flags.h>
+#include <rex/ui/low_latency.h>
 
 namespace {
 // Display gamma type: 0 - linear, 1 - sRGB (CRT), 2 - BT.709 (HDTV), 3 - power
@@ -452,6 +453,8 @@ void VdSwap_entry(mapped_void buffer_ptr,      // ptr into primary ringbuffer
     rex::system::XThread* swap_thread = rex::system::XThread::GetCurrentThread();
     rex::perf::NotePerfSplitRenderThread(swap_thread ? swap_thread->handle() : 0);
   }
+  // l95: low-latency simulation end / the guest swap ordinal (no-op while off).
+  rex::ui::low_latency::OnGuestSwap();
 
   // All of these parameters are REQUIRED.
   assert(buffer_ptr);

@@ -9,6 +9,7 @@ set(REXUI_CORE_SOURCES
     imgui_drawer.cpp
     immediate_drawer.cpp
     keybinds.cpp
+    low_latency.cpp
     menu_item.cpp
     presenter.cpp
     renderdoc_api.cpp
@@ -55,6 +56,7 @@ if(REXGLUE_USE_D3D12)
         d3d12/d3d12_cpu_descriptor_pool.cpp
         d3d12/d3d12_descriptor_heap_pool.cpp
         d3d12/d3d12_immediate_drawer.cpp
+        d3d12/d3d12_low_latency.cpp
         d3d12/d3d12_presenter.cpp
         d3d12/d3d12_provider.cpp
         d3d12/d3d12_submission_tracker.cpp
@@ -153,6 +155,18 @@ endif()
 
 # D3D12 backend dependencies
 if(REXGLUE_USE_D3D12)
+    # l95: low-latency backends (vendored MIT headers: NVIDIA NVAPI, AMD Anti-Lag 2).
+    target_include_directories(rexui SYSTEM PRIVATE
+        ${REXGLUE_ROOT}/thirdparty/nvapi
+        ${REXGLUE_ROOT}/thirdparty/amd_antilag2
+    )
+    target_compile_definitions(rexui PRIVATE REXUI_HAS_D3D12_LOW_LATENCY=1)
+    install(FILES ${REXGLUE_ROOT}/thirdparty/nvapi/License.txt
+        ${REXGLUE_ROOT}/thirdparty/nvapi/README-MCLA.md
+        DESTINATION ${CMAKE_INSTALL_DATADIR}/rexglue/thirdparty/nvapi)
+    install(FILES ${REXGLUE_ROOT}/thirdparty/amd_antilag2/LICENSE.txt
+        ${REXGLUE_ROOT}/thirdparty/amd_antilag2/README-MCLA.md
+        DESTINATION ${CMAKE_INSTALL_DATADIR}/rexglue/thirdparty/amd_antilag2)
     target_link_libraries(rexui PUBLIC
         dxgi
         dxguid

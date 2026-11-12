@@ -17,6 +17,7 @@
 #include <rex/ui/d3d12/d3d12_immediate_drawer.h>
 #include <rex/ui/d3d12/d3d12_presenter.h>
 #include <rex/ui/d3d12/d3d12_provider.h>
+#include <rex/ui/low_latency.h>
 
 #include <malloc.h>
 
@@ -65,6 +66,10 @@ std::unique_ptr<D3D12Provider> D3D12Provider::Create() {
 }
 
 D3D12Provider::~D3D12Provider() {
+  // l95: the low-latency layer lets go of the device first.
+  if (device_ != nullptr) {
+    rex::ui::low_latency::Shutdown(device_);
+  }
   if (graphics_analysis_ != nullptr) {
     graphics_analysis_->Release();
   }
@@ -463,6 +468,9 @@ bool D3D12Provider::Initialize() {
   // Get the graphics analysis interface, will silently fail if PIX is not
   // attached.
   pfn_dxgi_get_debug_interface1_(0, IID_PPV_ARGS(&graphics_analysis_));
+
+  // l95: the low-latency layer (default off; decided at the first frame).
+  rex::ui::low_latency::Init(device_, adapter_desc.VendorId);
 
   return true;
 }

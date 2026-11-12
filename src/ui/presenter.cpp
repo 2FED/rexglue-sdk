@@ -18,6 +18,7 @@
 #include <rex/cvar.h>
 #include <rex/logging.h>
 #include <rex/platform.h>
+#include <rex/ui/low_latency.h>
 #include <rex/ui/presenter.h>
 #include <rex/ui/window.h>
 
@@ -558,6 +559,7 @@ bool Presenter::RefreshGuestOutput(
   writable_properties.display_aspect_ratio_y = display_aspect_ratio_y;
   writable_properties.is_8bpc = false;
   writable_properties.sequence = 0;
+  writable_properties.frame_id = 0;
   bool is_active = writable_properties.IsActive();
   if (is_active) {
     if (!RefreshGuestOutputImpl(guest_output_mailbox_writable_, frontbuffer_width,
@@ -572,6 +574,8 @@ bool Presenter::RefreshGuestOutput(
       return false;
     }
     writable_properties.sequence = ++guest_output_sequence_;
+    // l95: the frame just closed by the command processor (0 while off).
+    writable_properties.frame_id = low_latency::CurrentRenderFrameId();
     assert_not_zero(writable_properties.sequence);
     guest_output_active_last_refresh_ = true;
   } else {

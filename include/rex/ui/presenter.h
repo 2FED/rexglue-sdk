@@ -410,6 +410,9 @@ class Presenter {
     // output refresh has completed successfully and immediately before the
     // image is published to the mailbox. Zero means inactive / unpublished.
     uint64_t sequence;
+    // l95: the low-latency frame id (command-processor swap ordinal) of the
+    // image; 0 when the low-latency layer is off.
+    uint64_t frame_id;
     // At least any value being 0 here means the guest output is disabled for
     // this frame.
     uint32_t frontbuffer_width;
@@ -429,6 +432,7 @@ class Presenter {
 
     void SetToInactive() {
       sequence = 0;
+      frame_id = 0;
       frontbuffer_width = 0;
       frontbuffer_height = 0;
       display_aspect_ratio_x = 0;
