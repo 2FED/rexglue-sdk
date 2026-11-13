@@ -56,6 +56,10 @@ class D3D12RenderTargetCache final : public RenderTargetCache {
   bool Initialize();
   void Shutdown(bool from_destructor = false);
   void EmitRenderAuditSummaries(const char* phase);
+  // l99 MCLA_VRAM_SDK: host render target bytes (tracked at creation and
+  // destruction) and the EDRAM buffer.
+  uint64_t HostRenderTargetBytes() const;
+  uint64_t EdramBufferBytes() const { return edram_buffer_bytes_; }
 
   void CompletedSubmissionUpdated();
   void BeginSubmission();
@@ -181,6 +185,7 @@ class D3D12RenderTargetCache final : public RenderTargetCache {
   //  copied to a different buffer - the same range may have ROV-owned color and
   //  host float32 depth at the same time).
   ID3D12Resource* edram_buffer_ = nullptr;
+  uint64_t edram_buffer_bytes_ = 0;  // l99
   D3D12_RESOURCE_STATES edram_buffer_state_;
   EdramBufferModificationStatus edram_buffer_modification_status_ =
       EdramBufferModificationStatus::kUnmodified;
@@ -245,7 +250,12 @@ class D3D12RenderTargetCache final : public RenderTargetCache {
           descriptor_srv_stencil_(std::move(descriptor_srv_stencil)),
           resource_state_(resource_state) {}
 
+    ~D3D12RenderTarget() override;
+
     ID3D12Resource* resource() const { return resource_.Get(); }
+    // l99: the resource's allocation size, added to the process-wide render
+    // target total (subtracted again by the destructor).
+    void TrackBytes(uint64_t bytes);
     const ui::d3d12::D3D12CpuDescriptorPool::Descriptor& descriptor_draw() const {
       return descriptor_draw_;
     }
@@ -278,6 +288,7 @@ class D3D12RenderTargetCache final : public RenderTargetCache {
 
    private:
     Microsoft::WRL::ComPtr<ID3D12Resource> resource_;
+    uint64_t tracked_bytes_ = 0;
     ui::d3d12::D3D12CpuDescriptorPool::Descriptor descriptor_draw_;
     ui::d3d12::D3D12CpuDescriptorPool::Descriptor descriptor_load_separate_;
     // Texture SRV non-shader-visible descriptors, to prepare shader-visible

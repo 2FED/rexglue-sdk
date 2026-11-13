@@ -77,6 +77,8 @@ bool D3D12SharedMemory::Initialize() {
       Shutdown();
       return false;
     }
+    // l99: the whole buffer is resident (tiled buffers grow with their heaps).
+    buffer_resident_bytes_ = kBufferSize;
   }
   buffer_gpu_address_ = buffer_->GetGPUVirtualAddress();
   buffer_uav_writes_commit_needed_ = false;
@@ -155,6 +157,7 @@ void D3D12SharedMemory::Shutdown(bool from_destructor) {
     heap->Release();
   }
   buffer_tiled_heaps_.clear();
+  buffer_resident_bytes_ = 0;
 
   // If calling from the destructor, the SharedMemory destructor will call
   // ShutdownCommon.
@@ -319,6 +322,10 @@ void D3D12SharedMemory::InitializeTraceCompleteDownloads() {
   ResetTraceDownload();
 }
 
+uint64_t D3D12SharedMemory::UploadPoolBytes() const {
+  return upload_buffer_pool_ ? upload_buffer_pool_->AllocatedBytes() : 0;
+}
+
 void D3D12SharedMemory::ResetTraceDownload() {
   ui::d3d12::util::ReleaseAndNull(trace_download_buffer_);
   ReleaseTraceDownloadRanges();
@@ -347,6 +354,7 @@ bool D3D12SharedMemory::AllocateSparseHostGpuMemoryRange(uint32_t offset_allocat
     return false;
   }
   buffer_tiled_heaps_.push_back(heap);
+  buffer_resident_bytes_ += length_bytes;
 
   D3D12_TILED_RESOURCE_COORDINATE region_start_coordinates;
   region_start_coordinates.X = offset_bytes / D3D12_TILED_RESOURCE_TILE_SIZE_IN_BYTES;

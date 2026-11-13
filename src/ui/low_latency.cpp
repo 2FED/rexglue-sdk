@@ -322,6 +322,7 @@ void Controller::OnSimulationStart(const Config& config) {
     lead_->sleeping.store(!governor_.backed_off, std::memory_order_relaxed);
     lead_->last_sleep_ok.store(sleep_ok, std::memory_order_relaxed);
     lead_->last_sleep_frame.store(sim.frame_id, std::memory_order_release);
+    lead_->sleep_us_total.fetch_add(presleep_us + driver_us, std::memory_order_relaxed);
     minute_.sleep_hist.Add(presleep_us + driver_us);
     minute_.presleep_us += presleep_us;
     minute_.spin_cycles += c1 > c0 ? c1 - c0 : 0;
@@ -675,6 +676,10 @@ LeadStateInputs QueryLeadState() {
   s.markers_only = g_lead.markers_only.load(std::memory_order_relaxed);
   s.sleeping = g_lead.sleeping.load(std::memory_order_relaxed);
   return s;
+}
+
+uint64_t SleepMicrosecondsTotal() {
+  return g_lead.sleep_us_total.load(std::memory_order_relaxed);
 }
 
 void OnSimulationStart(uint64_t) {

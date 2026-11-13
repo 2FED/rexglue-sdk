@@ -118,6 +118,9 @@ struct LeadAtomics {
   std::atomic<bool> last_sleep_ok{false};
   std::atomic<bool> markers_only{false};
   std::atomic<bool> sleeping{false};
+  // l99 (MCLA_HITCH ll_sleep_ms): microseconds slept so far (pre-sleep plus
+  // the driver sleep), added after each sleep.
+  std::atomic<uint64_t> sleep_us_total{0};
 };
 
 // ---------------------------------------------------------------------------
@@ -483,6 +486,9 @@ bool Active();
 // l97: the state for the command processor's strict-replacement decision
 // (lock-free; atomics only).
 LeadStateInputs QueryLeadState();
+// l99: microseconds the low-latency sleep has slept so far (0 while off;
+// lock-free).
+uint64_t SleepMicrosecondsTotal();
 
 void OnSimulationStart(uint64_t frame_id = 0);
 void OnGuestSwap();

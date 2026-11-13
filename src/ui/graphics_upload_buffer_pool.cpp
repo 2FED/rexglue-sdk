@@ -22,6 +22,17 @@ GraphicsUploadBufferPool::~GraphicsUploadBufferPool() {
   ClearCache();
 }
 
+uint64_t GraphicsUploadBufferPool::AllocatedBytes() const {
+  uint64_t pages = 0;
+  for (const Page* page = writable_first_; page; page = page->next_) {
+    ++pages;
+  }
+  for (const Page* page = submitted_first_; page; page = page->next_) {
+    ++pages;
+  }
+  return pages * uint64_t(page_size_);
+}
+
 void GraphicsUploadBufferPool::Reclaim(uint64_t completed_submission_index) {
   while (submitted_first_) {
     if (submitted_first_->last_submission_index_ > completed_submission_index) {

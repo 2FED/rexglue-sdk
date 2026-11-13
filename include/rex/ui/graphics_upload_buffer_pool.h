@@ -39,6 +39,10 @@ class GraphicsUploadBufferPool {
   // implementation doesn't require explicit flushing.
   void FlushWrites();
 
+  // l99 MCLA_VRAM_SDK: pages held (writable and submitted) times the page
+  // size; walks the page lists (call rarely).
+  uint64_t AllocatedBytes() const;
+
  protected:
   // Extended by the implementation.
   struct Page {

@@ -22,6 +22,7 @@
 #include <rex/graphics/pipeline/texture/util.h>
 #include <rex/graphics/register_file.h>
 #include <rex/graphics/util/fetch_identity.h>
+#include <rex/graphics/util/texture_churn.h>
 #include <rex/graphics/shared_memory.h>
 #include <rex/graphics/xenos.h>
 #include <rex/hash.h>
@@ -134,6 +135,19 @@ class TextureCache {
   // Number of generation bumps since creation.
   uint64_t fetch_identity_generation_bumps() const {
     return fetch_identity_generation_.Current() - 1;
+  }
+
+  // l99 (texture_churn.h): cumulative churn counters (owner thread), the
+  // current host texture memory, the effective limits in MB (cvars plus the
+  // scaled-resolve allowance) and the youngest eviction age of the minute
+  // (reset by the call; kTextureEvictAgeNone when nothing was evicted).
+  const TextureChurnCounters& churn_counters() const { return churn_; }
+  uint64_t textures_total_host_memory_usage() const { return textures_total_host_memory_usage_; }
+  void GetEffectiveMemoryLimitsMb(uint32_t& soft_mb_out, uint32_t& hard_mb_out) const;
+  uint64_t TakeMinuteEvictAgeMinMs() {
+    const uint64_t age = evict_age_min_ms_minute_;
+    evict_age_min_ms_minute_ = kTextureEvictAgeNone;
+    return age;
   }
 
   // "ActiveTexture" means as of the latest RequestTextures call.
@@ -534,6 +548,10 @@ class TextureCache {
   // failure, it should return nullptr), modifying it is not allowed.
   virtual std::unique_ptr<Texture> CreateTexture(TextureKey key) = 0;
 
+  // l99: the implementation reports the time of each texture resource it
+  // created (MCLA_HITCH tex_create_ms).
+  void NoteTextureResourceCreateUs(uint64_t us) { churn_.create_us += us; }
+
   // Returns nullptr not only if the key is not supported, but also if couldn't
   // create the texture - if it's nullptr, occasionally a recreation attempt
   // should be made.
@@ -668,6 +686,15 @@ class TextureCache {
   FetchIdentityGeneration fetch_identity_generation_;
   FetchIdentityCounters fetch_identity_counters_;
   std::unique_ptr<FetchIdentityMemo<FetchMemoPayload>> fetch_memo_;
+
+  // l99 (texture_churn.h): churn counters, recently evicted keys (for
+  // recreates), the youngest eviction age of the minute and the time of the
+  // last failed texture creation (the minimum age is off for
+  // kTextureOutOfMemoryHoldMs after it).
+  TextureChurnCounters churn_;
+  RecentTextureEvictions recent_evictions_;
+  uint64_t evict_age_min_ms_minute_ = kTextureEvictAgeNone;
+  uint64_t texture_create_failure_ms_ = 0;
 };
 
 }  // namespace rex::graphics

@@ -37,6 +37,10 @@ class D3D12SharedMemory : public SharedMemory {
   void ClearCache() override;
 
   ID3D12Resource* GetBuffer() const { return buffer_; }
+  // l99 MCLA_VRAM_SDK: resident bytes of the guest-memory buffer (the tile
+  // heaps, or the whole committed buffer) and of the upload pool.
+  uint64_t ResidentBytes() const { return buffer_resident_bytes_; }
+  uint64_t UploadPoolBytes() const;
   D3D12_GPU_VIRTUAL_ADDRESS GetGPUAddress() const { return buffer_gpu_address_; }
 
   void CompletedSubmissionUpdated();
@@ -95,6 +99,7 @@ class D3D12SharedMemory : public SharedMemory {
   ID3D12Resource* buffer_ = nullptr;
   D3D12_GPU_VIRTUAL_ADDRESS buffer_gpu_address_ = 0;
   std::vector<ID3D12Heap*> buffer_tiled_heaps_;
+  uint64_t buffer_resident_bytes_ = 0;  // l99
   D3D12_RESOURCE_STATES buffer_state_ = D3D12_RESOURCE_STATE_COPY_DEST;
   bool buffer_uav_writes_commit_needed_ = false;
   void CommitUAVWritesAndTransitionBuffer(D3D12_RESOURCE_STATES new_state);

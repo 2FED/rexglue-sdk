@@ -33,6 +33,7 @@
 #include <rex/kernel/xboxkrnl/video.h>
 #include <rex/logging.h>
 #include <rex/memory/utils.h>
+#include <rex/system/xmemory.h>
 #include <rex/thread.h>
 #include <rex/ui/d3d12/d3d12_presenter.h>
 #include <rex/ui/d3d12/d3d12_util.h>
@@ -295,6 +296,24 @@ REXCVAR_DEFINE_INT32(d3d12_frame_lead_strict_low_latency_guard_lead2,
                      "of 2+ inside the window latch d3d12_frame_lead_strict back for the "
                      "session (one MCLA_LEAD_LL kind=guard_trip line)")
     .range(0, int32_t(rex::graphics::kFrameLeadLowLatencyGuardFramesMax))
+    .lifecycle(rex::cvar::Lifecycle::kHotReload);
+
+REXCVAR_DEFINE_INT32(d3d12_frame_lead_strict_low_latency_guard_action, 0, "GPU/D3D12",
+                     "M11 l99: what a lead-2 guard trip does. 0: latch d3d12_frame_lead_strict "
+                     "for the session (l97). 1: frames opened with the sleep active run adaptive "
+                     "for the session. 2: latch d3d12_frame_lead_strict until "
+                     "d3d12_frame_lead_strict_low_latency_guard_rearm_frames clean frames (sleep "
+                     "active, frame-end lead below 2), then relax again (kind=guard_rearm). 3: "
+                     "observe only: count would-be trips (lead_ll_guard_would_trip, one "
+                     "kind=guard_would_trip line), never change the mode")
+    .range(0, 3)
+    .lifecycle(rex::cvar::Lifecycle::kHotReload);
+
+REXCVAR_DEFINE_INT32(d3d12_frame_lead_strict_low_latency_guard_rearm_frames,
+                     rex::graphics::kFrameLeadLowLatencyGuardRearmFramesDefault, "GPU/D3D12",
+                     "M11 l99: with guard action 2, the clean frames after a trip before the "
+                     "strict bound is replaced again (0: never)")
+    .range(0, rex::graphics::kFrameLeadLowLatencyGuardRearmFramesMax)
     .lifecycle(rex::cvar::Lifecycle::kHotReload);
 
 REXCVAR_DEFINE_BOOL(d3d12_readback_read_watch, false, "GPU/D3D12",
@@ -4340,6 +4359,125 @@ void D3D12CommandProcessor::PerfSplitFrameClose(bool minute_boundary) {
 }
 
 // ---------------------------------------------------------------------------
+// l99 MCLA_HITCH and MCLA_VRAM_SDK
+// ---------------------------------------------------------------------------
+
+rex::perf::HitchCounters D3D12CommandProcessor::HitchCollectCounters() {
+  using rex::perf::PerfRegion;
+  rex::perf::HitchCounters c;
+  const rex::perf::PerfSplitCounters& split = perf_split_.counters;
+  c.fence_wait_ticks = split.region_excl_ticks[size_t(PerfRegion::kFenceWait)];
+  c.pipeline_wait_ticks = split.region_excl_ticks[size_t(PerfRegion::kPipelineWait)];
+  c.upload_ticks = split.region_excl_ticks[size_t(PerfRegion::kUpload)];
+  c.readback_wait_ticks = split.region_excl_ticks[size_t(PerfRegion::kReadbackWait)];
+  c.stream_finish_ticks = split.region_excl_ticks[size_t(PerfRegion::kStreamFinishWait)];
+  c.present_ticks = split.region_excl_ticks[size_t(PerfRegion::kPresent)];
+  c.draw_packet_ticks = packet_counters_.class_ticks[size_t(rex::perf::PerfPacketClass::kDraw)];
+  c.upload_bytes = split.upload_bytes;
+  c.ring_idle_us = performance_command_ring_idle_us_.load(std::memory_order_relaxed);
+  c.wrm_us = performance_command_wait_reg_mem_us_.load(std::memory_order_relaxed);
+  if (memory_) {
+    c.watch_arm_us = memory_->GetAccessDiagnosticSnapshot().watch_arm_us;
+  }
+  if (submission_timestamp_frequency_) {
+    c.gpu_busy_us = perf_gpu_busy_ticks_total_ * 1000000 / submission_timestamp_frequency_;
+  }
+  c.strict_wait_us = hitch_strict_wait_us_;
+  c.ll_sleep_us = rex::ui::low_latency::SleepMicrosecondsTotal();
+  if (texture_cache_) {
+    const TextureChurnCounters& churn = texture_cache_->churn_counters();
+    c.tex_create_us = churn.create_us;
+    c.tex_creates = churn.creates;
+    c.tex_evicts = churn.evicts;
+    c.tex_loads = churn.loads;
+  }
+  if (pipeline_cache_) {
+    c.pso_new = pipeline_cache_->hitch_pipelines_created();
+    c.shader_new = pipeline_cache_->hitch_shaders_translated();
+  }
+  c.im_loads = packet_counters_.im_loads + packet_counters_.im_load_imm;
+  c.submissions = submission_current_;
+  return c;
+}
+
+void D3D12CommandProcessor::HitchFrameEnd(uint64_t interval_us, bool have_interval,
+                                          uint64_t draws) {
+  const rex::perf::HitchCounters current = HitchCollectCounters();
+  // The median is computed only for a frame above the floor (the threshold is
+  // never lower), so a normal frame costs the counter copy and one push.
+  if (have_interval && hitch_have_previous_ && interval_us > rex::perf::kHitchFloorUs) {
+    const uint64_t median_us = hitch_median_.Median();
+    if (rex::perf::IsHitch(interval_us, median_us)) {
+      const bool log = hitch_reporter_.Note(interval_us, frame_current_);
+      if (log) {
+        rex::perf::HitchFrameInputs in;
+        in.frame = frame_current_;
+        in.interval_us = interval_us;
+        in.median_us = median_us;
+        const uint64_t now_ns = uint64_t(std::chrono::duration_cast<std::chrono::nanoseconds>(
+                                             std::chrono::steady_clock::now().time_since_epoch())
+                                             .count());
+        in.tsc_mhz = rex::perf::TscMhz(rex::perf::ReadTsc() - tsc_calibration_tsc_,
+                                       now_ns - tsc_calibration_ns_);
+        in.draws = draws;
+        in.lead = last_frame_end_gauge_;
+        in.split = perf_split_active_ != nullptr;
+        const rex::perf::HostVideoMemorySample vram = rex::perf::GetHostVideoMemorySample();
+        in.vram_known = vram.valid;
+        in.vram_over_mb = int64_t(vram.usage_mb) - int64_t(vram.budget_mb);
+        REXGPU_INFO("{}", rex::perf::FormatHitchLine(
+                              rex::perf::ComputeHitchFrame(hitch_previous_, current, in),
+                              hitch_reporter_.seq()));
+      }
+      rex::perf::PublishHitch(hitch_reporter_.seq(), hitch_reporter_.logged_seq(), frame_current_,
+                              interval_us);
+    }
+  }
+  if (have_interval) {
+    hitch_median_.Push(uint32_t(std::min<uint64_t>(interval_us, UINT32_MAX)));
+  }
+  hitch_previous_ = current;
+  hitch_have_previous_ = true;
+}
+
+std::string D3D12CommandProcessor::VramCensusLine(const char* reason) {
+  SdkVramCensus c;
+  const rex::perf::HostVideoMemorySample host = rex::perf::GetHostVideoMemorySample();
+  c.host_valid = host.valid;
+  c.budget_mb = host.budget_mb;
+  c.usage_mb = host.usage_mb;
+  c.nonlocal_mb = host.nonlocal_mb;
+  c.host_age_ms = host.age_ms;
+  if (texture_cache_) {
+    const D3D12TextureCache::MemoryCensus t = texture_cache_->GetMemoryCensus();
+    c.tex_heaps_reserved = t.placed_heaps_reserved_bytes;
+    c.tex_ready_heaps = t.ready_heaps_bytes;
+    c.tex_used = t.textures_bytes;
+    c.tex_placed_used = t.placed_used_bytes;
+    c.scaled_resolve = t.scaled_resolve_bytes;
+  }
+  if (render_target_cache_) {
+    c.rt = render_target_cache_->HostRenderTargetBytes();
+    c.edram = render_target_cache_->EdramBufferBytes();
+  }
+  if (shared_memory_) {
+    c.shared_mem = shared_memory_->ResidentBytes();
+    c.upload_pool += shared_memory_->UploadPoolBytes();
+  }
+  if (constant_buffer_pool_) {
+    c.upload_pool += constant_buffer_pool_->AllocatedBytes();
+  }
+  c.readback = readback_buffer_size_;
+  for (const auto* buffers : {&readback_buffers_, &memexport_readback_buffers_}) {
+    for (const auto& entry : *buffers) {
+      c.readback += uint64_t(entry.second.sizes[0]) + entry.second.sizes[1];
+    }
+  }
+  c.other_known = uint64_t(scratch_buffer_size_) + resolve_downscale_buffer_size_;
+  return FormatSdkVramLine(c, reason);
+}
+
+// ---------------------------------------------------------------------------
 // KI-069 CP freeze watchdog
 // ---------------------------------------------------------------------------
 
@@ -6328,6 +6466,7 @@ bool D3D12CommandProcessor::BeginSubmission(bool is_guest_command) {
                                                    kFrameLeadLimitWaitTimeoutMs, lead_wait_us);
         }
         frame_lead_limit_stats_.NoteWait(lead_wait_us, reached);
+        hitch_strict_wait_us_ += lead_wait_us;
       }
     }
   }
@@ -6360,7 +6499,9 @@ bool D3D12CommandProcessor::BeginSubmission(bool is_guest_command) {
       }
       const FrameLeadStrictMode configured = strict_mode;
       const FrameLeadLowLatencyDecision ll = frame_lead_ll_.OnFrameOpen(
-          configured, ll_mode, ll_reason == rex::ui::low_latency::LeadActiveReason::kActive);
+          configured, ll_mode, ll_reason == rex::ui::low_latency::LeadActiveReason::kActive,
+          FrameLeadGuardActionFromCvar(
+              REXCVAR_GET(d3d12_frame_lead_strict_low_latency_guard_action)));
       strict_mode = ll.effective;
       if (ll.log_state) {
         REXGPU_INFO("{}", FormatFrameLeadLowLatencyStateLine(
@@ -6403,6 +6544,7 @@ bool D3D12CommandProcessor::BeginSubmission(bool is_guest_command) {
                                                    kFrameLeadLimitWaitTimeoutMs, strict_wait_us);
         }
         frame_lead_strict_stats_.NoteWait(strict_wait_us, reached);
+        hitch_strict_wait_us_ += strict_wait_us;
       }
     }
   }
@@ -6713,11 +6855,30 @@ bool D3D12CommandProcessor::EndSubmission(bool is_swap) {
       // opened with the bound replaced only).
       const int32_t guard_frames = REXCVAR_GET(d3d12_frame_lead_strict_low_latency_guard_frames);
       const int32_t guard_lead2 = REXCVAR_GET(d3d12_frame_lead_strict_low_latency_guard_lead2);
-      if (frame_lead_ll_.OnFrameEnd(frames_in_flight, guard_frames, guard_lead2)) {
-        REXGPU_INFO("{}", FormatFrameLeadLowLatencyGuardLine(
-                              frame_current_, frame_lead_ll_.window.ones(),
-                              frame_lead_ll_.window.filled(), guard_frames, guard_lead2,
-                              FrameLeadStrictModeFromCvar(REXCVAR_GET(d3d12_frame_lead_strict))));
+      // l99: the guard action decides what a trip does.
+      const int32_t rearm_frames =
+          REXCVAR_GET(d3d12_frame_lead_strict_low_latency_guard_rearm_frames);
+      switch (frame_lead_ll_.OnFrameEndEvent(frames_in_flight, guard_frames, guard_lead2,
+                                             rearm_frames)) {
+        case FrameLeadGuardEvent::kTrip:
+          REXGPU_INFO("{}", FormatFrameLeadGuardTripLine(
+                                frame_current_, frame_lead_ll_.window.ones(),
+                                frame_lead_ll_.window.filled(), guard_frames, guard_lead2,
+                                FrameLeadStrictModeFromCvar(REXCVAR_GET(d3d12_frame_lead_strict)),
+                                frame_lead_ll_.action, rearm_frames, frame_lead_ll_.trips_total));
+          break;
+        case FrameLeadGuardEvent::kRearm:
+          REXGPU_INFO("{}", FormatFrameLeadGuardRearmLine(frame_current_, rearm_frames,
+                                                          frame_lead_ll_.trips_total,
+                                                          frame_lead_ll_.rearms_total));
+          break;
+        case FrameLeadGuardEvent::kWouldTrip:
+          REXGPU_INFO("{}", FormatFrameLeadGuardWouldTripLine(
+                                frame_current_, frame_lead_ll_.window.ones(),
+                                frame_lead_ll_.window.filled(), guard_frames, guard_lead2));
+          break;
+        case FrameLeadGuardEvent::kNone:
+          break;
       }
     }
     // l95: low-latency render submit end of this swap (a no-op while off),
@@ -6741,14 +6902,20 @@ bool D3D12CommandProcessor::EndSubmission(bool is_swap) {
       static std::chrono::steady_clock::time_point last_frame_end{};
       static std::chrono::steady_clock::time_point next_pacing_report{};
       const auto now = std::chrono::steady_clock::now();
+      bool have_interval = false;
       if (last_frame_end.time_since_epoch().count() != 0) {
         frame_intervals_us.push_back(uint32_t(std::min<int64_t>(
             std::chrono::duration_cast<std::chrono::microseconds>(now - last_frame_end).count(),
             INT32_MAX)));
+        have_interval = true;
       } else {
         next_pacing_report = now + std::chrono::seconds(60);
       }
       last_frame_end = now;
+      // l99 MCLA_HITCH (always on): the same interval; the attribution only
+      // when the frame is long.
+      HitchFrameEnd(have_interval ? frame_intervals_us.back() : 0, have_interval,
+                    frame_draws.back());
       if (now >= next_pacing_report && !frame_intervals_us.empty()) {
         next_pacing_report = now + std::chrono::seconds(60);
         pacing_minute_reported = true;
@@ -6795,6 +6962,12 @@ bool D3D12CommandProcessor::EndSubmission(bool is_swap) {
           REXGPU_INFO("MCLA_TEXHEAP v=1 kind=minute {}",
                       texture_cache_->TakeTextureHeapMinuteReport());
         }
+        // l99: the MCLA_HITCH minute summary and the SDK video-memory census
+        // (always).
+        REXGPU_INFO(
+            "{}", rex::perf::FormatHitchSummaryLine(hitch_reporter_.TakeMinute(), sorted.size(),
+                                                    hitch_median_.Median(), hitch_reporter_.seq()));
+        REXGPU_INFO("{}", VramCensusLine("minute"));
         fence_defer_queue_.TakeCounters();
         submission_stats_ = {};
         frame_lead_limit_stats_ = {};
@@ -7172,7 +7345,15 @@ std::string D3D12CommandProcessor::ReadbackCountersReport(const char* kind, cons
              frame_lead_ll_.stats,
              FrameLeadLowLatencyModeFromCvar(REXCVAR_GET(d3d12_frame_lead_strict_low_latency)),
              frame_lead_ll_.latched, REXCVAR_GET(d3d12_frame_lead_strict_low_latency_guard_frames),
-             REXCVAR_GET(d3d12_frame_lead_strict_low_latency_guard_lead2));
+             REXCVAR_GET(d3d12_frame_lead_strict_low_latency_guard_lead2)) +
+         // l99: the guard action (always, appended).
+         FormatFrameLeadGuardActionFields(
+             frame_lead_ll_.stats,
+             FrameLeadGuardActionFromCvar(
+                 REXCVAR_GET(d3d12_frame_lead_strict_low_latency_guard_action)),
+             REXCVAR_GET(d3d12_frame_lead_strict_low_latency_guard_rearm_frames),
+             frame_lead_ll_.trips_total, frame_lead_ll_.rearms_total,
+             frame_lead_ll_.would_trip_total);
 }
 
 bool D3D12CommandProcessor::InitializePerformanceTelemetry() {

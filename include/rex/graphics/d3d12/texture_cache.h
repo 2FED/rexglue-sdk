@@ -167,7 +167,20 @@ class D3D12TextureCache final : public TextureCache {
 
   // l79 d3d12_texture_placed_heaps: MCLA_TEXHEAP minute fields (placed and
   // committed texture creation in both modes); resets the minute counters.
+  // l99: also the churn fields (texture_churn.h FormatTextureChurnFields).
   std::string TakeTextureHeapMinuteReport();
+
+  // l99 MCLA_VRAM_SDK: the video memory this cache holds, from the sizes it
+  // already tracks (no D3D call). textures_bytes includes the placed textures,
+  // which also live inside placed_heaps_reserved_bytes.
+  struct MemoryCensus {
+    uint64_t placed_heaps_reserved_bytes = 0;
+    uint64_t placed_used_bytes = 0;
+    uint64_t ready_heaps_bytes = 0;
+    uint64_t textures_bytes = 0;
+    uint64_t scaled_resolve_bytes = 0;
+  };
+  MemoryCensus GetMemoryCensus() const;
 
  protected:
   bool IsSignedVersionSeparateForFormat(TextureKey key) const override;
@@ -527,6 +540,8 @@ class D3D12TextureCache final : public TextureCache {
   // Index = allocator block index; null for released slots.
   std::vector<Microsoft::WRL::ComPtr<ID3D12Heap>> placed_heaps_;
   TextureHeapMinuteStats texture_heap_minute_;
+  // l99: the churn counters at the last MCLA_TEXHEAP minute line.
+  TextureChurnCounters churn_reported_;
   // l80 d3d12_texture_heap_precreate (latched at Initialize). Ready heaps are
   // not in the allocator yet; the refill creates one on a background thread.
   uint32_t texture_heap_precreate_ = 0;

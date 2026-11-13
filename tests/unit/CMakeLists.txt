@@ -34,6 +34,7 @@ add_executable(unit_tests
     core/filesystem_test.cpp
     core/frame_audit_test.cpp
     core/perf_split_test.cpp
+    core/frame_hitch_test.cpp
     core/log_async_test.cpp
     core/graphics_performance_diagnostic_test.cpp
     graphics/primitive_processor_cache_test.cpp
@@ -55,6 +56,7 @@ add_executable(unit_tests
     graphics/fetch_identity_test.cpp
     graphics/bulk_register_writes_test.cpp
     graphics/cp_packet_census_test.cpp
+    graphics/texture_churn_test.cpp
     graphics/placed_heap_allocator_test.cpp
     graphics/blend_min_max_test.cpp
     core/sha256_test.cpp

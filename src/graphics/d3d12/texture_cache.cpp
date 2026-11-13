@@ -59,6 +59,9 @@ REXCVAR_DEFINE_INT32(d3d12_texture_heap_precreate, 2, "GPU",
     .range(0, 8)
     .lifecycle(rex::cvar::Lifecycle::kRequiresRestart);
 
+// l99: defined in pipeline/texture/cache.cpp (MCLA_TEXHEAP min_age_ms).
+REXCVAR_DECLARE(int32_t, texture_cache_min_age_ms);
+
 namespace rex::graphics::d3d12 {
 
 // Generated with `xb buildshaders`.
@@ -1529,9 +1532,12 @@ Microsoft::WRL::ComPtr<ID3D12Resource> D3D12TextureCache::CreateTextureResource(
     }
   }
   if (resource) {
-    texture_heap_minute_.NoteCreate(uint64_t(std::chrono::duration_cast<std::chrono::microseconds>(
-                                                 std::chrono::steady_clock::now() - start)
-                                                 .count()));
+    const uint64_t create_us = uint64_t(std::chrono::duration_cast<std::chrono::microseconds>(
+                                            std::chrono::steady_clock::now() - start)
+                                            .count());
+    texture_heap_minute_.NoteCreate(create_us);
+    // l99: cumulative, for MCLA_HITCH tex_create_ms.
+    NoteTextureResourceCreateUs(create_us);
   }
   return resource;
 }
@@ -1697,7 +1703,31 @@ std::string D3D12TextureCache::TakeTextureHeapMinuteReport() {
                                     allocator ? placed_heap_allocator_->reserved_bytes() : 0,
                                     uint32_t(ready_texture_heaps_.size()));
   texture_heap_minute_ = {};
+  // l99 churn fields (always): the minute's evictions, recreates and the
+  // effective limits.
+  {
+    const TextureChurnCounters& total = churn_counters();
+    uint32_t soft_mb = 0, hard_mb = 0;
+    GetEffectiveMemoryLimitsMb(soft_mb, hard_mb);
+    report += FormatTextureChurnFields(TextureChurnDelta(churn_reported_, total),
+                                       TakeMinuteEvictAgeMinMs(), hard_mb, soft_mb,
+                                       REXCVAR_GET(texture_cache_min_age_ms));
+    churn_reported_ = total;
+  }
   return report;
+}
+
+D3D12TextureCache::MemoryCensus D3D12TextureCache::GetMemoryCensus() const {
+  MemoryCensus c;
+  if (placed_heap_allocator_) {
+    c.placed_heaps_reserved_bytes = placed_heap_allocator_->reserved_bytes();
+    c.placed_used_bytes = placed_heap_allocator_->used_bytes();
+    c.ready_heaps_bytes =
+        uint64_t(ready_texture_heaps_.size()) * placed_heap_allocator_->block_size();
+  }
+  c.textures_bytes = textures_total_host_memory_usage();
+  c.scaled_resolve_bytes = uint64_t(scaled_resolve_heap_count_) * kScaledResolveHeapSize;
+  return c;
 }
 
 bool D3D12TextureCache::IsDecompressionNeeded(xenos::TextureFormat format, uint32_t width,

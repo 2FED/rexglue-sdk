@@ -12,6 +12,7 @@
 #include "thirdparty/dxbc/DXBCChecksum.h"
 
 #include <algorithm>
+#include <atomic>
 #include <array>
 #include <cstdint>
 #include <cstring>
@@ -224,6 +225,7 @@ bool D3D12RenderTargetCache::Initialize() {
     return false;
   }
   edram_buffer_->SetName(L"EDRAM Buffer");
+  edram_buffer_bytes_ = edram_buffer_size;
   edram_buffer_modification_status_ = EdramBufferModificationStatus::kUnmodified;
 
   // Create non-shader-visible descriptors of the EDRAM buffer for copying.
@@ -2023,9 +2025,31 @@ RenderTargetCache::RenderTarget* D3D12RenderTargetCache::CreateRenderTarget(Rend
     }
   }
 
-  return new D3D12RenderTarget(key, resource.Get(), std::move(descriptor_draw),
-                               std::move(descriptor_load_separate), std::move(descriptor_srv),
-                               std::move(descriptor_srv_stencil), resource_state);
+  auto* render_target = new D3D12RenderTarget(
+      key, resource.Get(), std::move(descriptor_draw), std::move(descriptor_load_separate),
+      std::move(descriptor_srv), std::move(descriptor_srv_stencil), resource_state);
+  // l99 MCLA_VRAM_SDK: the allocation size (one CPU-side query at creation).
+  render_target->TrackBytes(device->GetResourceAllocationInfo(0, 1, &resource_desc).SizeInBytes);
+  return render_target;
+}
+
+namespace {
+// l99: host render target bytes of the process (one render target cache).
+std::atomic<uint64_t> g_host_render_target_bytes{0};
+}  // namespace
+
+D3D12RenderTargetCache::D3D12RenderTarget::~D3D12RenderTarget() {
+  g_host_render_target_bytes.fetch_sub(tracked_bytes_, std::memory_order_relaxed);
+}
+
+void D3D12RenderTargetCache::D3D12RenderTarget::TrackBytes(uint64_t bytes) {
+  g_host_render_target_bytes.fetch_sub(tracked_bytes_, std::memory_order_relaxed);
+  tracked_bytes_ = bytes;
+  g_host_render_target_bytes.fetch_add(bytes, std::memory_order_relaxed);
+}
+
+uint64_t D3D12RenderTargetCache::HostRenderTargetBytes() const {
+  return g_host_render_target_bytes.load(std::memory_order_relaxed);
 }
 
 bool D3D12RenderTargetCache::IsHostDepthEncodingDifferent(

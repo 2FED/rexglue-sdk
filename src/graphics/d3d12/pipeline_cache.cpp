@@ -1164,6 +1164,7 @@ bool PipelineCache::TranslateAnalyzedShader(DxbcShaderTranslator& translator,
                                   std::chrono::steady_clock::now() - performance_start)
                                   .count()));
     }
+    hitch_shaders_translated_.fetch_add(1, std::memory_order_relaxed);
     std::lock_guard<std::mutex> audit_lock(render_audit_mutex_);
     if (!render_audit_enabled_) {
       return;
@@ -2818,6 +2819,7 @@ ID3D12PipelineState* PipelineCache::CreateD3D12Pipeline(
                                   std::chrono::steady_clock::now() - performance_start)
                                   .count()));
     }
+    hitch_pipelines_created_.fetch_add(1, std::memory_order_relaxed);
     std::lock_guard<std::mutex> audit_lock(render_audit_mutex_);
     if (!render_audit_enabled_) {
       return;

@@ -51,6 +51,8 @@
 #include <rex/graphics/util/readback_slots.h>
 #include <rex/graphics/util/readback_sync.h>
 #include <rex/graphics/util/frame_lead_limit.h>
+#include <rex/graphics/util/vram_census.h>
+#include <rex/perf/frame_hitch.h>
 #include <rex/graphics/util/submission_stats.h>
 #include <rex/graphics/xenos.h>
 #include <rex/memory/read_watch.h>
@@ -890,6 +892,21 @@ class D3D12CommandProcessor : public CommandProcessor {
   // (called at every frame close).
   void PerfSplitFrameClose(bool minute_boundary);
   rex::perf::PerfSplitInputs PerfSplitCollectInputs();
+
+  // l99 MCLA_HITCH (frame_hitch.h, always on): the running median of the frame
+  // intervals, the rate limiter, the counters at the previous frame end and
+  // the strict / limit wait total (the minute stats reset every minute).
+  rex::perf::FrameIntervalMedian hitch_median_;
+  rex::perf::HitchReporter hitch_reporter_;
+  rex::perf::HitchCounters hitch_previous_;
+  bool hitch_have_previous_ = false;
+  uint64_t hitch_strict_wait_us_ = 0;
+  // At every frame end (EndSubmission): interval_us is the frame pacing
+  // interval (valid when have_interval), draws the frame's draws.
+  void HitchFrameEnd(uint64_t interval_us, bool have_interval, uint64_t draws);
+  rex::perf::HitchCounters HitchCollectCounters();
+  // l99 MCLA_VRAM_SDK (vram_census.h), once per minute.
+  std::string VramCensusLine(const char* reason);
 
   // M11-016 (d3d12_fetch_identity_cache, latched at setup and at every frame
   // start): compare-before-invalidate of fetch-constant writes, the texture

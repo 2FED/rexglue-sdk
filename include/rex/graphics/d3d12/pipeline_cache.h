@@ -56,6 +56,14 @@ class PipelineCache {
   bool Initialize();
   void Shutdown();
   void EmitRenderAuditSummary(const char* phase);
+  // l99 MCLA_HITCH pso_new / shader_new: pipeline state object creations and
+  // shader translations attempted so far (any thread; relaxed counters).
+  uint64_t hitch_pipelines_created() const {
+    return hitch_pipelines_created_.load(std::memory_order_relaxed);
+  }
+  uint64_t hitch_shaders_translated() const {
+    return hitch_shaders_translated_.load(std::memory_order_relaxed);
+  }
   // No ClearCache because it's undesirable with the persistent shader storage
   // (if the storage is reloaded, effectively nothing is cleared, while the call
   // takes a long time, and if it's not, there will be heavy stuttering for the
@@ -353,6 +361,9 @@ class PipelineCache {
   std::atomic<uint64_t> render_audit_pso_fail_{0};
   std::atomic<uint64_t> render_audit_shader_record_claims_{0};
   std::atomic<uint64_t> render_audit_pso_record_claims_{0};
+  // l99: always counted (see hitch_pipelines_created).
+  std::atomic<uint64_t> hitch_pipelines_created_{0};
+  std::atomic<uint64_t> hitch_shaders_translated_{0};
 
   // Temporary storage for AnalyzeUcode calls on the processor thread.
   string::StringBuffer ucode_disasm_buffer_;

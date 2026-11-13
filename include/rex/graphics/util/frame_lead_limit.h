@@ -337,6 +337,8 @@ class FrameLeadLead2Window {
   uint32_t ones() const { return ones_; }
   uint32_t filled() const { return filled_; }
   uint32_t size() const { return size_; }
+  // l99: empties the window, keeping its size (guard re-arm).
+  void Clear() { Reset(size_); }
 
  private:
   void Reset(uint32_t size) {
@@ -370,6 +372,61 @@ struct FrameLeadLowLatencyStats {
   std::array<uint64_t, 3> effective{};
   // Largest lead-2 count of the guard window seen in the minute.
   uint32_t window_lead2_max = 0;
+  // l99 guard actions: re-arms (action 2) and would-be trips (action 3, each
+  // time the window goes above the threshold).
+  uint64_t guard_rearms = 0;
+  uint64_t guard_would_trip = 0;
+};
+
+// l99 (docs/evidence/M11-l99-sdk-hitch-20261113.md): what a guard trip does
+// (d3d12_frame_lead_strict_low_latency_guard_action). The l98 pc/auto soak
+// tripped the l97 guard after 5 minutes (81 lead-2 frames in 2700) and ran
+// the strict bound for 90 % of the session.
+enum class FrameLeadGuardAction : int32_t {
+  kLatch = 0,  // l97: the configured mode for the rest of the session
+  kAdaptive =
+      1,  // adaptive (instead of the configured mode) while the sleep is active, for the session
+  kRearm = 2,    // the configured mode until guard_rearm_frames clean frames, then relaxed again
+  kObserve = 3,  // observe only: count would-be trips, never change the mode
+};
+
+inline FrameLeadGuardAction FrameLeadGuardActionFromCvar(int32_t value) {
+  switch (value) {
+    case 1:
+      return FrameLeadGuardAction::kAdaptive;
+    case 2:
+      return FrameLeadGuardAction::kRearm;
+    case 3:
+      return FrameLeadGuardAction::kObserve;
+    default:
+      return FrameLeadGuardAction::kLatch;
+  }
+}
+
+// Clean frames (frames opened with the low-latency sleep active whose
+// frame-end gauge was below 2) after a trip before action 2 re-arms: about two
+// minutes at 45 fps.
+inline constexpr int32_t kFrameLeadLowLatencyGuardRearmFramesDefault = 5400;
+inline constexpr int32_t kFrameLeadLowLatencyGuardRearmFramesMax = 1 << 20;
+
+// The strict mode of one frame with the l99 guard action. latched: the guard
+// has tripped (never with kObserve).
+inline FrameLeadStrictMode FrameLeadEffectiveStrictModeGuarded(FrameLeadStrictMode configured,
+                                                               FrameLeadLowLatencyMode low_latency,
+                                                               bool active, bool latched,
+                                                               FrameLeadGuardAction action) {
+  if (latched && action == FrameLeadGuardAction::kAdaptive &&
+      low_latency != FrameLeadLowLatencyMode::kOff && active) {
+    return FrameLeadStrictMode::kAdaptive;
+  }
+  return FrameLeadEffectiveStrictMode(configured, low_latency, active, latched);
+}
+
+enum class FrameLeadGuardEvent : uint8_t {
+  kNone,
+  kTrip,       // the guard tripped now (actions 0-2)
+  kRearm,      // action 2: relaxed again after the clean frames
+  kWouldTrip,  // action 3: the first would-be trip of the session (one line)
 };
 
 struct FrameLeadLowLatencyDecision {
@@ -391,13 +448,25 @@ struct FrameLeadLowLatencyState {
   uint32_t state_lines = 0;
   FrameLeadLead2Window window;
   FrameLeadLowLatencyStats stats;
+  // l99 guard actions (the action of the last frame open applies).
+  FrameLeadGuardAction action = FrameLeadGuardAction::kLatch;
+  bool open_active = false;   // the sleep was active at the last open (mode on)
+  uint32_t clean_frames = 0;  // action 2: clean frames since the trip
+  bool observe_over = false;  // action 3: the window is above the threshold
+  bool would_trip_logged = false;
+  uint64_t trips_total = 0;
+  uint64_t rearms_total = 0;
+  uint64_t would_trip_total = 0;
 
-  FrameLeadLowLatencyDecision OnFrameOpen(FrameLeadStrictMode configured,
-                                          FrameLeadLowLatencyMode low_latency, bool active) {
+  FrameLeadLowLatencyDecision OnFrameOpen(
+      FrameLeadStrictMode configured, FrameLeadLowLatencyMode low_latency, bool active,
+      FrameLeadGuardAction guard_action = FrameLeadGuardAction::kLatch) {
     FrameLeadLowLatencyDecision d;
+    action = guard_action;
     if (low_latency == FrameLeadLowLatencyMode::kOff) {
       evaluated = false;
       open_relaxed = false;
+      open_active = false;
       d.effective = configured;
       ++stats.effective[size_t(d.effective)];
       return d;
@@ -417,8 +486,10 @@ struct FrameLeadLowLatencyState {
     }
     evaluated = true;
     last_active = active;
+    open_active = active;
     d.relaxed = active && !latched;
-    d.effective = FrameLeadEffectiveStrictMode(configured, low_latency, active, latched);
+    d.effective =
+        FrameLeadEffectiveStrictModeGuarded(configured, low_latency, active, latched, action);
     open_relaxed = d.relaxed;
     ++(d.relaxed ? stats.active_frames : stats.fallback_frames);
     ++stats.effective[size_t(d.effective)];
@@ -430,19 +501,73 @@ struct FrameLeadLowLatencyState {
   // when the guard trips now (more than guard_lead2 lead-2 frames among the
   // last guard_frames relaxed frames; guard_frames 0 disables the guard).
   bool OnFrameEnd(uint64_t frames_in_flight, int32_t guard_frames, int32_t guard_lead2) {
+    return OnFrameEndEvent(frames_in_flight, guard_frames, guard_lead2,
+                           kFrameLeadLowLatencyGuardRearmFramesDefault) ==
+           FrameLeadGuardEvent::kTrip;
+  }
+
+  // l99: the same with the guard action of the last open.
+  // - kLatch / kAdaptive: a trip latches for the session (kAdaptive makes the
+  //   latched frames adaptive while the sleep is active, see
+  //   FrameLeadEffectiveStrictModeGuarded).
+  // - kRearm: while latched, every frame opened with the sleep active and a
+  //   frame-end gauge below 2 is clean (a lead-2 frame restarts the count);
+  //   rearm_frames clean frames unlatch, empty the window and return kRearm
+  //   (rearm_frames <= 0: never).
+  // - kObserve: never latches; each time the window goes above the threshold
+  //   counts one would-be trip (guard_would_trip); the first of the session
+  //   returns kWouldTrip.
+  FrameLeadGuardEvent OnFrameEndEvent(uint64_t frames_in_flight, int32_t guard_frames,
+                                      int32_t guard_lead2, int32_t rearm_frames) {
+    const bool was_active = open_active;
+    open_active = false;
+    if (latched) {
+      open_relaxed = false;
+      if (action != FrameLeadGuardAction::kRearm || !was_active) {
+        return FrameLeadGuardEvent::kNone;
+      }
+      clean_frames = frames_in_flight >= 2 ? 0 : clean_frames + 1;
+      if (rearm_frames <= 0 || clean_frames < uint32_t(rearm_frames)) {
+        return FrameLeadGuardEvent::kNone;
+      }
+      latched = false;
+      clean_frames = 0;
+      window.Clear();
+      ++stats.guard_rearms;
+      ++rearms_total;
+      return FrameLeadGuardEvent::kRearm;
+    }
     if (!open_relaxed) {
-      return false;
+      return FrameLeadGuardEvent::kNone;
     }
     open_relaxed = false;
     const uint32_t size = guard_frames > 0 ? uint32_t(guard_frames) : 0;
     const uint32_t ones = window.Push(frames_in_flight >= 2, size);
     stats.window_lead2_max = std::max(stats.window_lead2_max, ones);
-    if (latched || !size || guard_lead2 < 0 || ones <= uint32_t(guard_lead2)) {
-      return false;
+    const bool over = size && guard_lead2 >= 0 && ones > uint32_t(guard_lead2);
+    if (action == FrameLeadGuardAction::kObserve) {
+      const bool edge = over && !observe_over;
+      observe_over = over;
+      if (!edge) {
+        return FrameLeadGuardEvent::kNone;
+      }
+      ++stats.guard_would_trip;
+      ++would_trip_total;
+      if (would_trip_logged) {
+        return FrameLeadGuardEvent::kNone;
+      }
+      would_trip_logged = true;
+      return FrameLeadGuardEvent::kWouldTrip;
+    }
+    observe_over = false;
+    if (!over) {
+      return FrameLeadGuardEvent::kNone;
     }
     latched = true;
+    clean_frames = 0;
     ++stats.guard_trips;
-    return true;
+    ++trips_total;
+    return FrameLeadGuardEvent::kTrip;
   }
 };
 
@@ -477,6 +602,61 @@ inline std::string FormatFrameLeadLowLatencyGuardLine(uint64_t frame, uint32_t l
       "MCLA_LEAD_LL v=1 kind=guard_trip frame={} lead2_in_window={} window_filled={} "
       "guard_frames={} guard_lead2={} strict_now={} (latched for the session)",
       frame, lead2, window_frames, guard_frames, guard_lead2, int32_t(configured));
+}
+
+// l99: appended to the MCLA_READBACK v=1 minute and mark lines after the l97
+// fields. rearms / would_trip per window; *_total for the session.
+inline std::string FormatFrameLeadGuardActionFields(const FrameLeadLowLatencyStats& s,
+                                                    FrameLeadGuardAction action,
+                                                    int32_t rearm_frames, uint64_t trips_total,
+                                                    uint64_t rearms_total,
+                                                    uint64_t would_trip_total) {
+  return fmt::format(
+      " lead_ll_guard_action={} lead_ll_guard_rearm_frames={} lead_ll_guard_rearms={} "
+      "lead_ll_guard_would_trip={} lead_ll_guard_trips_total={} lead_ll_guard_rearms_total={} "
+      "lead_ll_guard_would_trip_total={}",
+      int32_t(action), rearm_frames, s.guard_rearms, s.guard_would_trip, trips_total, rearms_total,
+      would_trip_total);
+}
+
+// l99: the trip line of the guard actions 1 and 2 (action 0 keeps the l97
+// FormatFrameLeadLowLatencyGuardLine text exactly).
+inline std::string FormatFrameLeadGuardTripLine(uint64_t frame, uint32_t lead2,
+                                                uint32_t window_frames, int32_t guard_frames,
+                                                int32_t guard_lead2, FrameLeadStrictMode configured,
+                                                FrameLeadGuardAction action, int32_t rearm_frames,
+                                                uint64_t trips_total) {
+  if (action == FrameLeadGuardAction::kLatch) {
+    return FormatFrameLeadLowLatencyGuardLine(frame, lead2, window_frames, guard_frames,
+                                              guard_lead2, configured);
+  }
+  const bool adaptive = action == FrameLeadGuardAction::kAdaptive;
+  return fmt::format(
+      "MCLA_LEAD_LL v=1 kind=guard_trip frame={} lead2_in_window={} window_filled={} "
+      "guard_frames={} guard_lead2={} strict_now={} guard_action={} trips={} ({})",
+      frame, lead2, window_frames, guard_frames, guard_lead2,
+      adaptive ? int32_t(FrameLeadStrictMode::kAdaptive) : int32_t(configured), int32_t(action),
+      trips_total,
+      adaptive ? std::string("adaptive while the sleep is active, for the session")
+               : fmt::format("the configured mode until {} clean frames", rearm_frames));
+}
+
+inline std::string FormatFrameLeadGuardRearmLine(uint64_t frame, int32_t rearm_frames,
+                                                 uint64_t trips_total, uint64_t rearms_total) {
+  return fmt::format(
+      "MCLA_LEAD_LL v=1 kind=guard_rearm frame={} clean_frames={} trips={} rearms={} (relaxed "
+      "again)",
+      frame, rearm_frames, trips_total, rearms_total);
+}
+
+inline std::string FormatFrameLeadGuardWouldTripLine(uint64_t frame, uint32_t lead2,
+                                                     uint32_t window_frames, int32_t guard_frames,
+                                                     int32_t guard_lead2) {
+  return fmt::format(
+      "MCLA_LEAD_LL v=1 kind=guard_would_trip frame={} lead2_in_window={} window_filled={} "
+      "guard_frames={} guard_lead2={} (observe only; the mode is unchanged; later ones are "
+      "counted in lead_ll_guard_would_trip)",
+      frame, lead2, window_frames, guard_frames, guard_lead2);
 }
 
 }  // namespace rex::graphics

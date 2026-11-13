@@ -12,8 +12,11 @@
 #include <rex/perf/perf_split.h>
 
 #include <atomic>
+#include <chrono>
 #include <mutex>
 #include <string>
+
+#include <rex/perf/frame_hitch.h>
 
 #include <rex/thread.h>
 
@@ -44,6 +47,25 @@ PerfSplitSnapshot g_snapshot;
 
 CpScopeStack g_cp_scope;
 thread_local bool t_cp_scope_thread = false;
+
+// l99 MCLA_HITCH: the last hitch (rare; a mutex) and the logged sequence the
+// host polls every guest frame (lock-free).
+std::mutex g_hitch_mutex;
+HitchLast g_hitch_last;
+std::atomic<uint64_t> g_hitch_logged_seq{0};
+
+// l99: the host's video-memory sample. The time is published last (release),
+// so a reader that sees it also sees the values of that sample or a later one.
+std::atomic<uint64_t> g_vram_budget_mb{0};
+std::atomic<uint64_t> g_vram_usage_mb{0};
+std::atomic<uint64_t> g_vram_nonlocal_mb{0};
+std::atomic<uint64_t> g_vram_sample_ms{0};
+
+uint64_t SteadyMs() {
+  return uint64_t(std::chrono::duration_cast<std::chrono::milliseconds>(
+                      std::chrono::steady_clock::now().time_since_epoch())
+                      .count());
+}
 
 bool CurrentIsRenderThread() {
   const uint32_t tid = g_render_tid.load(std::memory_order_relaxed);
@@ -190,6 +212,49 @@ CpScopeSnapshot GetCpScopeSnapshot() {
   return g_cp_scope.Read();
 }
 
+void PublishHitch(uint64_t seq, uint64_t logged_seq, uint64_t frame, uint64_t interval_us) {
+  {
+    std::lock_guard<std::mutex> lock(g_hitch_mutex);
+    g_hitch_last.seq = seq;
+    g_hitch_last.logged_seq = logged_seq;
+    g_hitch_last.frame = frame;
+    g_hitch_last.interval_us = interval_us;
+  }
+  g_hitch_logged_seq.store(logged_seq, std::memory_order_release);
+}
+
+HitchLast GetLastHitch() {
+  std::lock_guard<std::mutex> lock(g_hitch_mutex);
+  return g_hitch_last;
+}
+
+uint64_t HitchLoggedSequence() {
+  return g_hitch_logged_seq.load(std::memory_order_acquire);
+}
+
+void SetHostVideoMemorySample(uint64_t budget_mb, uint64_t usage_mb, uint64_t nonlocal_mb) {
+  g_vram_budget_mb.store(budget_mb, std::memory_order_relaxed);
+  g_vram_usage_mb.store(usage_mb, std::memory_order_relaxed);
+  g_vram_nonlocal_mb.store(nonlocal_mb, std::memory_order_relaxed);
+  // 0 means "never published", so a sample at steady time 0 is stored as 1.
+  g_vram_sample_ms.store(std::max<uint64_t>(SteadyMs(), 1), std::memory_order_release);
+}
+
+HostVideoMemorySample GetHostVideoMemorySample() {
+  HostVideoMemorySample s;
+  const uint64_t at = g_vram_sample_ms.load(std::memory_order_acquire);
+  if (!at) {
+    return s;
+  }
+  s.valid = true;
+  s.budget_mb = g_vram_budget_mb.load(std::memory_order_relaxed);
+  s.usage_mb = g_vram_usage_mb.load(std::memory_order_relaxed);
+  s.nonlocal_mb = g_vram_nonlocal_mb.load(std::memory_order_relaxed);
+  const uint64_t now = SteadyMs();
+  s.age_ms = now > at ? now - at : 0;
+  return s;
+}
+
 bool HasInvariantTsc() {
 #if REX_PERF_SPLIT_HAS_TSC
 #if defined(_WIN32)
@@ -228,3 +293,33 @@ void MarkPerfSplit(const char* tag) {
 }
 
 }  // namespace rex::graphics
+
+extern "C" uint32_t rex_hitch_abi_version(void) {
+  return 1;
+}
+
+extern "C" uint64_t rex_hitch_logged_sequence(void) {
+  return rex::perf::HitchLoggedSequence();
+}
+
+extern "C" int rex_hitch_last(uint64_t* seq, uint64_t* logged_seq, uint64_t* frame,
+                              uint64_t* interval_us) {
+  const rex::perf::HitchLast last = rex::perf::GetLastHitch();
+  if (seq) {
+    *seq = last.seq;
+  }
+  if (logged_seq) {
+    *logged_seq = last.logged_seq;
+  }
+  if (frame) {
+    *frame = last.frame;
+  }
+  if (interval_us) {
+    *interval_us = last.interval_us;
+  }
+  return last.seq ? 1 : 0;
+}
+
+extern "C" void rex_vram_host_sample(uint64_t budget_mb, uint64_t usage_mb, uint64_t nonlocal_mb) {
+  rex::perf::SetHostVideoMemorySample(budget_mb, usage_mb, nonlocal_mb);
+}

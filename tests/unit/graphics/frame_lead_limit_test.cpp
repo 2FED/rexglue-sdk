@@ -1001,3 +1001,251 @@ TEST_CASE("Frame lead low latency: model, guard trip latches strict",
     CHECK(m.state.stats.fallback_frames == in.frames - m.trip_frame);
   }
 }
+
+// ---------------------------------------------------------------------------
+// l99: the guard actions (d3d12_frame_lead_strict_low_latency_guard_action).
+
+namespace {
+
+using rex::graphics::FrameLeadGuardAction;
+using rex::graphics::FrameLeadGuardEvent;
+
+struct GuardRun {
+  FrameLeadLowLatencyState state;
+  FrameLeadGuardAction action;
+  int32_t guard_frames;
+  int32_t guard_lead2;
+  int32_t rearm_frames;
+
+  // One frame: open (sleep active or not), end with the given frame-end
+  // gauge. Returns the event and the frame's effective strict mode.
+  std::pair<FrameLeadGuardEvent, FrameLeadStrictMode> Frame(bool active, uint64_t gauge) {
+    const FrameLeadLowLatencyDecision d = state.OnFrameOpen(
+        FrameLeadStrictMode::kStrict, FrameLeadLowLatencyMode::kStrictOff, active, action);
+    const FrameLeadGuardEvent e =
+        state.OnFrameEndEvent(gauge, guard_frames, guard_lead2, rearm_frames);
+    return {e, d.effective};
+  }
+};
+
+}  // namespace
+
+TEST_CASE("Frame lead guard action: cvar mapping and effective mode",
+          "[graphics][frame_lead_limit][l99]") {
+  using rex::graphics::FrameLeadEffectiveStrictModeGuarded;
+  using rex::graphics::FrameLeadGuardActionFromCvar;
+  CHECK(FrameLeadGuardActionFromCvar(0) == FrameLeadGuardAction::kLatch);
+  CHECK(FrameLeadGuardActionFromCvar(1) == FrameLeadGuardAction::kAdaptive);
+  CHECK(FrameLeadGuardActionFromCvar(2) == FrameLeadGuardAction::kRearm);
+  CHECK(FrameLeadGuardActionFromCvar(3) == FrameLeadGuardAction::kObserve);
+  CHECK(FrameLeadGuardActionFromCvar(4) == FrameLeadGuardAction::kLatch);
+  CHECK(FrameLeadGuardActionFromCvar(-1) == FrameLeadGuardAction::kLatch);
+  const FrameLeadStrictMode configs[] = {FrameLeadStrictMode::kOff, FrameLeadStrictMode::kStrict,
+                                         FrameLeadStrictMode::kAdaptive};
+  const FrameLeadLowLatencyMode modes[] = {FrameLeadLowLatencyMode::kOff,
+                                           FrameLeadLowLatencyMode::kStrictOff,
+                                           FrameLeadLowLatencyMode::kAdaptive};
+  const FrameLeadGuardAction actions[] = {
+      FrameLeadGuardAction::kLatch, FrameLeadGuardAction::kAdaptive, FrameLeadGuardAction::kRearm,
+      FrameLeadGuardAction::kObserve};
+  for (const auto configured : configs) {
+    for (const auto mode : modes) {
+      for (const bool active : {false, true}) {
+        for (const bool latched : {false, true}) {
+          for (const auto action : actions) {
+            const FrameLeadStrictMode got =
+                FrameLeadEffectiveStrictModeGuarded(configured, mode, active, latched, action);
+            const FrameLeadStrictMode l97 =
+                FrameLeadEffectiveStrictMode(configured, mode, active, latched);
+            if (latched && active && mode != FrameLeadLowLatencyMode::kOff &&
+                action == FrameLeadGuardAction::kAdaptive) {
+              CHECK(got == FrameLeadStrictMode::kAdaptive);
+            } else {
+              CHECK(got == l97);
+            }
+          }
+        }
+      }
+    }
+  }
+}
+
+TEST_CASE("Frame lead guard action 0: l97 behaviour unchanged",
+          "[graphics][frame_lead_limit][l99]") {
+  GuardRun run{{}, FrameLeadGuardAction::kLatch, 30, 0, 5};
+  auto r = run.Frame(true, 1);
+  CHECK(r.first == FrameLeadGuardEvent::kNone);
+  CHECK(r.second == FrameLeadStrictMode::kOff);
+  r = run.Frame(true, 2);  // 1 lead-2 frame in 30 > 0: trip
+  CHECK(r.first == FrameLeadGuardEvent::kTrip);
+  CHECK(run.state.latched);
+  CHECK(run.state.trips_total == 1);
+  for (int i = 0; i < 100; ++i) {
+    r = run.Frame(true, 1);
+    CHECK(r.first == FrameLeadGuardEvent::kNone);
+    CHECK(r.second == FrameLeadStrictMode::kStrict);  // latched for the session
+  }
+  CHECK(run.state.stats.guard_rearms == 0);
+  // The l97 OnFrameEnd wrapper still reports a trip as true.
+  FrameLeadLowLatencyState s;
+  s.OnFrameOpen(FrameLeadStrictMode::kStrict, FrameLeadLowLatencyMode::kStrictOff, true);
+  CHECK(s.OnFrameEnd(2, 30, 0));
+  CHECK(s.latched);
+}
+
+TEST_CASE("Frame lead guard action 1: adaptive while tripped",
+          "[graphics][frame_lead_limit][l99]") {
+  GuardRun run{{}, FrameLeadGuardAction::kAdaptive, 30, 0, 5};
+  CHECK(run.Frame(true, 2).first == FrameLeadGuardEvent::kTrip);
+  for (int i = 0; i < 50; ++i) {
+    const auto r = run.Frame(true, i % 7 == 0 ? 2 : 1);
+    CHECK(r.first == FrameLeadGuardEvent::kNone);
+    CHECK(r.second == FrameLeadStrictMode::kAdaptive);
+  }
+  // Sleep not active: the configured mode, as always.
+  CHECK(run.Frame(false, 1).second == FrameLeadStrictMode::kStrict);
+  CHECK(run.state.latched);
+  CHECK(run.state.trips_total == 1);
+  CHECK(run.state.stats.effective[size_t(FrameLeadStrictMode::kAdaptive)] == 50);
+}
+
+TEST_CASE("Frame lead guard action 2: re-arm after clean frames",
+          "[graphics][frame_lead_limit][l99]") {
+  GuardRun run{{}, FrameLeadGuardAction::kRearm, 30, 0, 5};
+  CHECK(run.Frame(true, 2).first == FrameLeadGuardEvent::kTrip);
+  // Latched: strict; 4 clean frames, a lead-2 frame restarts the count,
+  // inactive frames do not count.
+  for (int i = 0; i < 4; ++i) {
+    const auto r = run.Frame(true, 1);
+    CHECK(r.first == FrameLeadGuardEvent::kNone);
+    CHECK(r.second == FrameLeadStrictMode::kStrict);
+  }
+  CHECK(run.Frame(true, 2).first == FrameLeadGuardEvent::kNone);
+  CHECK(run.state.clean_frames == 0);
+  for (int i = 0; i < 10; ++i) {
+    CHECK(run.Frame(false, 1).first == FrameLeadGuardEvent::kNone);
+  }
+  CHECK(run.state.clean_frames == 0);
+  for (int i = 0; i < 4; ++i) {
+    CHECK(run.Frame(true, 0).first == FrameLeadGuardEvent::kNone);
+  }
+  CHECK(run.Frame(true, 1).first == FrameLeadGuardEvent::kRearm);
+  CHECK_FALSE(run.state.latched);
+  CHECK(run.state.window.filled() == 0);
+  CHECK(run.state.stats.guard_rearms == 1);
+  CHECK(run.state.rearms_total == 1);
+  // Relaxed again, and it can trip again.
+  auto r = run.Frame(true, 1);
+  CHECK(r.second == FrameLeadStrictMode::kOff);
+  r = run.Frame(true, 2);
+  CHECK(r.first == FrameLeadGuardEvent::kTrip);
+  CHECK(run.state.trips_total == 2);
+  CHECK(run.state.stats.guard_trips == 2);
+  // rearm_frames 0: never re-arms.
+  GuardRun never{{}, FrameLeadGuardAction::kRearm, 30, 0, 0};
+  CHECK(never.Frame(true, 2).first == FrameLeadGuardEvent::kTrip);
+  for (int i = 0; i < 1000; ++i) {
+    CHECK(never.Frame(true, 1).first == FrameLeadGuardEvent::kNone);
+  }
+  CHECK(never.state.latched);
+}
+
+TEST_CASE("Frame lead guard action 3: observe only", "[graphics][frame_lead_limit][l99]") {
+  GuardRun run{{}, FrameLeadGuardAction::kObserve, 10, 1, 5};
+  // Two lead-2 frames in 10 exceed 1: the first would-be trip, one line.
+  CHECK(run.Frame(true, 2).first == FrameLeadGuardEvent::kNone);
+  const auto first = run.Frame(true, 2);
+  CHECK(first.first == FrameLeadGuardEvent::kWouldTrip);
+  CHECK(first.second == FrameLeadStrictMode::kOff);
+  CHECK_FALSE(run.state.latched);
+  // Staying above the threshold is the same would-be trip.
+  CHECK(run.Frame(true, 2).first == FrameLeadGuardEvent::kNone);
+  CHECK(run.state.stats.guard_would_trip == 1);
+  // Back below (the lead-2 frames slide out), then above again: counted, no
+  // second line.
+  for (int i = 0; i < 10; ++i) {
+    const auto r = run.Frame(true, 1);
+    CHECK(r.second == FrameLeadStrictMode::kOff);
+    CHECK(r.first == FrameLeadGuardEvent::kNone);
+  }
+  CHECK(run.Frame(true, 2).first == FrameLeadGuardEvent::kNone);
+  CHECK(run.Frame(true, 2).first == FrameLeadGuardEvent::kNone);
+  CHECK(run.state.stats.guard_would_trip == 2);
+  CHECK(run.state.would_trip_total == 2);
+  CHECK(run.state.stats.guard_trips == 0);
+  CHECK(run.state.trips_total == 0);
+  // The mode never changes: every active open is relaxed.
+  CHECK(run.state.stats.fallback_frames == 0);
+  CHECK(run.state.stats.active_frames == 15);
+  // Inactive frames still fall back (stale sleep), as without the guard.
+  CHECK(run.Frame(false, 1).second == FrameLeadStrictMode::kStrict);
+}
+
+TEST_CASE("Frame lead guard action: lines and fields", "[graphics][frame_lead_limit][l99]") {
+  using rex::graphics::FormatFrameLeadGuardActionFields;
+  using rex::graphics::FormatFrameLeadGuardRearmLine;
+  using rex::graphics::FormatFrameLeadGuardTripLine;
+  using rex::graphics::FormatFrameLeadGuardWouldTripLine;
+  CHECK(
+      FormatFrameLeadGuardTripLine(10737, 81, 2700, 2700, 80, FrameLeadStrictMode::kStrict,
+                                   FrameLeadGuardAction::kLatch, 5400, 1) ==
+      FormatFrameLeadLowLatencyGuardLine(10737, 81, 2700, 2700, 80, FrameLeadStrictMode::kStrict));
+  CHECK(FormatFrameLeadGuardTripLine(10737, 81, 2700, 2700, 80, FrameLeadStrictMode::kStrict,
+                                     FrameLeadGuardAction::kAdaptive, 5400, 1) ==
+        "MCLA_LEAD_LL v=1 kind=guard_trip frame=10737 lead2_in_window=81 window_filled=2700 "
+        "guard_frames=2700 guard_lead2=80 strict_now=2 guard_action=1 trips=1 (adaptive while "
+        "the sleep is active, for the session)");
+  CHECK(FormatFrameLeadGuardTripLine(10737, 81, 2700, 2700, 80, FrameLeadStrictMode::kStrict,
+                                     FrameLeadGuardAction::kRearm, 5400, 3) ==
+        "MCLA_LEAD_LL v=1 kind=guard_trip frame=10737 lead2_in_window=81 window_filled=2700 "
+        "guard_frames=2700 guard_lead2=80 strict_now=1 guard_action=2 trips=3 (the configured "
+        "mode until 5400 clean frames)");
+  CHECK(FormatFrameLeadGuardRearmLine(20000, 5400, 3, 2) ==
+        "MCLA_LEAD_LL v=1 kind=guard_rearm frame=20000 clean_frames=5400 trips=3 rearms=2 "
+        "(relaxed again)");
+  CHECK(FormatFrameLeadGuardWouldTripLine(10737, 81, 2700, 2700, 80) ==
+        "MCLA_LEAD_LL v=1 kind=guard_would_trip frame=10737 lead2_in_window=81 "
+        "window_filled=2700 guard_frames=2700 guard_lead2=80 (observe only; the mode is "
+        "unchanged; later ones are counted in lead_ll_guard_would_trip)");
+  FrameLeadLowLatencyStats s;
+  s.guard_rearms = 2;
+  s.guard_would_trip = 5;
+  CHECK(FormatFrameLeadGuardActionFields(s, FrameLeadGuardAction::kObserve, 5400, 1, 2, 7) ==
+        " lead_ll_guard_action=3 lead_ll_guard_rearm_frames=5400 lead_ll_guard_rearms=2 "
+        "lead_ll_guard_would_trip=5 lead_ll_guard_trips_total=1 lead_ll_guard_rearms_total=2 "
+        "lead_ll_guard_would_trip_total=7");
+}
+
+TEST_CASE("Frame lead guard action 3 against the l98 soak shape",
+          "[graphics][frame_lead_limit][l99]") {
+  // l98 pc/auto: 81 lead-2 frames in the 2700-frame window tripped the l97
+  // guard 5 minutes in. With action 3 the same frames never change the mode.
+  GuardRun run{{},
+               FrameLeadGuardAction::kObserve,
+               kFrameLeadLowLatencyGuardFramesDefault,
+               kFrameLeadLowLatencyGuardLead2Default,
+               5400};
+  uint64_t would_lines = 0;
+  for (int frame = 0; frame < 20000; ++frame) {
+    const bool lead2 = frame % 30 == 0;  // 90 in every 2700
+    const auto r = run.Frame(true, lead2 ? 2 : 1);
+    would_lines += r.first == FrameLeadGuardEvent::kWouldTrip ? 1 : 0;
+    REQUIRE(r.second == FrameLeadStrictMode::kOff);
+  }
+  CHECK(would_lines == 1);
+  CHECK(run.state.trips_total == 0);
+  CHECK_FALSE(run.state.latched);
+  // The l97 action trips on the same input.
+  GuardRun latch{{},
+                 FrameLeadGuardAction::kLatch,
+                 kFrameLeadLowLatencyGuardFramesDefault,
+                 kFrameLeadLowLatencyGuardLead2Default,
+                 5400};
+  int trip_frame = -1;
+  for (int frame = 0; frame < 20000 && trip_frame < 0; ++frame) {
+    if (latch.Frame(true, frame % 30 == 0 ? 2 : 1).first == FrameLeadGuardEvent::kTrip) {
+      trip_frame = frame;
+    }
+  }
+  CHECK(trip_frame == 2400);  // the 81st lead-2 frame (frames 0, 30, ..., 2400)
+}

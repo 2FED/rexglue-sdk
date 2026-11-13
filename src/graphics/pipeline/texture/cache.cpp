@@ -48,6 +48,15 @@ REXCVAR_DEFINE_INT32(texture_cache_memory_limit_soft_lifetime, 30, "GPU",
                      "Soft texture cache memory limit lifetime (seconds)")
     .range(1, 3600);
 
+REXCVAR_DEFINE_INT32(texture_cache_min_age_ms, 0, "GPU",
+                     "M11 l99: above the hard texture cache memory limit, a texture used within "
+                     "the last N milliseconds is not destroyed (the trim stops at it) unless a "
+                     "texture creation failed in the last 2 s (out of memory). 0: the previous "
+                     "rule (destroyed as soon as its last submission has completed). Counters "
+                     "min_age_ms / min_age_stops in MCLA_TEXHEAP kind=minute")
+    .range(0, 60000)
+    .lifecycle(rex::cvar::Lifecycle::kHotReload);
+
 REXCVAR_DEFINE_BOOL(gpu_3d_to_2d_texture, true, "GPU",
                     "Sample problematic 3D textures through 2D-compatible wrappers")
     .lifecycle(rex::cvar::Lifecycle::kHotReload);
@@ -254,34 +263,53 @@ void TextureCache::ClearCache() {
   DestroyAllTextures();
 }
 
-void TextureCache::CompletedSubmissionUpdated(uint64_t completed_submission_index) {
-  // If memory usage is too high, destroy unused textures.
-  uint64_t current_time = rex::chrono::Clock::QueryHostUptimeMillis();
+void TextureCache::GetEffectiveMemoryLimitsMb(uint32_t& soft_mb_out, uint32_t& hard_mb_out) const {
   // texture_cache_memory_limit_render_to_texture is assumed to be included in
   // texture_cache_memory_limit_soft and texture_cache_memory_limit_hard, at 1x,
   // so subtracting 1 from the scale.
   uint32_t limit_scaled_resolve_add_mb =
       REXCVAR_GET(texture_cache_memory_limit_render_to_texture) *
       (draw_resolution_scale_x() * draw_resolution_scale_y() - 1);
-  uint32_t limit_soft_mb =
-      REXCVAR_GET(texture_cache_memory_limit_soft) + limit_scaled_resolve_add_mb;
-  uint32_t limit_hard_mb =
-      REXCVAR_GET(texture_cache_memory_limit_hard) + limit_scaled_resolve_add_mb;
+  soft_mb_out = REXCVAR_GET(texture_cache_memory_limit_soft) + limit_scaled_resolve_add_mb;
+  hard_mb_out = REXCVAR_GET(texture_cache_memory_limit_hard) + limit_scaled_resolve_add_mb;
+}
+
+void TextureCache::CompletedSubmissionUpdated(uint64_t completed_submission_index) {
+  // If memory usage is too high, destroy unused textures.
+  uint64_t current_time = rex::chrono::Clock::QueryHostUptimeMillis();
+  uint32_t limit_soft_mb, limit_hard_mb;
+  GetEffectiveMemoryLimitsMb(limit_soft_mb, limit_hard_mb);
   uint32_t limit_soft_lifetime = REXCVAR_GET(texture_cache_memory_limit_soft_lifetime) * 1000;
+  // l99 (texture_churn.h DecideTextureEvictStep): the pre-l99 rule plus the
+  // optional minimum age at the hard limit.
+  TextureEvictInputs evict_inputs;
+  evict_inputs.soft_mb = limit_soft_mb;
+  evict_inputs.hard_mb = limit_hard_mb;
+  evict_inputs.completed_submission = completed_submission_index;
+  evict_inputs.now_ms = current_time;
+  evict_inputs.soft_lifetime_ms = limit_soft_lifetime;
+  evict_inputs.min_age_ms = uint64_t(std::max(INT32_C(0), REXCVAR_GET(texture_cache_min_age_ms)));
+  evict_inputs.out_of_memory = TextureOutOfMemoryRecent(texture_create_failure_ms_, current_time);
   bool destroyed_any = false;
   while (texture_used_first_ != nullptr) {
-    uint64_t total_host_memory_usage_mb =
-        (textures_total_host_memory_usage_ + ((UINT32_C(1) << 20) - 1)) >> 20;
-    bool limit_hard_exceeded = total_host_memory_usage_mb > limit_hard_mb;
-    if (total_host_memory_usage_mb <= limit_soft_mb && !limit_hard_exceeded) {
-      break;
-    }
+    evict_inputs.usage_mb = (textures_total_host_memory_usage_ + ((UINT32_C(1) << 20) - 1)) >> 20;
     Texture* texture = texture_used_first_;
-    if (texture->last_usage_submission_index() > completed_submission_index) {
+    evict_inputs.last_usage_submission = texture->last_usage_submission_index();
+    evict_inputs.last_usage_ms = texture->last_usage_time();
+    const TextureEvictStep step = DecideTextureEvictStep(evict_inputs);
+    if (step != TextureEvictStep::kEvict) {
+      churn_.min_age_stops += step == TextureEvictStep::kStopMinAge ? 1 : 0;
       break;
     }
-    if (!limit_hard_exceeded && (texture->last_usage_time() + limit_soft_lifetime) > current_time) {
-      break;
+    // l99 churn counters: the eviction, its age and the key for recreates.
+    ++churn_.evicts;
+    churn_.evict_bytes += texture->GetHostMemoryUsage();
+    {
+      const uint64_t age_ms = current_time >= texture->last_usage_time()
+                                  ? current_time - texture->last_usage_time()
+                                  : 0;
+      evict_age_min_ms_minute_ = std::min(evict_age_min_ms_minute_, age_ms);
+      recent_evictions_.NoteEviction(uint64_t(TextureKey::Hasher()(texture->key())), current_time);
     }
     if (!destroyed_any) {
       destroyed_any = true;
@@ -466,6 +494,7 @@ bool TextureCache::CommitPreparedTextureLoad(const PendingTextureLoad& pending_l
   // not up to date anymore.
   texture.MakeUpToDateAndWatch(global_critical_region_.Acquire());
   texture.LogAction("Loaded");
+  ++churn_.loads;
   LiveryDiag2TextureTracker* livery_diag2 = livery_diag2_tracker_.load(std::memory_order_acquire);
   if (livery_diag2 && livery_diag2->enabled()) {
     LiveryDiag2ReportLoad(*livery_diag2, texture, pending_load.load_base, pending_load.load_mips);
@@ -1064,10 +1093,22 @@ TextureCache::Texture* TextureCache::FindOrCreateTexture(TextureKey key) {
     std::unique_ptr<Texture> new_texture = CreateTexture(key);
     if (!new_texture) {
       key.LogAction("Failed to create");
+      // l99: a failed creation (normally out of video memory) turns the
+      // texture_cache_min_age_ms hold off for a while.
+      ++churn_.create_failures;
+      texture_create_failure_ms_ =
+          std::max<uint64_t>(rex::chrono::Clock::QueryHostUptimeMillis(), 1);
       return nullptr;
     }
     assert_true(new_texture->key() == key);
     texture = textures_.emplace(key, std::move(new_texture)).first->second.get();
+  }
+  // l99 churn counters: a creation, and a recreate when the same key was
+  // evicted within kTextureRecreateWindowMs.
+  ++churn_.creates;
+  if (churn_.evicts && recent_evictions_.TakeRecreate(uint64_t(TextureKey::Hasher()(key)),
+                                                      current_submission_time_)) {
+    ++churn_.recreates;
   }
   // M11-016: conservative; a memo entry is only stored for found textures,
   // but a new texture may change what a later lookup returns.
