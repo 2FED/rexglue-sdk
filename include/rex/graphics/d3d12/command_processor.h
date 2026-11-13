@@ -39,6 +39,7 @@
 #include <rex/graphics/pipeline/shader/dxbc_translator.h>
 #include <rex/graphics/registers.h>
 #include <rex/graphics/util/bulk_register_writes.h>
+#include <rex/graphics/util/cp_l100_levers.h>
 #include <rex/graphics/util/cp_freeze_watchdog.h>
 #include <rex/graphics/util/draw.h>
 #include <rex/graphics/util/fetch_identity.h>
@@ -936,6 +937,32 @@ class D3D12CommandProcessor : public CommandProcessor {
   bool shader_load_memo_verify_ = false;
   bool cp_lever_latched_ = false;
   DrawIdentityTracker draw_identity_;
+
+  // M11 l100 (latched with LatchFetchIdentityOptions; util/cp_l100_levers.h):
+  // A cp_reg_write_skip_unchanged / cp_reg_write_skip_verify, B
+  // cp_draw_const_only_verify (verify only), the MCLA_CP_L100 line.
+  bool reg_skip_ = false;
+  bool reg_skip_verify_ = false;
+  bool draw_fast_verify_ = false;
+  bool l100_latched_ = false;
+  CpL100Counters l100_counters_;
+  CpL100Counters l100_previous_;
+  std::unique_ptr<ConstantSkipVerifier> cb_skip_verifier_ =
+      std::make_unique<ConstantSkipVerifier>();
+  std::array<uint8_t, ConstantSkipVerifier::kMaxBytes> cb_verify_scratch_{};
+  DrawFastVerifier draw_fast_verifier_;
+  // A fetch constant was invalidated since the previous identity draw.
+  bool draw_fast_fetch_changed_ = true;
+  // Resolves (IssueCopy) so far.
+  uint64_t draw_fast_copy_epoch_ = 0;
+  void LatchL100Options();
+  // The state a skippable register write must not change (verify).
+  uint32_t L100SideState() const;
+  // The float constants of a constant map, as UpdateBindings uploads them,
+  // into cb_verify_scratch_; returns the byte count.
+  size_t GatherFloatConstantsForVerify(const Shader::ConstantRegisterMap& map,
+                                       uint32_t first_register);
+  CpL100Counters L100Snapshot() const;
   bool cp_sched_available_ = true;
   bool cp_sched_have_previous_ = false;
   CpSchedstat cp_sched_previous_;

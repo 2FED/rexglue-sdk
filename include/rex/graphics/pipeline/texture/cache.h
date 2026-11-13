@@ -121,6 +121,13 @@ class TextureCache {
   }
 
   virtual void RequestTextures(uint32_t used_texture_mask);
+  // M11 l100 (cp_draw_const_only_verify): whether RequestTextures would
+  // refresh any binding for this mask (a texture became outdated, or a used
+  // binding is out of sync with its fetch constant). CP thread.
+  bool TexturesNeedRequest(uint32_t used_texture_mask) const {
+    return texture_became_outdated_.load(std::memory_order_relaxed) ||
+           (used_texture_mask & ~texture_bindings_in_sync_) != 0;
+  }
 
   // M11-016 (d3d12_fetch_identity_cache): the owner (command processor)
   // latches the cvars once per frame. With the cache off, RequestTextures and

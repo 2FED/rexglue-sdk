@@ -125,6 +125,43 @@ REXCVAR_DEFINE_BOOL(cp_bulk_register_writes, false, "GPU/D3D12",
                     "bulk_runs in MCLA_PERF_SPLIT. Applied at the next frame")
     .lifecycle(rex::cvar::Lifecycle::kHotReload);
 
+REXCVAR_DEFINE_BOOL(cp_reg_write_skip_unchanged, false, "GPU/D3D12",
+                    "M11 l100: a PM4 register write (type-0, type-1, register ranges) that "
+                    "leaves the stored value of a context register or a float / bool / loop "
+                    "constant unchanged skips the per-register path, and the constant blocks "
+                    "mark a constant buffer out of date only for dwords that change. Never "
+                    "skipped: registers with a write side effect, fetch constants (see "
+                    "d3d12_fetch_identity_cache), extended registers. Counters in "
+                    "MCLA_CP_L100. Applied at the next frame")
+    .lifecycle(rex::cvar::Lifecycle::kHotReload);
+
+REXCVAR_DEFINE_BOOL(cp_reg_write_skip_verify, false, "GPU/D3D12",
+                    "M11 l100: verify of cp_reg_write_skip_unchanged without changing "
+                    "behaviour (wins over it): the normal path always runs; writes the skip "
+                    "would have skipped are counted, must not change any other state, and every "
+                    "constant upload the skip would have avoided must have the bytes of the "
+                    "previous upload (cb_mismatch in MCLA_CP_L100). Applied at the next frame")
+    .lifecycle(rex::cvar::Lifecycle::kHotReload);
+
+REXCVAR_DEFINE_BOOL(cp_draw_const_only_verify, false, "GPU/D3D12",
+                    "M11 l100: measurement for a constants-only draw fast path (no fast path in "
+                    "this build): counts the draws that would qualify under strict invariants "
+                    "and, for them, compares pipeline, root signature, render targets, shader "
+                    "translations, primitive processing and texture descriptor writes with the "
+                    "previous draw (MCLA_CP_L100 rej= / mm=). Applied at the next frame")
+    .lifecycle(rex::cvar::Lifecycle::kHotReload);
+
+static_assert(rex::graphics::kRegSkipAluFirst == rex::graphics::XE_GPU_REG_SHADER_CONSTANT_000_X);
+static_assert(rex::graphics::kRegSkipAluLast == rex::graphics::XE_GPU_REG_SHADER_CONSTANT_511_W);
+static_assert(rex::graphics::kRegSkipFetchFirst ==
+              rex::graphics::XE_GPU_REG_SHADER_CONSTANT_FETCH_00_0);
+static_assert(rex::graphics::kRegSkipFetchLast ==
+              rex::graphics::XE_GPU_REG_SHADER_CONSTANT_FETCH_31_5);
+static_assert(rex::graphics::kRegSkipBoolLoopFirst ==
+              rex::graphics::XE_GPU_REG_SHADER_CONSTANT_BOOL_000_031);
+static_assert(rex::graphics::kRegSkipBoolLoopLast ==
+              rex::graphics::XE_GPU_REG_SHADER_CONSTANT_LOOP_31);
+
 REXCVAR_DEFINE_INT32(cp_fence_poll_interval, 0, "GPU/D3D12",
                      "M11 l96: rate limit of the deferred fence-write service at PM4 packet "
                      "boundaries and draws while deferred fence writes are pending. 0 polls at "
@@ -2218,6 +2255,12 @@ void D3D12CommandProcessor::WriteRegister(uint32_t index, uint32_t value) {
   // M11-016: whether a fetch-constant write leaves the stored value unchanged.
   const bool unchanged = index >= XE_GPU_REG_SHADER_CONSTANT_FETCH_00_0 &&
                          index <= XE_GPU_REG_SHADER_CONSTANT_FETCH_31_5 && old_value == value;
+  // M11 l100 cp_reg_write_skip_verify: this write is one the skip would have
+  // skipped; it must change nothing but the constant buffers' out-of-date
+  // state (proved at the upload by the shadow, which it does not mark).
+  const bool would_skip = register_write_would_skip_;
+  const bool shadow = reg_skip_verify_ && !would_skip;
+  const uint32_t side_before = would_skip ? L100SideState() : 0;
   CommandProcessor::WriteRegister(index, value);
   // M11 l96 draw identity census.
   draw_identity_.dirty.NoteWrite(index, old_value, value);
@@ -2235,17 +2278,26 @@ void D3D12CommandProcessor::WriteRegister(uint32_t index, uint32_t value) {
         if (current_float_constant_map_pixel_[float_constant_index >> 6] &
             (1ull << (float_constant_index & 63))) {
           cbuffer_binding_float_pixel_.up_to_date = false;
+          if (shadow) {
+            cb_skip_verifier_->MarkStale(CbKindBit(CbKind::kFloatPixel));
+          }
         }
       } else {
         if (current_float_constant_map_vertex_[float_constant_index >> 6] &
             (1ull << (float_constant_index & 63))) {
           cbuffer_binding_float_vertex_.up_to_date = false;
+          if (shadow) {
+            cb_skip_verifier_->MarkStale(CbKindBit(CbKind::kFloatVertex));
+          }
         }
       }
     }
   } else if (index >= XE_GPU_REG_SHADER_CONSTANT_BOOL_000_031 &&
              index <= XE_GPU_REG_SHADER_CONSTANT_LOOP_31) {
     cbuffer_binding_bool_loop_.up_to_date = false;
+    if (shadow) {
+      cb_skip_verifier_->MarkStale(CbKindBit(CbKind::kBoolLoop));
+    }
   } else if (index >= XE_GPU_REG_SHADER_CONSTANT_FETCH_00_0 &&
              index <= XE_GPU_REG_SHADER_CONSTANT_FETCH_31_5) {
     if (fetch_identity_cache_) {
@@ -2258,11 +2310,94 @@ void D3D12CommandProcessor::WriteRegister(uint32_t index, uint32_t value) {
     const uint32_t fetch_dword = index - XE_GPU_REG_SHADER_CONSTANT_FETCH_00_0;
     InvalidateFetchDwords(fetch_dword, fetch_dword);
   }
+  if (would_skip && (register_file_->values[index] != value || L100SideState() != side_before)) {
+    ++l100_counters_.reg_side_mismatch;
+  }
+}
+
+uint32_t D3D12CommandProcessor::L100SideState() const {
+  // Everything a skippable register's write path could touch besides its
+  // own value and the float / bool-loop constant buffers.
+  return uint32_t(cbuffer_binding_system_.up_to_date) |
+         (uint32_t(cbuffer_binding_fetch_.up_to_date) << 1) |
+         (uint32_t(cbuffer_binding_descriptor_indices_vertex_.up_to_date) << 2) |
+         (uint32_t(cbuffer_binding_descriptor_indices_pixel_.up_to_date) << 3) |
+         (uint32_t(gamma_ramp_256_entry_table_up_to_date_) << 4) |
+         (uint32_t(gamma_ramp_pwl_up_to_date_) << 5) | (uint32_t(frame_open_) << 6) |
+         (current_graphics_root_up_to_date_ << 8);
+}
+
+size_t D3D12CommandProcessor::GatherFloatConstantsForVerify(const Shader::ConstantRegisterMap& map,
+                                                            uint32_t first_register) {
+  const RegisterFile& regs = *register_file_;
+  uint8_t* out = cb_verify_scratch_.data();
+  size_t size = 0;
+  for (uint32_t i = 0; i < 4; ++i) {
+    uint64_t entry = map.float_bitmap[i];
+    uint32_t constant_index;
+    while (rex::bit_scan_forward(entry, &constant_index)) {
+      entry &= ~(1ull << constant_index);
+      if (size + 4 * sizeof(float) > cb_verify_scratch_.size()) {
+        return size;
+      }
+      std::memcpy(out + size, &regs[first_register + (i << 8) + (constant_index << 2)],
+                  4 * sizeof(float));
+      size += 4 * sizeof(float);
+    }
+  }
+  return size;
+}
+
+CpL100Counters D3D12CommandProcessor::L100Snapshot() const {
+  CpL100Counters s = l100_counters_;
+  s.regs_skipped = register_skip_count_;
+  s.const_dw_skipped += register_skip_const_count_;
+  s.reg_would_skip = register_would_skip_count_;
+  return s;
+}
+
+void D3D12CommandProcessor::LatchL100Options() {
+  const bool reg_skip = REXCVAR_GET(cp_reg_write_skip_unchanged);
+  const bool reg_verify = REXCVAR_GET(cp_reg_write_skip_verify);
+  const bool draw_verify = REXCVAR_GET(cp_draw_const_only_verify);
+  if (!l100_latched_ || reg_skip != reg_skip_ || reg_verify != reg_skip_verify_ ||
+      draw_verify != draw_fast_verify_) {
+    if (reg_verify && !reg_skip_verify_) {
+      cb_skip_verifier_->MarkAllStale();
+    }
+    if (draw_verify && !draw_fast_verify_) {
+      draw_fast_verifier_.Reset();
+    }
+    l100_latched_ = true;
+    CpL100Options options;
+    options.reg_skip = reg_skip;
+    options.reg_skip_verify = reg_verify;
+    options.draw_fast_verify = draw_verify;
+    REXGPU_INFO("{}", FormatCpL100ConfigLine(options, frame_current_));
+  }
+  reg_skip_ = reg_skip;
+  reg_skip_verify_ = reg_verify;
+  draw_fast_verify_ = draw_verify;
+  register_skip_verify_ = reg_verify;
+  if (reg_skip || reg_verify) {
+    // The per-register path logs writes to registers unknown to the register
+    // table at debug level; while that log is enabled they are not skipped.
+    auto is_known = [](uint32_t i) { return RegisterFile::GetRegisterInfo(i) != nullptr; };
+    static const RegisterSkipTable table(false, is_known);
+    static const RegisterSkipTable table_logged(true, is_known);
+    auto* gpu_logger = ::rex::GetLoggerRaw(::rex::log::gpu());
+    const bool unknown_logged = gpu_logger && gpu_logger->should_log(spdlog::level::debug);
+    register_skip_table_ = (unknown_logged ? table_logged : table).data();
+  } else {
+    register_skip_table_ = nullptr;
+  }
 }
 
 void D3D12CommandProcessor::InvalidateFetchDwords(uint32_t first_fetch_dword,
                                                   uint32_t last_fetch_dword) {
   cbuffer_binding_fetch_.up_to_date = false;
+  // M11 l100 cp_draw_const_only_verify: texture / vertex bindings may change.
+  draw_fast_fetch_changed_ = true;
   if (texture_cache_) {
     texture_cache_->TextureFetchConstantsWritten(first_fetch_dword / 6, last_fetch_dword / 6);
   }
@@ -2272,6 +2407,7 @@ void D3D12CommandProcessor::InvalidateFetchDwords(uint32_t first_fetch_dword,
 void D3D12CommandProcessor::LatchFetchIdentityOptions() {
   fetch_identity_cache_ = REXCVAR_GET(d3d12_fetch_identity_cache);
   bulk_register_writes_ = REXCVAR_GET(cp_bulk_register_writes);
+  LatchL100Options();
   // M11 l96 lever 1 (one MCLA_CP_LEVER line at setup and at every change).
   {
     const uint32_t fence_poll_interval =
@@ -2343,6 +2479,82 @@ void D3D12CommandProcessor::WriteRegistersFromMem(uint32_t start_index, uint32_t
     uint64_t last_mask = last_bit == 63 ? UINT64_MAX : ((UINT64_C(1) << (last_bit + 1)) - 1);
     return (usage_map[last_word] & last_mask) != 0;
   };
+
+  // M11 l100: the float (ALU) constant buffer bits of the vertex / pixel
+  // constants a register range touches that the current constant maps use.
+  auto alu_range_bits = [&](uint32_t first_register, uint32_t last_register) -> uint32_t {
+    uint32_t bits = 0;
+    uint32_t first_float_constant = (first_register - XE_GPU_REG_SHADER_CONSTANT_000_X) >> 2;
+    uint32_t last_float_constant = (last_register - XE_GPU_REG_SHADER_CONSTANT_000_X) >> 2;
+    if (first_float_constant < 256) {
+      uint32_t last_vertex_constant = std::min(last_float_constant, 255u);
+      if (range_has_any_constant_usage(current_float_constant_map_vertex_, first_float_constant,
+                                       last_vertex_constant)) {
+        bits |= CbKindBit(CbKind::kFloatVertex);
+      }
+    }
+    if (last_float_constant >= 256) {
+      uint32_t first_pixel_constant = first_float_constant >= 256 ? first_float_constant - 256 : 0;
+      uint32_t last_pixel_constant = last_float_constant - 256;
+      if (range_has_any_constant_usage(current_float_constant_map_pixel_, first_pixel_constant,
+                                       last_pixel_constant)) {
+        bits |= CbKindBit(CbKind::kFloatPixel);
+      }
+    }
+    return bits;
+  };
+
+  if ((reg_skip_ || reg_skip_verify_) && start_index >= XE_GPU_REG_SHADER_CONSTANT_000_X &&
+      end_index <= XE_GPU_REG_SHADER_CONSTANT_511_W) {
+    // M11 l100 cp_reg_write_skip_unchanged: a constant buffer is out of date
+    // only if a dword that changed is used. With the verify the normal
+    // (whole range) marking is kept and the shadow gets the skip's marking.
+    const ConstantStoreResult stored =
+        StoreConstantsCompare(register_file_->values + start_index, base, num_registers);
+    packet_counters_.alu_dw_written += num_registers;
+    packet_counters_.alu_dw_unchanged += stored.unchanged;
+    draw_identity_.dirty.const_written = true;
+    if (frame_open_) {
+      const uint32_t changed_bits = stored.changed
+                                        ? alu_range_bits(start_index + stored.first_changed,
+                                                         start_index + stored.last_changed)
+                                        : 0;
+      uint32_t bits = changed_bits;
+      if (reg_skip_verify_) {
+        bits = alu_range_bits(start_index, end_index);
+        cb_skip_verifier_->MarkStale(changed_bits);
+      } else {
+        l100_counters_.const_dw_skipped += stored.unchanged;
+      }
+      if (bits & CbKindBit(CbKind::kFloatVertex)) {
+        cbuffer_binding_float_vertex_.up_to_date = false;
+      }
+      if (bits & CbKindBit(CbKind::kFloatPixel)) {
+        cbuffer_binding_float_pixel_.up_to_date = false;
+      }
+    }
+    return;
+  }
+
+  if ((reg_skip_ || reg_skip_verify_) && start_index >= XE_GPU_REG_SHADER_CONSTANT_BOOL_000_031 &&
+      end_index <= XE_GPU_REG_SHADER_CONSTANT_LOOP_31) {
+    // M11 l100: the same for the bool / loop constant buffer.
+    draw_identity_.dirty.const_written = true;
+    const ConstantStoreResult stored =
+        StoreConstantsCompare(register_file_->values + start_index, base, num_registers);
+    if (reg_skip_verify_) {
+      cbuffer_binding_bool_loop_.up_to_date = false;
+      if (stored.changed) {
+        cb_skip_verifier_->MarkStale(CbKindBit(CbKind::kBoolLoop));
+      }
+    } else {
+      l100_counters_.const_dw_skipped += stored.unchanged;
+      if (stored.changed) {
+        cbuffer_binding_bool_loop_.up_to_date = false;
+      }
+    }
+    return;
+  }
 
   if (start_index >= XE_GPU_REG_SHADER_CONSTANT_000_X &&
       end_index <= XE_GPU_REG_SHADER_CONSTANT_511_W) {
@@ -2429,7 +2641,8 @@ void D3D12CommandProcessor::WriteRegistersFromMem(uint32_t start_index, uint32_t
                        start_index, base, num_registers);
     WriteRegisterRunsBulk(
         register_file_->values, unknown_logged ? bulk_table_logged : bulk_table, start_index, base,
-        num_registers, [this](uint32_t index, uint32_t value) { WriteRegister(index, value); },
+        num_registers,
+        [this](uint32_t index, uint32_t value) { WriteRegisterSkipUnchanged(index, value); },
         bulk_register_counters_);
     return;
   }
@@ -4220,6 +4433,19 @@ void D3D12CommandProcessor::PerfSplitEmit(const std::string& reason) {
                                           current.counters.packets, window.tsc_mhz, options,
                                           ReadCpSchedstat()));
   }
+  {
+    // M11 l100: the levers of the same window.
+    CpL100Options options;
+    options.reg_skip = reg_skip_;
+    options.reg_skip_verify = reg_skip_verify_;
+    options.draw_fast_verify = draw_fast_verify_;
+    const uint64_t cb_now = current.counters.packets.cb_uploads;
+    const uint64_t cb_before = perf_split_previous_.counters.packets.cb_uploads;
+    const CpL100Counters snapshot = L100Snapshot();
+    REXGPU_INFO("{}", FormatCpL100Line(reason, window.seq, l100_previous_, snapshot,
+                                       cb_now >= cb_before ? cb_now - cb_before : 0, options));
+    l100_previous_ = snapshot;
+  }
   rex::perf::PublishPerfSplitSnapshot(window);
   perf_split_previous_ = current;
 }
@@ -4925,6 +5151,10 @@ bool D3D12CommandProcessor::IssueDraw(xenos::PrimitiveType primitive_type, uint3
   uint32_t used_texture_mask =
       vertex_shader->GetUsedTextureMaskAfterTranslation() |
       (pixel_shader != nullptr ? pixel_shader->GetUsedTextureMaskAfterTranslation() : 0);
+  // M11 l100 cp_draw_const_only_verify: whether the binding refresh has work
+  // (checked before it runs, as a fast path would have to).
+  const bool draw_fast_textures_out_of_sync =
+      draw_fast_verify_ && texture_cache_->TexturesNeedRequest(used_texture_mask);
   texture_cache_->RequestTextures(used_texture_mask);
   perf_chain.Mark(rex::perf::PerfPhase::kTextures);
 
@@ -5002,6 +5232,50 @@ bool D3D12CommandProcessor::IssueDraw(xenos::PrimitiveType primitive_type, uint3
         render_target_key = CensusMixKey(render_target_key, format);
       }
     }
+    if (draw_fast_verify_) {
+      // M11 l100: the constants-only fast path candidates and what the full
+      // path produced for them (before the census resets its dirty state).
+      DrawFastInputs fast_in;
+      fast_in.state_changed = draw_identity_.dirty.state_changed;
+      fast_in.fetch_changed = draw_fast_fetch_changed_;
+      fast_in.copy_epoch = draw_fast_copy_epoch_;
+      fast_in.submission = submission_current_;
+      fast_in.initiator =
+          uint32_t(primitive_type) |
+          (index_buffer_info ? (uint32_t(1) << 8) | (uint32_t(index_buffer_info->format) << 9) |
+                                   (uint32_t(index_buffer_info->endianness) << 12)
+                             : 0) |
+          (uint32_t(major_mode_explicit) << 16);
+      fast_in.vertex_shader = active_vertex_shader();
+      fast_in.pixel_shader = active_pixel_shader();
+      fast_in.memexport = memexport_used;
+      fast_in.textures_out_of_sync = draw_fast_textures_out_of_sync;
+      DrawFastOutcome fast_out;
+      fast_out.pipeline = uint64_t(reinterpret_cast<uintptr_t>(pipeline_handle));
+      fast_out.root_signature = uint64_t(reinterpret_cast<uintptr_t>(root_signature));
+      fast_out.render_targets = render_target_key;
+      fast_out.vertex_translation =
+          uint64_t(reinterpret_cast<uintptr_t>(vertex_shader_translation));
+      fast_out.pixel_translation = uint64_t(reinterpret_cast<uintptr_t>(pixel_shader_translation));
+      uint64_t primitive_key =
+          L100MixKey(0, uint64_t(primitive_processing_result.host_primitive_type));
+      primitive_key =
+          L100MixKey(primitive_key, uint64_t(primitive_processing_result.host_vertex_shader_type));
+      primitive_key =
+          L100MixKey(primitive_key, uint64_t(primitive_processing_result.tessellation_mode));
+      primitive_key =
+          L100MixKey(primitive_key, uint64_t(primitive_processing_result.index_buffer_type));
+      primitive_key =
+          L100MixKey(primitive_key, uint64_t(primitive_processing_result.host_index_format));
+      primitive_key =
+          L100MixKey(primitive_key, uint64_t(primitive_processing_result.host_shader_index_endian));
+      primitive_key = L100MixKey(
+          primitive_key, uint64_t(primitive_processing_result.host_primitive_reset_enabled));
+      fast_out.primitive = primitive_key;
+      fast_out.texture_descriptors = draw_identity_.bindings_written;
+      draw_fast_verifier_.Evaluate(fast_in, fast_out, l100_counters_);
+    }
+    draw_fast_fetch_changed_ = false;
     draw_identity_.Evaluate(uint64_t(reinterpret_cast<uintptr_t>(pipeline_handle)),
                             render_target_key, active_vertex_shader(), active_pixel_shader(),
                             packet_counters_);
@@ -5528,6 +5802,8 @@ bool D3D12CommandProcessor::IssueCopy() {
   SCOPE_profile_cpu_f("gpu");
 #endif  // XE_GPU_FINE_GRAINED_DRAW_SCOPES
   rex::perf::ScopedPerfRegion perf_copy(perf_split_active_, rex::perf::PerfRegion::kCopy);
+  // M11 l100 cp_draw_const_only_verify: a resolve between two draws.
+  ++draw_fast_copy_epoch_;
   // KI-069 freeze watchdog: IssueCopy state (cleared on every exit).
   freeze_copy_seq_.store(freeze_copy_seq_.load(std::memory_order_relaxed) + 1,
                          std::memory_order_relaxed);
@@ -6660,6 +6936,8 @@ bool D3D12CommandProcessor::BeginSubmission(bool is_guest_command) {
     cbuffer_binding_float_pixel_.up_to_date = false;
     cbuffer_binding_bool_loop_.up_to_date = false;
     cbuffer_binding_fetch_.up_to_date = false;
+    // M11 l100 cp_reg_write_skip_verify shadow: the same reset.
+    cb_skip_verifier_->MarkAllStale();
     current_shared_memory_binding_is_uav_.reset();
     if (bindless_resources_used_) {
       cbuffer_binding_descriptor_indices_vertex_.up_to_date = false;
@@ -8034,6 +8312,7 @@ bool D3D12CommandProcessor::UpdateBindings(const D3D12Shader* vertex_shader,
       // invalidating.
       if (float_constant_count_vertex) {
         cbuffer_binding_float_vertex_.up_to_date = false;
+        cb_skip_verifier_->MarkStale(CbKindBit(CbKind::kFloatVertex));
       }
     }
   }
@@ -8047,6 +8326,7 @@ bool D3D12CommandProcessor::UpdateBindings(const D3D12Shader* vertex_shader,
         current_float_constant_map_pixel_[i] = float_constant_map_pixel.float_bitmap[i];
         if (float_constant_count_pixel) {
           cbuffer_binding_float_pixel_.up_to_date = false;
+          cb_skip_verifier_->MarkStale(CbKindBit(CbKind::kFloatPixel));
         }
       }
     }
@@ -8092,6 +8372,14 @@ bool D3D12CommandProcessor::UpdateBindings(const D3D12Shader* vertex_shader,
         float_constants += 4 * sizeof(float);
       }
     }
+    if (reg_skip_verify_) {
+      // M11 l100: an upload the skip would have avoided must repeat the bytes.
+      const size_t size = GatherFloatConstantsForVerify(float_constant_map_vertex,
+                                                        XE_GPU_REG_SHADER_CONSTANT_000_X);
+      NoteConstantUpload(
+          cb_skip_verifier_->OnUpload(CbKind::kFloatVertex, cb_verify_scratch_.data(), size),
+          l100_counters_);
+    }
     cbuffer_binding_float_vertex_.up_to_date = true;
     current_graphics_root_up_to_date_ &= ~(1u << root_parameter_float_constants_vertex);
     ++packet_counters_.cb_uploads;
@@ -8122,6 +8410,15 @@ bool D3D12CommandProcessor::UpdateBindings(const D3D12Shader* vertex_shader,
         }
       }
     }
+    if (reg_skip_verify_) {
+      const size_t size = pixel_shader != nullptr
+                              ? GatherFloatConstantsForVerify(pixel_shader->constant_register_map(),
+                                                              XE_GPU_REG_SHADER_CONSTANT_256_X)
+                              : 0;
+      NoteConstantUpload(
+          cb_skip_verifier_->OnUpload(CbKind::kFloatPixel, cb_verify_scratch_.data(), size),
+          l100_counters_);
+    }
     cbuffer_binding_float_pixel_.up_to_date = true;
     current_graphics_root_up_to_date_ &= ~(1u << root_parameter_float_constants_pixel);
     ++packet_counters_.cb_uploads;
@@ -8138,6 +8435,12 @@ bool D3D12CommandProcessor::UpdateBindings(const D3D12Shader* vertex_shader,
     }
     std::memcpy(bool_loop_constants, &regs[XE_GPU_REG_SHADER_CONSTANT_BOOL_000_031],
                 kBoolLoopConstantsSize);
+    if (reg_skip_verify_) {
+      NoteConstantUpload(cb_skip_verifier_->OnUpload(CbKind::kBoolLoop,
+                                                     &regs[XE_GPU_REG_SHADER_CONSTANT_BOOL_000_031],
+                                                     kBoolLoopConstantsSize),
+                         l100_counters_);
+    }
     cbuffer_binding_bool_loop_.up_to_date = true;
     current_graphics_root_up_to_date_ &= ~(1u << root_parameter_bool_loop_constants);
     ++packet_counters_.cb_uploads;

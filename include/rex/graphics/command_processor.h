@@ -293,6 +293,30 @@ class CommandProcessor {
   virtual void ShutdownContext() = 0;
 
   virtual void WriteRegister(uint32_t index, uint32_t value);
+  // M11 l100 (cp_reg_write_skip_unchanged / cp_reg_write_skip_verify, set by
+  // the backend at every frame start; util/cp_l100_levers.h): the
+  // per-register write of the type-0, type-1 and register-range paths. A
+  // write that leaves the stored value of a skippable register unchanged
+  // returns without the virtual WriteRegister call; with the verify on it
+  // takes the normal path, flagged by register_write_would_skip_.
+  void WriteRegisterSkipUnchanged(uint32_t index, uint32_t value) {
+    if (register_skip_table_ && index < RegisterFile::kRegisterCount &&
+        register_skip_table_[index] && register_file_->values[index] == value) {
+      if (!register_skip_verify_) {
+        ++register_skip_count_;
+        if (index >= 0x4000) {
+          ++register_skip_const_count_;
+        }
+        return;
+      }
+      ++register_would_skip_count_;
+      register_write_would_skip_ = true;
+      WriteRegister(index, value);
+      register_write_would_skip_ = false;
+      return;
+    }
+    WriteRegister(index, value);
+  }
   uint32_t ReadRegisterValue(uint32_t index) const;
   virtual void WriteRegistersFromMem(uint32_t start_index, uint32_t* base, uint32_t num_registers);
   virtual void WriteRegisterRangeFromRing(memory::RingBuffer* ring, uint32_t base,
@@ -410,6 +434,13 @@ class CommandProcessor {
   system::KernelState* kernel_state_ = nullptr;
   GraphicsSystem* graphics_system_ = nullptr;
   RegisterFile* register_file_ = nullptr;
+  // M11 l100: see WriteRegisterSkipUnchanged (CP thread only).
+  const uint8_t* register_skip_table_ = nullptr;
+  bool register_skip_verify_ = false;
+  bool register_write_would_skip_ = false;
+  uint64_t register_skip_count_ = 0;
+  uint64_t register_skip_const_count_ = 0;
+  uint64_t register_would_skip_count_ = 0;
 
   TraceWriter trace_writer_;
   enum class TraceState {

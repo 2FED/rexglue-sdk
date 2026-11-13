@@ -692,7 +692,7 @@ void CommandProcessor::WriteRegistersFromMem(uint32_t start_index, uint32_t* bas
                                              uint32_t num_registers) {
   for (uint32_t i = 0; i < num_registers; ++i) {
     uint32_t data = memory::load_and_swap<uint32_t>(base + i);
-    WriteRegister(start_index + i, data);
+    WriteRegisterSkipUnchanged(start_index + i, data);
   }
 }
 
@@ -1032,7 +1032,7 @@ bool CommandProcessor::ExecutePacketType0(memory::RingBuffer* reader, uint32_t p
   uint32_t write_one_reg = (packet >> 15) & 0x1;
   if (write_one_reg) {
     for (uint32_t m = 0; m < count; m++) {
-      WriteRegister(base_index, reader->ReadAndSwap<uint32_t>());
+      WriteRegisterSkipUnchanged(base_index, reader->ReadAndSwap<uint32_t>());
     }
   } else {
     // Range writes (mostly shader constants) use the bulk path, which copies
@@ -1053,8 +1053,8 @@ bool CommandProcessor::ExecutePacketType1(memory::RingBuffer* reader, uint32_t p
   uint32_t reg_index_2 = (packet >> 11) & 0x7FF;
   uint32_t reg_data_1 = reader->ReadAndSwap<uint32_t>();
   uint32_t reg_data_2 = reader->ReadAndSwap<uint32_t>();
-  WriteRegister(reg_index_1, reg_data_1);
-  WriteRegister(reg_index_2, reg_data_2);
+  WriteRegisterSkipUnchanged(reg_index_1, reg_data_1);
+  WriteRegisterSkipUnchanged(reg_index_2, reg_data_2);
   trace_writer_.WritePacketEnd();
   return true;
 }

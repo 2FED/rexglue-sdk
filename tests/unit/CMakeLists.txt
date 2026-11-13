@@ -56,6 +56,7 @@ add_executable(unit_tests
     graphics/fetch_identity_test.cpp
     graphics/bulk_register_writes_test.cpp
     graphics/cp_packet_census_test.cpp
+    graphics/cp_l100_levers_test.cpp
     graphics/texture_churn_test.cpp
     graphics/placed_heap_allocator_test.cpp
     graphics/blend_min_max_test.cpp
