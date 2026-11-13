@@ -264,6 +264,39 @@ REXCVAR_DEFINE_INT32(d3d12_frame_lead_strict, 0, "GPU/D3D12",
     .range(0, 2)
     .lifecycle(rex::cvar::Lifecycle::kHotReload);
 
+REXCVAR_DEFINE_INT32(d3d12_frame_lead_strict_low_latency, 0, "GPU/D3D12",
+                     "M11 l97 (KI-074 / KI-076): low latency replaces strict. 0: the strict "
+                     "frame lead bound is decided by d3d12_frame_lead_strict only. 1: on every "
+                     "frame open at which the low-latency sleep is active (Reflex initialized, "
+                     "not markers only, not Wine, sleep not turned off, the last sleep call "
+                     "succeeded and was for the current or the previous guest swap) the "
+                     "frame's strict mode is 0 (off); 2: it is 2 (adaptive). Whenever the "
+                     "sleep is not active, d3d12_frame_lead_strict applies on that same frame. "
+                     "A lead-2 guard latches d3d12_frame_lead_strict back for the session "
+                     "(d3d12_frame_lead_strict_low_latency_guard_*)")
+    .range(0, 2)
+    .lifecycle(rex::cvar::Lifecycle::kHotReload);
+
+REXCVAR_DEFINE_BOOL(d3d12_frame_lead_strict_low_latency_antilag2, false, "GPU/D3D12",
+                    "M11 l97: d3d12_frame_lead_strict_low_latency also counts an active AMD "
+                    "Anti-Lag 2 sleep (default false: untested; Reflex only)")
+    .lifecycle(rex::cvar::Lifecycle::kHotReload);
+
+REXCVAR_DEFINE_INT32(d3d12_frame_lead_strict_low_latency_guard_frames,
+                     rex::graphics::kFrameLeadLowLatencyGuardFramesDefault, "GPU/D3D12",
+                     "M11 l97: lead-2 guard window: the last N frames opened with the strict "
+                     "bound replaced (0: no guard)")
+    .range(0, int32_t(rex::graphics::kFrameLeadLowLatencyGuardFramesMax))
+    .lifecycle(rex::cvar::Lifecycle::kHotReload);
+
+REXCVAR_DEFINE_INT32(d3d12_frame_lead_strict_low_latency_guard_lead2,
+                     rex::graphics::kFrameLeadLowLatencyGuardLead2Default, "GPU/D3D12",
+                     "M11 l97: lead-2 guard: more than this many frames with a frame-end lead "
+                     "of 2+ inside the window latch d3d12_frame_lead_strict back for the "
+                     "session (one MCLA_LEAD_LL kind=guard_trip line)")
+    .range(0, int32_t(rex::graphics::kFrameLeadLowLatencyGuardFramesMax))
+    .lifecycle(rex::cvar::Lifecycle::kHotReload);
+
 REXCVAR_DEFINE_BOOL(d3d12_readback_read_watch, false, "GPU/D3D12",
                     "M11 l92 (KI-074 probe): after every guest-memory delivery of a read-back "
                     "key, its pages in the guest virtual views become no access until the first "
@@ -6310,8 +6343,35 @@ bool D3D12CommandProcessor::BeginSubmission(bool is_guest_command) {
   // (FrameLeadAdaptiveTrigger: the last frame-end gauge, the deferred fence
   // queue head). Never reached with the device removed (returned above).
   if (is_opening_frame) {
-    const FrameLeadStrictMode strict_mode =
+    FrameLeadStrictMode strict_mode =
         FrameLeadStrictModeFromCvar(REXCVAR_GET(d3d12_frame_lead_strict));
+    // l97 (d3d12_frame_lead_strict_low_latency): while the low-latency sleep
+    // is active the replacement mode applies to this frame; otherwise (also on
+    // the very frame the sleep stops being active) the configured mode. The
+    // low-latency state is read lock-free from its atomics.
+    {
+      const FrameLeadLowLatencyMode ll_mode =
+          FrameLeadLowLatencyModeFromCvar(REXCVAR_GET(d3d12_frame_lead_strict_low_latency));
+      auto ll_reason = rex::ui::low_latency::LeadActiveReason::kUndecided;
+      if (ll_mode != FrameLeadLowLatencyMode::kOff) {
+        ll_reason = rex::ui::low_latency::EvaluateLeadActive(
+            rex::ui::low_latency::QueryLeadState(),
+            REXCVAR_GET(d3d12_frame_lead_strict_low_latency_antilag2));
+      }
+      const FrameLeadStrictMode configured = strict_mode;
+      const FrameLeadLowLatencyDecision ll = frame_lead_ll_.OnFrameOpen(
+          configured, ll_mode, ll_reason == rex::ui::low_latency::LeadActiveReason::kActive);
+      strict_mode = ll.effective;
+      if (ll.log_state) {
+        REXGPU_INFO("{}", FormatFrameLeadLowLatencyStateLine(
+                              ll_reason == rex::ui::low_latency::LeadActiveReason::kActive,
+                              rex::ui::low_latency::LeadActiveReasonName(ll_reason), frame_current_,
+                              ll_mode, configured, ll.effective, frame_lead_ll_.latched));
+      } else if (ll.log_capped) {
+        REXGPU_INFO("MCLA_LEAD_LL v=1 kind=state_lines_capped max={} frame={}",
+                    kFrameLeadLowLatencyStateLinesMax, frame_current_);
+      }
+    }
     if (strict_mode != FrameLeadStrictMode::kAdaptive) {
       frame_lead_adaptive_ = {};
     }
@@ -6649,6 +6709,16 @@ bool D3D12CommandProcessor::EndSubmission(bool is_swap) {
       readback_fenced_counters_.lead2_frames += frames_in_flight >= 2 ? 1 : 0;
       // l91: the adaptive d3d12_frame_lead_strict trigger of the next open.
       last_frame_end_gauge_ = frames_in_flight;
+      // l97: the lead-2 guard of d3d12_frame_lead_strict_low_latency (frames
+      // opened with the bound replaced only).
+      const int32_t guard_frames = REXCVAR_GET(d3d12_frame_lead_strict_low_latency_guard_frames);
+      const int32_t guard_lead2 = REXCVAR_GET(d3d12_frame_lead_strict_low_latency_guard_lead2);
+      if (frame_lead_ll_.OnFrameEnd(frames_in_flight, guard_frames, guard_lead2)) {
+        REXGPU_INFO("{}", FormatFrameLeadLowLatencyGuardLine(
+                              frame_current_, frame_lead_ll_.window.ones(),
+                              frame_lead_ll_.window.filled(), guard_frames, guard_lead2,
+                              FrameLeadStrictModeFromCvar(REXCVAR_GET(d3d12_frame_lead_strict))));
+      }
     }
     // l95: low-latency render submit end of this swap (a no-op while off),
     // with the frame-end lead gauge for the MCLA_LOWLAT minute line.
@@ -6730,6 +6800,7 @@ bool D3D12CommandProcessor::EndSubmission(bool is_swap) {
         frame_lead_limit_stats_ = {};
         readback_release_stats_ = {};
         frame_lead_strict_stats_ = {};
+        frame_lead_ll_.stats = {};
         occlusion_query_stats_ = {};
         readback_age_injected_ = 0;
         // l92 (KI-074): read watch minute line (while on, or after a stop).
@@ -7095,7 +7166,13 @@ std::string D3D12CommandProcessor::ReadbackCountersReport(const char* kind, cons
          FormatReadbackAgeInjectFields(
              readback_age_injected_,
              uint32_t(std::clamp(REXCVAR_GET(d3d12_readback_age_inject), int32_t(0),
-                                 int32_t(kReadbackAgeInjectMaxFrames))));
+                                 int32_t(kReadbackAgeInjectMaxFrames)))) +
+         // l97: d3d12_frame_lead_strict_low_latency (always, appended).
+         FormatFrameLeadLowLatencyFields(
+             frame_lead_ll_.stats,
+             FrameLeadLowLatencyModeFromCvar(REXCVAR_GET(d3d12_frame_lead_strict_low_latency)),
+             frame_lead_ll_.latched, REXCVAR_GET(d3d12_frame_lead_strict_low_latency_guard_frames),
+             REXCVAR_GET(d3d12_frame_lead_strict_low_latency_guard_lead2));
 }
 
 bool D3D12CommandProcessor::InitializePerformanceTelemetry() {

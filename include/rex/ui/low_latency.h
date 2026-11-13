@@ -28,6 +28,7 @@
 // (tests/unit/ui/low_latency_test.cpp); no test calls a vendor library.
 
 #include <array>
+#include <atomic>
 #include <cstddef>
 #include <cstdint>
 #include <memory>
@@ -53,12 +54,71 @@ const char* BackendName(BackendKind kind);
 
 struct Selection {
   BackendKind backend = BackendKind::kNone;
-  // "selected" | "off" | "wine" | "vendor"
+  // "selected" | "off" | "wine" | "vendor" | "auto_antilag2"
   const char* reason = "off";
 };
 // Mode from the cvar, the adapter vendor, whether the process runs under
 // Wine and whether the Wine rule is explicitly overridden.
-Selection SelectBackend(Mode mode, uint32_t vendor_id, bool under_wine, bool allow_wine);
+// l97: auto = Reflex on NVIDIA; Anti-Lag 2 on AMD only with auto_antilag2
+// (d3d12_low_latency_auto_antilag2, default false: untested hardware, reason
+// "auto_antilag2" otherwise); none elsewhere, and none under Wine even with
+// allow_wine (only an explicit reflex / antilag2 mode honours allow_wine).
+Selection SelectBackend(Mode mode, uint32_t vendor_id, bool under_wine, bool allow_wine,
+                        bool auto_antilag2 = false);
+
+// ---------------------------------------------------------------------------
+// l97 (M11): "low latency replaces strict". The command processor asks at
+// every frame open whether the low-latency sleep is active; only then may
+// d3d12_frame_lead_strict_low_latency relax the strict frame lead bound for
+// that frame (rex/graphics/util/frame_lead_limit.h). Read lock-free from
+// atomics the controller publishes (QueryLeadState).
+struct LeadStateInputs {
+  bool decided = false;  // activation ran (first frame call after the device)
+  bool init_ok = false;  // a backend is active (init succeeded, not shut down)
+  BackendKind backend = BackendKind::kNone;
+  bool wine = false;
+  bool markers_only = false;  // as of the last simulation start
+  bool sleeping = false;      // sleep enabled: not markers-only, not backed off
+  // Frame id (guest swaps + 1 at the time) of the last driver sleep call, 0 =
+  // none yet, and whether that call succeeded.
+  uint64_t last_sleep_frame = 0;
+  bool last_sleep_ok = false;
+  uint64_t guest_swaps = 0;  // VdSwap calls so far
+};
+
+enum class LeadActiveReason : uint8_t {
+  kActive,
+  kUndecided,    // no frame call yet
+  kInit,         // mode off, init failed, or shut down
+  kWine,         // under Wine (even with d3d12_low_latency_allow_wine)
+  kBackend,      // not Reflex (and not an allowed Anti-Lag 2)
+  kAntiLag2,     // Anti-Lag 2 without d3d12_frame_lead_strict_low_latency_antilag2
+  kMarkersOnly,  // d3d12_low_latency_markers_only
+  kNoSleep,      // no sleep call yet
+  kSleepOff,     // sleep turned off for the session (three > 250 ms sleeps)
+  kSleepFailed,  // the last sleep call returned an error
+  kStaleSleep,   // the last sleep was neither for the current nor the previous swap
+};
+const char* LeadActiveReasonName(LeadActiveReason reason);
+
+// The sleep belongs to the frame in progress (guest_swaps + 1) or to the one
+// just swapped (guest_swaps).
+inline bool LeadSleepFresh(uint64_t last_sleep_frame, uint64_t guest_swaps) {
+  return last_sleep_frame != 0 && last_sleep_frame >= guest_swaps;
+}
+
+// Active = every condition holds; otherwise the first failing one.
+LeadActiveReason EvaluateLeadActive(const LeadStateInputs& s, bool allow_antilag2);
+
+// Published by the controller (the runtime's instance is global, so reads
+// need no lock and survive shutdown).
+struct LeadAtomics {
+  std::atomic<uint64_t> guest_swaps{0};
+  std::atomic<uint64_t> last_sleep_frame{0};
+  std::atomic<bool> last_sleep_ok{false};
+  std::atomic<bool> markers_only{false};
+  std::atomic<bool> sleeping{false};
+};
 
 // ---------------------------------------------------------------------------
 // Frame ids and the one-simulation-start-per-swap check.
@@ -313,7 +373,8 @@ class Backend {
   virtual BackendKind kind() const = 0;
   virtual bool supports_markers() const = 0;
   // The driver sleep point (Reflex NvAPI_D3D_Sleep, Anti-Lag 2 Update).
-  virtual void Sleep() = 0;
+  // l97: false when the call failed (or the backend is not active).
+  virtual bool Sleep() = 0;
   virtual void SetMarker(Marker marker, uint64_t frame_id) = 0;
   virtual bool QueryLatency(LatencySummary& out) = 0;
   // Turns the feature off in the driver; called once before destruction.
@@ -325,7 +386,10 @@ class NullBackend final : public Backend {
  public:
   BackendKind kind() const override { return BackendKind::kNull; }
   bool supports_markers() const override { return true; }
-  void Sleep() override { ++sleeps; }
+  bool Sleep() override {
+    ++sleeps;
+    return sleep_ok;
+  }
   void SetMarker(Marker marker, uint64_t frame_id) override {
     ++markers[size_t(marker)];
     last_frame_id[size_t(marker)] = frame_id;
@@ -337,6 +401,7 @@ class NullBackend final : public Backend {
   std::array<uint64_t, 6> markers{};
   std::array<uint64_t, 6> last_frame_id{};
   bool shut_down = false;
+  bool sleep_ok = true;
 };
 
 // Time and the pre-sleep wait (real one in low_latency.cpp).
@@ -360,7 +425,9 @@ struct Config {
 // backend call or a wait.
 class Controller {
  public:
-  Controller(std::unique_ptr<Backend> backend, Mode mode, TimeSource* time);
+  // publish: where the l97 lead state goes (nullptr = the controller's own).
+  Controller(std::unique_ptr<Backend> backend, Mode mode, TimeSource* time,
+             LeadAtomics* publish = nullptr);
   ~Controller();
 
   // Guest main thread (host frame-timer hook).
@@ -380,6 +447,7 @@ class Controller {
   void Shutdown();
 
   Backend* backend() { return backend_.get(); }
+  const LeadAtomics& lead() const { return *lead_; }
 
  private:
   std::unique_ptr<Backend> backend_;
@@ -394,6 +462,8 @@ class Controller {
   uint32_t mismatch_lines_ = 0;
   std::string pending_mismatch_;
   bool last_markers_only_ = false;
+  LeadAtomics own_lead_;
+  LeadAtomics* lead_;
 };
 
 // ---------------------------------------------------------------------------
@@ -410,6 +480,9 @@ void Shutdown(void* native_device);
 void SetMode(Mode mode);
 // True while a backend is active.
 bool Active();
+// l97: the state for the command processor's strict-replacement decision
+// (lock-free; atomics only).
+LeadStateInputs QueryLeadState();
 
 void OnSimulationStart(uint64_t frame_id = 0);
 void OnGuestSwap();

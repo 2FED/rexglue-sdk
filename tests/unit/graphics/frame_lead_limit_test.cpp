@@ -3,6 +3,8 @@
 #include <algorithm>
 #include <cstdint>
 #include <deque>
+#include <initializer_list>
+#include <iterator>
 #include <random>
 #include <string>
 #include <utility>
@@ -11,17 +13,31 @@
 #include <rex/graphics/util/frame_lead_limit.h>
 
 using rex::graphics::FormatFrameLeadLimitFields;
+using rex::graphics::FormatFrameLeadLowLatencyFields;
+using rex::graphics::FormatFrameLeadLowLatencyGuardLine;
+using rex::graphics::FormatFrameLeadLowLatencyStateLine;
 using rex::graphics::FormatFrameLeadStrictFields;
 using rex::graphics::FrameLeadAdaptiveState;
 using rex::graphics::FrameLeadAdaptiveTrigger;
+using rex::graphics::FrameLeadEffectiveStrictMode;
+using rex::graphics::FrameLeadLead2Window;
 using rex::graphics::FrameLeadLimitAwaitFrame;
 using rex::graphics::FrameLeadLimitStats;
+using rex::graphics::FrameLeadLowLatencyDecision;
+using rex::graphics::FrameLeadLowLatencyMode;
+using rex::graphics::FrameLeadLowLatencyModeFromCvar;
+using rex::graphics::FrameLeadLowLatencyState;
+using rex::graphics::FrameLeadLowLatencyStats;
 using rex::graphics::FrameLeadStrictAwaitFrame;
 using rex::graphics::FrameLeadStrictMode;
 using rex::graphics::FrameLeadStrictModeFromCvar;
 using rex::graphics::FrameLeadStrictStats;
 using rex::graphics::kFrameLeadAdaptiveHoldFrames;
 using rex::graphics::kFrameLeadLimitWaitTimeoutMs;
+using rex::graphics::kFrameLeadLowLatencyGuardFramesDefault;
+using rex::graphics::kFrameLeadLowLatencyGuardFramesMax;
+using rex::graphics::kFrameLeadLowLatencyGuardLead2Default;
+using rex::graphics::kFrameLeadLowLatencyStateLinesMax;
 using rex::graphics::PlanReadbackBufferRelease;
 using rex::graphics::ReadbackReleaseDecision;
 using rex::graphics::ReadbackReleaseStats;
@@ -153,11 +169,28 @@ struct ModelInput {
   uint32_t seed = 1;
 };
 
+// l97: d3d12_frame_lead_strict_low_latency in the model: whether the
+// low-latency sleep is active at each frame open (index frame - 1), the guard
+// cvars, and what happened (effective mode and strict wait per frame, the
+// frame at which the guard tripped).
+struct LowLatencyModel {
+  FrameLeadLowLatencyMode mode = FrameLeadLowLatencyMode::kOff;
+  std::vector<bool> active;
+  int32_t guard_frames = 0;
+  int32_t guard_lead2 = 0;
+  FrameLeadLowLatencyState state;
+  std::vector<FrameLeadStrictMode> effective;
+  std::vector<bool> waited;
+  uint64_t trip_frame = 0;
+};
+
 // reference: the 7cbfe3b rule only (no FrameLeadLimitAwaitFrame call).
 // strict: l91 d3d12_frame_lead_strict (kOff: the 4ec7abd model unchanged; the
 // fence bookkeeping below does not change any time).
+// ll: l97, as BeginSubmission / EndSubmission (nullptr: unchanged).
 ModelResult RunModel(const ModelInput& in, int32_t limit, bool reference,
-                     FrameLeadStrictMode strict = FrameLeadStrictMode::kOff) {
+                     FrameLeadStrictMode strict = FrameLeadStrictMode::kOff,
+                     LowLatencyModel* ll = nullptr) {
   std::mt19937 rng(in.seed);
   ModelResult res;
   // Per submission (1-based): GPU completion time.
@@ -224,12 +257,23 @@ ModelResult RunModel(const ModelInput& in, int32_t limit, bool reference,
     {
       // l91 strict / adaptive (as BeginSubmission: after the l90 wait, before
       // the F-3 rule; the fence queue as left by the last poll).
-      const uint64_t a = FrameLeadStrictAwaitFrame(frame, strict);
+      FrameLeadStrictMode mode = strict;
+      if (ll) {
+        // l97: the per-frame effective mode; the adaptive hold resets when
+        // the frame's mode is not adaptive (as the command processor).
+        mode = ll->state.OnFrameOpen(strict, ll->mode, ll->active[frame - 1]).effective;
+        ll->effective.push_back(mode);
+        if (mode != FrameLeadStrictMode::kAdaptive) {
+          adaptive = {};
+        }
+      }
+      const uint64_t waits_before = res.strict.waits;
+      const uint64_t a = FrameLeadStrictAwaitFrame(frame, mode);
       if (a) {
         const uint64_t sub = closed[a % kQueueFrames];
         const bool incomplete = sub && gpu_done[sub] > now;
         bool wait = incomplete;
-        if (strict == FrameLeadStrictMode::kAdaptive) {
+        if (mode == FrameLeadStrictMode::kAdaptive) {
           const bool trigger = FrameLeadAdaptiveTrigger(frame, prev_gauge, !fences.empty(),
                                                         fences.empty() ? 0 : fences.front().second);
           res.strict.triggers += trigger ? 1 : 0;
@@ -244,6 +288,9 @@ ModelResult RunModel(const ModelInput& in, int32_t limit, bool reference,
           strict_timed_out = !reached;
           now = until;
         }
+      }
+      if (ll) {
+        ll->waited.push_back(res.strict.waits != waits_before);
       }
     }
     {
@@ -282,6 +329,9 @@ ModelResult RunModel(const ModelInput& in, int32_t limit, bool reference,
     res.gauges.push_back(gauge);
     res.strict_timed_out.push_back(strict_timed_out);
     prev_gauge = gauge;
+    if (ll && ll->state.OnFrameEnd(gauge, ll->guard_frames, ll->guard_lead2) && !ll->trip_frame) {
+      ll->trip_frame = frame;
+    }
   }
   res.end_time = gpu_free;
   return res;
@@ -565,5 +615,389 @@ TEST_CASE("Frame lead strict: model, adaptive", "[graphics][frame_lead_limit]") 
       // With GPU slack adaptive waits less than strict.
       CHECK(adaptive_waits < strict_waits);
     }
+  }
+}
+
+// --- l97: d3d12_frame_lead_strict_low_latency -------------------------------
+
+TEST_CASE("Frame lead low latency: mode and effective strict mode",
+          "[graphics][frame_lead_limit][l97]") {
+  using L = FrameLeadLowLatencyMode;
+  using S = FrameLeadStrictMode;
+  CHECK(FrameLeadLowLatencyModeFromCvar(0) == L::kOff);
+  CHECK(FrameLeadLowLatencyModeFromCvar(1) == L::kStrictOff);
+  CHECK(FrameLeadLowLatencyModeFromCvar(2) == L::kAdaptive);
+  CHECK(FrameLeadLowLatencyModeFromCvar(3) == L::kOff);
+  CHECK(FrameLeadLowLatencyModeFromCvar(-1) == L::kOff);
+  for (S configured : {S::kOff, S::kStrict, S::kAdaptive}) {
+    for (bool active : {false, true}) {
+      for (bool latched : {false, true}) {
+        // 0: the configured mode always.
+        CHECK(FrameLeadEffectiveStrictMode(configured, L::kOff, active, latched) == configured);
+        // Not active or latched: the configured mode on the same frame.
+        if (!active || latched) {
+          CHECK(FrameLeadEffectiveStrictMode(configured, L::kStrictOff, active, latched) ==
+                configured);
+          CHECK(FrameLeadEffectiveStrictMode(configured, L::kAdaptive, active, latched) ==
+                configured);
+        } else {
+          CHECK(FrameLeadEffectiveStrictMode(configured, L::kStrictOff, true, false) == S::kOff);
+          CHECK(FrameLeadEffectiveStrictMode(configured, L::kAdaptive, true, false) ==
+                S::kAdaptive);
+        }
+      }
+    }
+  }
+}
+
+TEST_CASE("Frame lead low latency: guard window", "[graphics][frame_lead_limit][l97]") {
+  FrameLeadLead2Window w;
+  CHECK(w.Push(true, 0) == 0);  // size 0 keeps nothing
+  CHECK(w.filled() == 0);
+  // Sliding window of 4.
+  CHECK(w.Push(true, 4) == 1);
+  CHECK(w.Push(false, 4) == 1);
+  CHECK(w.Push(true, 4) == 2);
+  CHECK(w.Push(true, 4) == 3);
+  CHECK(w.filled() == 4);
+  CHECK(w.Push(false, 4) == 2);  // the first push left
+  CHECK(w.Push(false, 4) == 2);
+  CHECK(w.Push(false, 4) == 1);
+  CHECK(w.Push(false, 4) == 0);
+  // A new size empties it.
+  CHECK(w.Push(true, 3) == 1);
+  CHECK(w.filled() == 1);
+  CHECK(w.size() == 3);
+  // Capped at the maximum.
+  w.Push(false, 1u << 30);
+  CHECK(w.size() == kFrameLeadLowLatencyGuardFramesMax);
+  // A long random sequence against a plain reference count, across the word
+  // boundaries of the bit ring.
+  std::mt19937 rng(97);
+  for (uint32_t size : {1u, 63u, 64u, 65u, 600u, 2700u}) {
+    FrameLeadLead2Window x;
+    std::deque<bool> ref;
+    uint32_t ones = 0;
+    for (int i = 0; i < 9000; ++i) {
+      const bool v = (rng() % 7) == 0;
+      ref.push_back(v);
+      ones += v ? 1 : 0;
+      if (ref.size() > size) {
+        ones -= ref.front() ? 1 : 0;
+        ref.pop_front();
+      }
+      REQUIRE(x.Push(v, size) == ones);
+    }
+  }
+}
+
+TEST_CASE("Frame lead low latency: per-frame decision, fallback and counters",
+          "[graphics][frame_lead_limit][l97]") {
+  using L = FrameLeadLowLatencyMode;
+  using S = FrameLeadStrictMode;
+  FrameLeadLowLatencyState st;
+  // Mode off: the configured mode, no state line, no low-latency counters.
+  FrameLeadLowLatencyDecision d = st.OnFrameOpen(S::kStrict, L::kOff, true);
+  CHECK(d.effective == S::kStrict);
+  CHECK_FALSE(d.relaxed);
+  CHECK_FALSE(d.log_state);
+  CHECK(st.stats.active_frames == 0);
+  CHECK(st.stats.fallback_frames == 0);
+  CHECK(st.stats.effective[1] == 1);
+  CHECK_FALSE(st.OnFrameEnd(2, 600, 0));  // not relaxed: nothing enters the guard
+  // First open with the mode on: a state line (inactive here).
+  d = st.OnFrameOpen(S::kStrict, L::kStrictOff, false);
+  CHECK(d.effective == S::kStrict);
+  CHECK(d.changed);
+  CHECK(d.log_state);
+  CHECK(st.stats.fallback_frames == 1);
+  CHECK(st.stats.changes == 0);
+  // Same state: no line.
+  d = st.OnFrameOpen(S::kStrict, L::kStrictOff, false);
+  CHECK_FALSE(d.changed);
+  CHECK_FALSE(d.log_state);
+  // Active: strict off for this frame.
+  d = st.OnFrameOpen(S::kStrict, L::kStrictOff, true);
+  CHECK(d.effective == S::kOff);
+  CHECK(d.relaxed);
+  CHECK(d.log_state);
+  CHECK(st.stats.changes == 1);
+  CHECK(st.stats.active_frames == 1);
+  CHECK_FALSE(st.OnFrameEnd(1, 600, 0));
+  // Inactive again: strict on the same frame.
+  d = st.OnFrameOpen(S::kStrict, L::kStrictOff, false);
+  CHECK(d.effective == S::kStrict);
+  CHECK_FALSE(d.relaxed);
+  CHECK(st.stats.changes == 2);
+  CHECK(st.stats.fallback_frames == 3);
+  // Adaptive replacement.
+  d = st.OnFrameOpen(S::kStrict, L::kAdaptive, true);
+  CHECK(d.effective == S::kAdaptive);
+  CHECK(st.stats.effective[2] == 1);
+  CHECK(st.stats.effective[0] == 1);
+  CHECK(st.stats.effective[1] == 4);
+  // Turning the mode off and on again logs the state again.
+  st.OnFrameOpen(S::kStrict, L::kOff, true);
+  d = st.OnFrameOpen(S::kStrict, L::kStrictOff, true);
+  CHECK(d.log_state);
+  // Line text.
+  CHECK(FormatFrameLeadLowLatencyStateLine(true, "active", 1234, L::kStrictOff, S::kStrict, S::kOff,
+                                           false) ==
+        "MCLA_LEAD_LL v=1 kind=state active=1 reason=active frame=1234 ll_mode=1 "
+        "configured_strict=1 effective_strict=0 latched=0");
+  FrameLeadLowLatencyStats s;
+  CHECK(FormatFrameLeadLowLatencyFields(s, L::kOff, false, 2700, 80) ==
+        " lead_ll_mode=0 lead_ll_active_frames=0 lead_ll_fallback_frames=0 "
+        "lead_ll_guard_trips=0 lead_ll_eff_hist=0,0,0 lead_ll_latched=0 lead_ll_changes=0 "
+        "lead_ll_window_lead2_max=0 lead_ll_guard_frames=2700 lead_ll_guard_lead2=80");
+  CHECK(FormatFrameLeadLowLatencyFields(st.stats, L::kStrictOff, true, 600, 17) ==
+        " lead_ll_mode=1 lead_ll_active_frames=3 lead_ll_fallback_frames=3 "
+        "lead_ll_guard_trips=0 lead_ll_eff_hist=2,5,1 lead_ll_latched=1 lead_ll_changes=3 "
+        "lead_ll_window_lead2_max=0 lead_ll_guard_frames=600 lead_ll_guard_lead2=17");
+  CHECK(FormatFrameLeadLowLatencyGuardLine(99, 18, 300, 600, 17, S::kStrict) ==
+        "MCLA_LEAD_LL v=1 kind=guard_trip frame=99 lead2_in_window=18 window_filled=300 "
+        "guard_frames=600 guard_lead2=17 strict_now=1 (latched for the session)");
+  // State lines are capped per session; every change is still counted.
+  FrameLeadLowLatencyState flap;
+  uint32_t logged = 0, capped = 0;
+  for (uint32_t i = 0; i < kFrameLeadLowLatencyStateLinesMax + 50; ++i) {
+    const FrameLeadLowLatencyDecision f = flap.OnFrameOpen(S::kStrict, L::kStrictOff, i % 2);
+    logged += f.log_state ? 1 : 0;
+    capped += f.log_capped ? 1 : 0;
+  }
+  CHECK(logged == kFrameLeadLowLatencyStateLinesMax);
+  CHECK(capped == 1);
+  CHECK(flap.stats.changes == kFrameLeadLowLatencyStateLinesMax + 49);
+}
+
+TEST_CASE("Frame lead low latency: guard trip and latch", "[graphics][frame_lead_limit][l97]") {
+  using L = FrameLeadLowLatencyMode;
+  using S = FrameLeadStrictMode;
+  FrameLeadLowLatencyState st;
+  // More than G = 3 lead-2 frames among the last W = 10 relaxed frames.
+  int trips = 0;
+  for (int i = 0; i < 9; ++i) {
+    REQUIRE(st.OnFrameOpen(S::kStrict, L::kStrictOff, true).relaxed);
+    trips += st.OnFrameEnd(i % 3 == 0 ? 2 : 1, 10, 3) ? 1 : 0;  // 3 lead-2 frames in 9
+  }
+  CHECK(trips == 0);
+  CHECK(st.stats.window_lead2_max == 3);
+  REQUIRE(st.OnFrameOpen(S::kStrict, L::kStrictOff, true).relaxed);
+  CHECK(st.OnFrameEnd(2, 10, 3));  // the 4th
+  CHECK(st.latched);
+  CHECK(st.stats.guard_trips == 1);
+  // Latched for the session: active no longer relaxes; the mode toggle does
+  // not clear it either.
+  FrameLeadLowLatencyDecision d = st.OnFrameOpen(S::kStrict, L::kStrictOff, true);
+  CHECK(d.effective == S::kStrict);
+  CHECK_FALSE(d.relaxed);
+  CHECK_FALSE(st.OnFrameEnd(2, 10, 3));
+  st.OnFrameOpen(S::kStrict, L::kOff, true);
+  d = st.OnFrameOpen(S::kStrict, L::kAdaptive, true);
+  CHECK(d.effective == S::kStrict);
+  CHECK(st.stats.guard_trips == 1);
+  // The latch restores the configured mode (here: adaptive configured).
+  CHECK(st.OnFrameOpen(S::kAdaptive, L::kStrictOff, true).effective == S::kAdaptive);
+  // guard_frames 0: no guard.
+  FrameLeadLowLatencyState off;
+  for (int i = 0; i < 100; ++i) {
+    off.OnFrameOpen(S::kStrict, L::kStrictOff, true);
+    CHECK_FALSE(off.OnFrameEnd(3, 0, 0));
+  }
+  CHECK_FALSE(off.latched);
+  // G >= W never trips.
+  FrameLeadLowLatencyState never;
+  for (int i = 0; i < 100; ++i) {
+    never.OnFrameOpen(S::kStrict, L::kStrictOff, true);
+    CHECK_FALSE(never.OnFrameEnd(2, 10, 10));
+  }
+  // Inactive frames (fallback to strict) do not enter the window.
+  FrameLeadLowLatencyState mixed;
+  for (int i = 0; i < 100; ++i) {
+    const bool active = i % 10 == 0;
+    mixed.OnFrameOpen(S::kStrict, L::kStrictOff, active);
+    CHECK_FALSE(mixed.OnFrameEnd(2, 600, 17));
+  }
+  CHECK(mixed.window.filled() == 10);
+  CHECK(mixed.window.ones() == 10);
+  CHECK_FALSE(mixed.latched);
+}
+
+TEST_CASE("Frame lead low latency: guard defaults against the l96 minutes",
+          "[graphics][frame_lead_limit][l97]") {
+  using L = FrameLeadLowLatencyMode;
+  using S = FrameLeadStrictMode;
+  CHECK(kFrameLeadLowLatencyGuardFramesDefault == 2700);
+  CHECK(kFrameLeadLowLatencyGuardLead2Default == 80);
+  // l96 reflex-nostrict (session 07a6416f), minute lines: frames, lead-2 frames.
+  const uint32_t minutes[][2] = {{1934, 53}, {2877, 0},  {2617, 2}, {2812, 30}, {2674, 0},
+                                 {2647, 8},  {2931, 26}, {2618, 0}, {2771, 29}, {2726, 2},
+                                 {2741, 7},  {2783, 40}, {2614, 1}, {2927, 12}};
+  uint64_t total = 0, lead2 = 0;
+  for (const auto& m : minutes) {
+    total += m[0];
+    lead2 += m[1];
+  }
+  CHECK(lead2 == 210);
+  CHECK(total == 37672);
+  CHECK(lead2 * 100 < total);  // 0.56 % on average
+  // Worst case for a sliding window: every minute's lead-2 frames packed at
+  // the minute boundary nearest the next minute's, so adjacent minutes merge.
+  for (int layout = 0; layout < 2; ++layout) {
+    FrameLeadLowLatencyState st;
+    uint32_t max_window = 0;
+    for (size_t i = 0; i < std::size(minutes); ++i) {
+      const uint32_t frames = minutes[i][0], n = minutes[i][1];
+      for (uint32_t f = 0; f < frames; ++f) {
+        // layout 0: at the end of each minute; layout 1: alternate end / start.
+        const bool at_end = layout == 0 || i % 2 == 0;
+        const bool is_lead2 = at_end ? f >= frames - n : f < n;
+        REQUIRE(st.OnFrameOpen(S::kStrict, L::kStrictOff, true).relaxed);
+        REQUIRE_FALSE(st.OnFrameEnd(is_lead2 ? 2 : 1, kFrameLeadLowLatencyGuardFramesDefault,
+                                    kFrameLeadLowLatencyGuardLead2Default));
+        max_window = std::max(max_window, st.window.ones());
+      }
+    }
+    CHECK_FALSE(st.latched);
+    CHECK(max_window <= 53);
+  }
+  // The l90 limit-1 flicker run: 91 lead-2 frames per minute at ~45 fps trips
+  // within the first minute, even spread evenly.
+  FrameLeadLowLatencyState flicker;
+  uint64_t trip_at = 0;
+  for (uint64_t f = 1; f <= 2700 && !trip_at; ++f) {
+    flicker.OnFrameOpen(S::kStrict, L::kStrictOff, true);
+    if (flicker.OnFrameEnd(f % 30 == 0 ? 2 : 1, kFrameLeadLowLatencyGuardFramesDefault,
+                           kFrameLeadLowLatencyGuardLead2Default)) {
+      trip_at = f;
+    }
+  }
+  CHECK(trip_at == 81 * 30);
+  CHECK(flicker.latched);
+}
+
+namespace {
+
+std::vector<bool> ActiveSchedule(uint32_t frames,
+                                 std::initializer_list<std::pair<uint32_t, bool>> changes) {
+  // changes: {first frame (1-based), active from then on}; active before the first.
+  std::vector<bool> v(frames, true);
+  for (const auto& c : changes) {
+    for (uint32_t f = c.first; f <= frames; ++f) {
+      v[f - 1] = c.second;
+    }
+  }
+  return v;
+}
+
+}  // namespace
+
+TEST_CASE("Frame lead low latency: model, active replaces strict",
+          "[graphics][frame_lead_limit][l97]") {
+  for (uint32_t seed = 1; seed <= 20; ++seed) {
+    for (int variant = 0; variant < 4; ++variant) {
+      const ModelInput in = StrictShape(variant, seed);
+      const ModelResult off = RunModel(in, 0, false, FrameLeadStrictMode::kOff);
+      const ModelResult strict = RunModel(in, 0, false, FrameLeadStrictMode::kStrict);
+      const ModelResult adaptive = RunModel(in, 0, false, FrameLeadStrictMode::kAdaptive);
+      // Active on every frame, no guard: 1 = strict off, 2 = adaptive.
+      LowLatencyModel a1;
+      a1.mode = FrameLeadLowLatencyMode::kStrictOff;
+      a1.active = std::vector<bool>(in.frames, true);
+      a1.guard_frames = 0;
+      const ModelResult r1 = RunModel(in, 0, false, FrameLeadStrictMode::kStrict, &a1);
+      CHECK(r1.open_times == off.open_times);
+      CHECK(r1.strict.waits == 0);
+      CHECK(a1.state.stats.active_frames == in.frames);
+      CHECK(a1.state.stats.fallback_frames == 0);
+      LowLatencyModel a2 = a1;
+      a2.mode = FrameLeadLowLatencyMode::kAdaptive;
+      const ModelResult r2 = RunModel(in, 0, false, FrameLeadStrictMode::kStrict, &a2);
+      CHECK(r2.open_times == adaptive.open_times);
+      CHECK(r2.strict.waits == adaptive.strict.waits);
+      // Never active: strict exactly as configured, every frame a fallback.
+      LowLatencyModel n1 = a1;
+      n1.active = std::vector<bool>(in.frames, false);
+      const ModelResult rn = RunModel(in, 0, false, FrameLeadStrictMode::kStrict, &n1);
+      CHECK(rn.open_times == strict.open_times);
+      CHECK(rn.strict.waits == strict.strict.waits);
+      CHECK(n1.state.stats.fallback_frames == in.frames);
+      // Mode 0: the configured mode whatever the sleep does.
+      LowLatencyModel z = a1;
+      z.mode = FrameLeadLowLatencyMode::kOff;
+      const ModelResult rz = RunModel(in, 0, false, FrameLeadStrictMode::kStrict, &z);
+      CHECK(rz.open_times == strict.open_times);
+    }
+  }
+}
+
+TEST_CASE("Frame lead low latency: model, strict resumes at the next frame open",
+          "[graphics][frame_lead_limit][l97]") {
+  for (uint32_t seed = 1; seed <= 20; ++seed) {
+    for (int variant : {0, 1, 3}) {  // the shapes without timeouts
+      const ModelInput in = StrictShape(variant, seed);
+      LowLatencyModel m;
+      m.mode = FrameLeadLowLatencyMode::kStrictOff;
+      // Active for frames 1..199, inactive 200..299, active again from 300.
+      m.active = ActiveSchedule(in.frames, {{200, false}, {300, true}});
+      m.guard_frames = 0;
+      const ModelResult r = RunModel(in, 0, false, FrameLeadStrictMode::kStrict, &m);
+      REQUIRE(m.effective.size() == in.frames);
+      uint64_t relaxed_gauge2 = 0;
+      for (uint32_t f = 1; f <= in.frames; ++f) {
+        const bool active = m.active[f - 1];
+        CHECK(m.effective[f - 1] ==
+              (active ? FrameLeadStrictMode::kOff : FrameLeadStrictMode::kStrict));
+        if (active) {
+          // The strict wait is not taken.
+          CHECK_FALSE(m.waited[f - 1]);
+          relaxed_gauge2 += r.gauges[f - 1] >= 2 ? 1 : 0;
+        } else {
+          // From the first inactive open on: F-1 complete before F is
+          // recorded, at most F in flight at its end.
+          CHECK(r.open_lead[f - 1] == 0);
+          CHECK(r.gauges[f - 1] <= 1);
+          CHECK_FALSE(r.strict_timed_out[f - 1]);
+        }
+      }
+      CHECK(m.state.stats.changes == 2);
+      CHECK(m.state.stats.fallback_frames == 100);
+      // Without strict the model reaches lead 2 (the reason for the guard).
+      if (variant == 1) {
+        CHECK(relaxed_gauge2 > 0);
+      }
+    }
+  }
+}
+
+TEST_CASE("Frame lead low latency: model, guard trip latches strict",
+          "[graphics][frame_lead_limit][l97]") {
+  for (uint32_t seed = 1; seed <= 20; ++seed) {
+    const ModelInput in = StrictShape(1, seed);  // GPU bound: lead 2 almost every frame
+    LowLatencyModel m;
+    m.mode = FrameLeadLowLatencyMode::kStrictOff;
+    m.active = std::vector<bool>(in.frames, true);
+    m.guard_frames = 600;
+    m.guard_lead2 = 17;
+    const ModelResult r = RunModel(in, 0, false, FrameLeadStrictMode::kStrict, &m);
+    REQUIRE(m.trip_frame != 0);
+    CHECK(m.state.latched);
+    CHECK(m.state.stats.guard_trips == 1);
+    // Tripped at the 18th lead-2 frame.
+    uint64_t lead2 = 0;
+    for (uint32_t f = 1; f <= m.trip_frame; ++f) {
+      lead2 += r.gauges[f - 1] >= 2 ? 1 : 0;
+    }
+    CHECK(lead2 == 18);
+    for (uint32_t f = 1; f <= in.frames; ++f) {
+      if (f <= m.trip_frame) {
+        CHECK(m.effective[f - 1] == FrameLeadStrictMode::kOff);
+      } else {
+        // Latched: strict from the next open on, although the sleep is active.
+        CHECK(m.effective[f - 1] == FrameLeadStrictMode::kStrict);
+        CHECK(r.gauges[f - 1] <= 1);
+      }
+    }
+    CHECK(m.state.stats.fallback_frames == in.frames - m.trip_frame);
   }
 }

@@ -672,6 +672,9 @@ class D3D12CommandProcessor : public CommandProcessor {
   std::vector<std::pair<uint32_t, uint32_t>> read_watch_delivered_;
   FrameLeadAdaptiveState frame_lead_adaptive_;
   uint64_t last_frame_end_gauge_ = 0;
+  // l97 (KI-074 / KI-076): d3d12_frame_lead_strict_low_latency (the per-frame
+  // decision, the lead-2 guard latched for the session, minute counters).
+  FrameLeadLowLatencyState frame_lead_ll_;
 
   bool submission_open_ = false;
   // Values of submission_fence_.

@@ -143,10 +143,9 @@ class ReflexBackend final : public Backend {
 
   BackendKind kind() const override { return BackendKind::kReflex; }
   bool supports_markers() const override { return true; }
-  void Sleep() override {
-    if (active_) {
-      sleep_(device_);
-    }
+  bool Sleep() override {
+    // l97: the result feeds the strict-replacement decision.
+    return active_ && sleep_(device_) == NVAPI_OK;
   }
   void SetMarker(Marker marker, uint64_t frame_id) override {
     if (!active_) {
@@ -224,10 +223,8 @@ class AntiLag2Backend final : public Backend {
 
   BackendKind kind() const override { return BackendKind::kAntiLag2; }
   bool supports_markers() const override { return false; }
-  void Sleep() override {
-    if (active_) {
-      AMD::AntiLag2DX12::Update(&context_, enable_, 0);
-    }
+  bool Sleep() override {
+    return active_ && SUCCEEDED(AMD::AntiLag2DX12::Update(&context_, enable_, 0));
   }
   void SetMarker(Marker, uint64_t) override {}
   bool QueryLatency(LatencySummary&) override { return false; }

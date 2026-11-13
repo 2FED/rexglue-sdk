@@ -20,8 +20,10 @@
 
 REXCVAR_DEFINE_STRING(d3d12_low_latency_mode, "off", "UI/D3D12",
                       "M11 l95: low-latency mode: off | reflex (NVIDIA Reflex through NVAPI) | "
-                      "antilag2 (AMD Anti-Lag 2) | auto (by adapter vendor). Read once at the "
-                      "first frame; never under Wine unless d3d12_low_latency_allow_wine")
+                      "antilag2 (AMD Anti-Lag 2) | auto (l97: Reflex on NVIDIA; Anti-Lag 2 on "
+                      "AMD only with d3d12_low_latency_auto_antilag2; off elsewhere and under "
+                      "Wine). Read once at the first frame; never under Wine unless "
+                      "d3d12_low_latency_allow_wine (explicit modes only)")
     .lifecycle(rex::cvar::Lifecycle::kRequiresRestart);
 
 REXCVAR_DEFINE_BOOL(d3d12_low_latency_boost, false, "UI/D3D12",
@@ -46,6 +48,11 @@ REXCVAR_DEFINE_INT32(d3d12_low_latency_max_sleep_ms, 30, "UI/D3D12",
 REXCVAR_DEFINE_BOOL(d3d12_low_latency_allow_wine, false, "UI/D3D12",
                     "M11 l95: allow loading the vendor low-latency libraries under Wine / Proton "
                     "(normally never)")
+    .lifecycle(rex::cvar::Lifecycle::kRequiresRestart);
+
+REXCVAR_DEFINE_BOOL(d3d12_low_latency_auto_antilag2, false, "UI/D3D12",
+                    "M11 l97: d3d12_low_latency_mode=auto selects AMD Anti-Lag 2 on an AMD "
+                    "adapter (default false: untested hardware; auto is then off on AMD)")
     .lifecycle(rex::cvar::Lifecycle::kRequiresRestart);
 
 namespace rex::ui::low_latency {
@@ -96,11 +103,13 @@ const char* BackendName(BackendKind kind) {
   return "none";
 }
 
-Selection SelectBackend(Mode mode, uint32_t vendor_id, bool under_wine, bool allow_wine) {
+Selection SelectBackend(Mode mode, uint32_t vendor_id, bool under_wine, bool allow_wine,
+                        bool auto_antilag2) {
   if (mode == Mode::kOff) {
     return {BackendKind::kNone, "off"};
   }
-  if (under_wine && !allow_wine) {
+  // l97: auto is off under Wine whatever d3d12_low_latency_allow_wine says.
+  if (under_wine && (!allow_wine || mode == Mode::kAuto)) {
     return {BackendKind::kNone, "wine"};
   }
   switch (mode) {
@@ -115,13 +124,77 @@ Selection SelectBackend(Mode mode, uint32_t vendor_id, bool under_wine, bool all
         return {BackendKind::kReflex, "selected"};
       }
       if (vendor_id == kVendorAmd) {
-        return {BackendKind::kAntiLag2, "selected"};
+        return auto_antilag2 ? Selection{BackendKind::kAntiLag2, "selected"}
+                             : Selection{BackendKind::kNone, "auto_antilag2"};
       }
       return {BackendKind::kNone, "vendor"};
     case Mode::kOff:
       break;
   }
   return {BackendKind::kNone, "off"};
+}
+
+const char* LeadActiveReasonName(LeadActiveReason reason) {
+  switch (reason) {
+    case LeadActiveReason::kActive:
+      return "active";
+    case LeadActiveReason::kUndecided:
+      return "undecided";
+    case LeadActiveReason::kInit:
+      return "init";
+    case LeadActiveReason::kWine:
+      return "wine";
+    case LeadActiveReason::kBackend:
+      return "backend";
+    case LeadActiveReason::kAntiLag2:
+      return "antilag2";
+    case LeadActiveReason::kMarkersOnly:
+      return "markers_only";
+    case LeadActiveReason::kSleepOff:
+      return "sleep_off";
+    case LeadActiveReason::kNoSleep:
+      return "no_sleep";
+    case LeadActiveReason::kSleepFailed:
+      return "sleep_failed";
+    case LeadActiveReason::kStaleSleep:
+      return "stale_sleep";
+  }
+  return "undecided";
+}
+
+LeadActiveReason EvaluateLeadActive(const LeadStateInputs& s, bool allow_antilag2) {
+  if (!s.decided) {
+    return LeadActiveReason::kUndecided;
+  }
+  if (!s.init_ok) {
+    return LeadActiveReason::kInit;
+  }
+  if (s.wine) {
+    return LeadActiveReason::kWine;
+  }
+  if (s.backend == BackendKind::kAntiLag2) {
+    if (!allow_antilag2) {
+      return LeadActiveReason::kAntiLag2;
+    }
+  } else if (s.backend != BackendKind::kReflex) {
+    return LeadActiveReason::kBackend;
+  }
+  if (s.markers_only) {
+    return LeadActiveReason::kMarkersOnly;
+  }
+  if (!s.last_sleep_frame) {
+    return LeadActiveReason::kNoSleep;
+  }
+  if (!s.sleeping) {
+    return LeadActiveReason::kSleepOff;
+  }
+  if (!s.last_sleep_ok) {
+    return LeadActiveReason::kSleepFailed;
+  }
+  if (!LeadSleepFresh(s.last_sleep_frame, s.guest_swaps)) {
+    return LeadActiveReason::kStaleSleep;
+  }
+  return LeadActiveReason::kActive;
 }
 
 LatencySummary SummarizeLatency(const LatencyFrame* frames, size_t count) {
@@ -199,8 +272,12 @@ std::string FormatInitLine(Mode mode, uint32_t vendor_id, BackendKind backend,
 
 // --- controller -------------------------------------------------------------
 
-Controller::Controller(std::unique_ptr<Backend> backend, Mode mode, TimeSource* time)
-    : backend_(std::move(backend)), mode_(mode), time_(time) {
+Controller::Controller(std::unique_ptr<Backend> backend, Mode mode, TimeSource* time,
+                       LeadAtomics* publish)
+    : backend_(std::move(backend)),
+      mode_(mode),
+      time_(time),
+      lead_(publish ? publish : &own_lead_) {
   minute_.start_us = time_->NowUs();
   minute_.start_tsc = time_->Tsc();
 }
@@ -216,6 +293,9 @@ void Controller::OnSimulationStart(const Config& config) {
     last_markers_only_ = config.markers_only;
     sim = tracker_.OnSimulationStart();
     ++minute_.sims;
+    // l97: published before the sleep (the command processor reads it).
+    lead_->markers_only.store(config.markers_only, std::memory_order_relaxed);
+    lead_->sleeping.store(!config.markers_only && !governor_.backed_off, std::memory_order_relaxed);
     if (!sim.first_of_frame) {
       ++minute_.sleep_skipped;
       return;
@@ -231,12 +311,17 @@ void Controller::OnSimulationStart(const Config& config) {
     }
     const uint64_t t0 = time_->NowUs();
     const uint64_t c0 = time_->ThreadCycles();
-    backend_->Sleep();
+    const bool sleep_ok = backend_->Sleep();
     const uint64_t c1 = time_->ThreadCycles();
     const uint64_t t1 = time_->NowUs();
     const uint64_t driver_us = t1 > t0 ? t1 - t0 : 0;
     std::lock_guard<std::mutex> lock(mutex_);
     governor_.Note(presleep_us, driver_us);
+    // l97: the sleep of this frame (the frame id last, with release, so a
+    // reader that sees the id also sees its result).
+    lead_->sleeping.store(!governor_.backed_off, std::memory_order_relaxed);
+    lead_->last_sleep_ok.store(sleep_ok, std::memory_order_relaxed);
+    lead_->last_sleep_frame.store(sim.frame_id, std::memory_order_release);
     minute_.sleep_hist.Add(presleep_us + driver_us);
     minute_.presleep_us += presleep_us;
     minute_.spin_cycles += c1 > c0 ? c1 - c0 : 0;
@@ -255,6 +340,7 @@ void Controller::OnGuestSwap() {
     std::lock_guard<std::mutex> lock(mutex_);
     SimPerSwap category = SimPerSwap::kNone;
     id = tracker_.OnGuestSwap(&category);
+    lead_->guest_swaps.store(id, std::memory_order_release);
     if (category == SimPerSwap::kZero || category == SimPerSwap::kTwoPlus) {
       if (category == SimPerSwap::kZero) {
         ++minute_.sim_per_swap_zero;
@@ -451,6 +537,10 @@ uint32_t g_vendor = 0;
 std::optional<Mode> g_mode_override;
 std::unique_ptr<Controller> g_controller;
 SystemTimeSource g_time;
+// l97: lead state (QueryLeadState); backend kind and Wine set at activation.
+LeadAtomics g_lead;
+std::atomic<uint8_t> g_lead_backend{uint8_t(BackendKind::kNone)};
+std::atomic<bool> g_lead_wine{false};
 
 Config CurrentConfig() {
   Config c;
@@ -472,7 +562,8 @@ void Activate() {
   const bool boost = REXCVAR_GET(d3d12_low_latency_boost);
   const Config config = CurrentConfig();
   const Selection selection =
-      SelectBackend(mode, g_vendor, wine, REXCVAR_GET(d3d12_low_latency_allow_wine));
+      SelectBackend(mode, g_vendor, wine, REXCVAR_GET(d3d12_low_latency_allow_wine),
+                    REXCVAR_GET(d3d12_low_latency_auto_antilag2));
   std::string result = parsed ? selection.reason : "bad_mode";
   std::unique_ptr<Backend> backend;
   if (selection.backend != BackendKind::kNone) {
@@ -486,13 +577,15 @@ void Activate() {
                                      result, config.markers_only, boost, config.presleep_margin_us,
                                      config.max_sleep_ms, wine));
   }
+  g_lead_wine.store(wine, std::memory_order_relaxed);
   if (!backend) {
     g_state.store(1, std::memory_order_release);
     return;
   }
+  g_lead_backend.store(uint8_t(backend->kind()), std::memory_order_relaxed);
   {
     std::unique_lock<std::shared_mutex> lock(g_runtime_mutex);
-    g_controller = std::make_unique<Controller>(std::move(backend), mode, &g_time);
+    g_controller = std::make_unique<Controller>(std::move(backend), mode, &g_time, &g_lead);
   }
   g_state.store(2, std::memory_order_release);
 }
@@ -564,6 +657,24 @@ void SetMode(Mode mode) {
 
 bool Active() {
   return g_state.load(std::memory_order_acquire) == 2;
+}
+
+LeadStateInputs QueryLeadState() {
+  LeadStateInputs s;
+  const int state = g_state.load(std::memory_order_acquire);
+  s.decided = state != 0;
+  s.init_ok = state == 2;
+  if (!s.init_ok) {
+    return s;
+  }
+  s.backend = BackendKind(g_lead_backend.load(std::memory_order_relaxed));
+  s.wine = g_lead_wine.load(std::memory_order_relaxed);
+  s.guest_swaps = g_lead.guest_swaps.load(std::memory_order_acquire);
+  s.last_sleep_frame = g_lead.last_sleep_frame.load(std::memory_order_acquire);
+  s.last_sleep_ok = g_lead.last_sleep_ok.load(std::memory_order_relaxed);
+  s.markers_only = g_lead.markers_only.load(std::memory_order_relaxed);
+  s.sleeping = g_lead.sleeping.load(std::memory_order_relaxed);
+  return s;
 }
 
 void OnSimulationStart(uint64_t) {

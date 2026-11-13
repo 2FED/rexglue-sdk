@@ -36,7 +36,7 @@ class TimedBackend final : public ll::Backend {
   explicit TimedBackend(FakeTime* time) : time_(time) {}
   ll::BackendKind kind() const override { return ll::BackendKind::kNull; }
   bool supports_markers() const override { return markers; }
-  void Sleep() override {
+  bool Sleep() override {
     ++sleeps;
     // The driver wakes at the same point whatever was pre-slept.
     const uint64_t wait = time_->last_wait_us;
@@ -44,6 +44,7 @@ class TimedBackend final : public ll::Backend {
     const uint64_t driver = driver_us > wait ? driver_us - wait : 0;
     time_->now_us += driver;
     time_->cycles += driver * 3000 / 2;  // half of it spinning
+    return sleep_ok;
   }
   void SetMarker(ll::Marker marker, uint64_t frame_id) override {
     ++marker_count[size_t(marker)];
@@ -59,6 +60,7 @@ class TimedBackend final : public ll::Backend {
   std::array<uint64_t, 6> marker_count{};
   std::array<uint64_t, 6> last_id{};
   bool shut = false;
+  bool sleep_ok = true;
 };
 
 }  // namespace
@@ -92,7 +94,9 @@ TEST_CASE("l95 low latency mode parsing and backend selection", "[l95][low_laten
   CHECK(ll::SelectBackend(Mode::kAntiLag2, amd, false, false).backend == BackendKind::kAntiLag2);
   CHECK(ll::SelectBackend(Mode::kAntiLag2, nv, false, false).backend == BackendKind::kNone);
   CHECK(ll::SelectBackend(Mode::kAuto, nv, false, false).backend == BackendKind::kReflex);
-  CHECK(ll::SelectBackend(Mode::kAuto, amd, false, false).backend == BackendKind::kAntiLag2);
+  // l97: auto selects Anti-Lag 2 only with auto_antilag2.
+  CHECK(ll::SelectBackend(Mode::kAuto, amd, false, false).backend == BackendKind::kNone);
+  CHECK(ll::SelectBackend(Mode::kAuto, amd, false, false, true).backend == BackendKind::kAntiLag2);
   CHECK(ll::SelectBackend(Mode::kAuto, intel, false, false).backend == BackendKind::kNone);
   // Wine: never, unless explicitly allowed.
   for (Mode m : {Mode::kReflex, Mode::kAntiLag2, Mode::kAuto}) {
@@ -100,7 +104,9 @@ TEST_CASE("l95 low latency mode parsing and backend selection", "[l95][low_laten
     CHECK(s.backend == BackendKind::kNone);
     CHECK(std::string(s.reason) == "wine");
   }
-  CHECK(ll::SelectBackend(Mode::kAuto, amd, true, true).backend == BackendKind::kAntiLag2);
+  // l97: auto stays off under Wine even with the override; explicit modes honour it.
+  CHECK(ll::SelectBackend(Mode::kAuto, amd, true, true, true).backend == BackendKind::kNone);
+  CHECK(ll::SelectBackend(Mode::kAntiLag2, amd, true, true).backend == BackendKind::kAntiLag2);
   CHECK(ll::SelectBackend(Mode::kReflex, nv, true, true).backend == BackendKind::kReflex);
 }
 
@@ -215,7 +221,7 @@ TEST_CASE("l95 low latency histogram, latency summary and spin estimate", "[l95]
 TEST_CASE("l95 low latency null backend and line texts", "[l95][low_latency]") {
   ll::NullBackend n;
   CHECK(n.kind() == ll::BackendKind::kNull);
-  n.Sleep();
+  CHECK(n.Sleep());
   n.SetMarker(ll::Marker::kPresentEnd, 7);
   ll::LatencySummary s;
   CHECK_FALSE(n.QueryLatency(s));
@@ -224,6 +230,8 @@ TEST_CASE("l95 low latency null backend and line texts", "[l95][low_latency]") {
   CHECK(n.markers[size_t(ll::Marker::kPresentEnd)] == 1);
   CHECK(n.last_frame_id[size_t(ll::Marker::kPresentEnd)] == 7);
   CHECK(n.shut_down);
+  n.sleep_ok = false;
+  CHECK_FALSE(n.Sleep());
 
   const std::string init = ll::FormatInitLine(ll::Mode::kReflex, 0x10DE, ll::BackendKind::kReflex,
                                               "ok", false, true, 1500, 30, false);
@@ -358,4 +366,219 @@ TEST_CASE("l95 low latency runtime stays off by default", "[l95][low_latency]") 
   CHECK(rex_low_latency_abi_version() == 1);
   rex_low_latency_simulation_start();
   CHECK_FALSE(ll::Active());
+}
+
+TEST_CASE("l97 low latency auto selection", "[l97][low_latency]") {
+  using ll::BackendKind;
+  using ll::Mode;
+  const uint32_t nv = ll::kVendorNvidia, amd = ll::kVendorAmd, intel = 0x8086;
+  // auto: Reflex on NVIDIA; Anti-Lag 2 on AMD only when allowed; none elsewhere.
+  CHECK(ll::SelectBackend(Mode::kAuto, nv, false, false).backend == BackendKind::kReflex);
+  CHECK(ll::SelectBackend(Mode::kAuto, nv, false, false, true).backend == BackendKind::kReflex);
+  CHECK(ll::SelectBackend(Mode::kAuto, amd, false, false).backend == BackendKind::kNone);
+  CHECK(std::string(ll::SelectBackend(Mode::kAuto, amd, false, false).reason) == "auto_antilag2");
+  CHECK(ll::SelectBackend(Mode::kAuto, amd, false, false, true).backend == BackendKind::kAntiLag2);
+  CHECK(ll::SelectBackend(Mode::kAuto, intel, false, false, true).backend == BackendKind::kNone);
+  CHECK(std::string(ll::SelectBackend(Mode::kAuto, intel, false, false, true).reason) == "vendor");
+  // auto under Wine: none, even with allow_wine and auto_antilag2.
+  for (uint32_t v : {nv, amd}) {
+    for (bool allow : {false, true}) {
+      const ll::Selection s = ll::SelectBackend(Mode::kAuto, v, true, allow, true);
+      CHECK(s.backend == BackendKind::kNone);
+      CHECK(std::string(s.reason) == "wine");
+    }
+  }
+  // The explicit antilag2 mode does not need auto_antilag2.
+  CHECK(ll::SelectBackend(Mode::kAntiLag2, amd, false, false, false).backend ==
+        BackendKind::kAntiLag2);
+}
+
+namespace {
+
+ll::LeadStateInputs ActiveLeadInputs() {
+  ll::LeadStateInputs s;
+  s.decided = true;
+  s.init_ok = true;
+  s.backend = ll::BackendKind::kReflex;
+  s.wine = false;
+  s.markers_only = false;
+  s.sleeping = true;
+  s.last_sleep_frame = 10;
+  s.last_sleep_ok = true;
+  s.guest_swaps = 9;
+  return s;
+}
+
+}  // namespace
+
+TEST_CASE("l97 low latency lead state: active predicate", "[l97][low_latency]") {
+  using R = ll::LeadActiveReason;
+  // Every condition holds: active.
+  CHECK(ll::EvaluateLeadActive(ActiveLeadInputs(), false) == R::kActive);
+  CHECK(std::string(ll::LeadActiveReasonName(R::kActive)) == "active");
+  // Each single failing condition gives its reason.
+  struct Case {
+    void (*mutate)(ll::LeadStateInputs&);
+    R reason;
+    const char* name;
+  };
+  const Case cases[] = {
+      {[](ll::LeadStateInputs& s) { s.decided = false; }, R::kUndecided, "undecided"},
+      {[](ll::LeadStateInputs& s) { s.init_ok = false; }, R::kInit, "init"},
+      {[](ll::LeadStateInputs& s) { s.wine = true; }, R::kWine, "wine"},
+      {[](ll::LeadStateInputs& s) { s.backend = ll::BackendKind::kNone; }, R::kBackend, "backend"},
+      {[](ll::LeadStateInputs& s) { s.backend = ll::BackendKind::kNull; }, R::kBackend, "backend"},
+      {[](ll::LeadStateInputs& s) { s.backend = ll::BackendKind::kAntiLag2; }, R::kAntiLag2,
+       "antilag2"},
+      {[](ll::LeadStateInputs& s) { s.markers_only = true; }, R::kMarkersOnly, "markers_only"},
+      {[](ll::LeadStateInputs& s) { s.sleeping = false; }, R::kSleepOff, "sleep_off"},
+      {[](ll::LeadStateInputs& s) { s.last_sleep_frame = 0; }, R::kNoSleep, "no_sleep"},
+      {[](ll::LeadStateInputs& s) { s.last_sleep_ok = false; }, R::kSleepFailed, "sleep_failed"},
+      {[](ll::LeadStateInputs& s) { s.guest_swaps = 11; }, R::kStaleSleep, "stale_sleep"},
+  };
+  for (const Case& c : cases) {
+    ll::LeadStateInputs s = ActiveLeadInputs();
+    c.mutate(s);
+    CHECK(ll::EvaluateLeadActive(s, false) == c.reason);
+    CHECK(std::string(ll::LeadActiveReasonName(c.reason)) == c.name);
+  }
+  // Truth table over all 2^10 combinations of the ten conditions: active
+  // exactly when all hold; otherwise the first failing one in the order above.
+  for (uint32_t bits = 0; bits < (1u << 10); ++bits) {
+    ll::LeadStateInputs s = ActiveLeadInputs();
+    const bool ok[10] = {bool(bits & 1),   bool(bits & 2),  bool(bits & 4),  bool(bits & 8),
+                         bool(bits & 16),  bool(bits & 32), bool(bits & 64), bool(bits & 128),
+                         bool(bits & 256), bool(bits & 512)};
+    s.decided = ok[0];
+    s.init_ok = ok[1];
+    s.wine = !ok[2];
+    s.backend = ok[3] ? ll::BackendKind::kReflex : ll::BackendKind::kNone;
+    s.markers_only = !ok[4];
+    s.sleeping = ok[5];
+    s.last_sleep_frame = ok[6] ? 10 : 0;
+    s.last_sleep_ok = ok[7];
+    s.guest_swaps = ok[8] ? 10 : 11;
+    const bool allow_al2 = ok[9];
+    if (!ok[3] && allow_al2) {
+      s.backend = ll::BackendKind::kAntiLag2;  // allowed Anti-Lag 2 counts
+    }
+    const R expected = !ok[0]                   ? R::kUndecided
+                       : !ok[1]                 ? R::kInit
+                       : !ok[2]                 ? R::kWine
+                       : (!ok[3] && !allow_al2) ? R::kBackend
+                       : !ok[4]                 ? R::kMarkersOnly
+                       : !ok[6]                 ? R::kNoSleep
+                       : !ok[5]                 ? R::kSleepOff
+                       : !ok[7]                 ? R::kSleepFailed
+                       : !ok[8]                 ? R::kStaleSleep
+                                                : R::kActive;
+    CHECK(ll::EvaluateLeadActive(s, allow_al2) == expected);
+  }
+  // Anti-Lag 2 counts only when allowed.
+  ll::LeadStateInputs al2 = ActiveLeadInputs();
+  al2.backend = ll::BackendKind::kAntiLag2;
+  CHECK(ll::EvaluateLeadActive(al2, false) == R::kAntiLag2);
+  CHECK(ll::EvaluateLeadActive(al2, true) == R::kActive);
+  // A Reflex backend under Wine (allow_wine) never counts.
+  ll::LeadStateInputs wine = ActiveLeadInputs();
+  wine.wine = true;
+  CHECK(ll::EvaluateLeadActive(wine, true) == R::kWine);
+}
+
+TEST_CASE("l97 low latency lead state: stale-sleep rule", "[l97][low_latency]") {
+  // The sleep of the frame in progress (guest_swaps + 1) or of the frame just
+  // swapped (guest_swaps) is fresh; anything older is stale; none is never fresh.
+  CHECK(ll::LeadSleepFresh(1, 0));
+  CHECK_FALSE(ll::LeadSleepFresh(0, 0));
+  CHECK(ll::LeadSleepFresh(5, 4));
+  CHECK(ll::LeadSleepFresh(5, 5));
+  CHECK_FALSE(ll::LeadSleepFresh(5, 6));
+  CHECK_FALSE(ll::LeadSleepFresh(5, 100));
+  // The guest may already be one frame ahead of the published swap count.
+  CHECK(ll::LeadSleepFresh(7, 5));
+}
+
+TEST_CASE("l97 low latency controller publishes the lead state", "[l97][low_latency]") {
+  using R = ll::LeadActiveReason;
+  FakeTime time;
+  auto owned = std::make_unique<TimedBackend>(&time);
+  TimedBackend* b = owned.get();
+  b->driver_us = 4000;
+  ll::LeadAtomics published;
+  ll::Controller c(std::move(owned), ll::Mode::kReflex, &time, &published);
+  CHECK(&c.lead() == &published);
+  ll::Config config;
+  auto state = [&]() {
+    ll::LeadStateInputs s;
+    s.decided = true;
+    s.init_ok = true;
+    s.backend = ll::BackendKind::kReflex;
+    s.guest_swaps = published.guest_swaps.load();
+    s.last_sleep_frame = published.last_sleep_frame.load();
+    s.last_sleep_ok = published.last_sleep_ok.load();
+    s.markers_only = published.markers_only.load();
+    s.sleeping = published.sleeping.load();
+    return ll::EvaluateLeadActive(s, false);
+  };
+  // Nothing slept yet.
+  CHECK(state() == R::kNoSleep);
+  c.OnSimulationStart(config);
+  CHECK(published.last_sleep_frame.load() == 1);
+  CHECK(published.last_sleep_ok.load());
+  CHECK(state() == R::kActive);  // frame 1 in progress, 0 swaps
+  c.OnGuestSwap();
+  CHECK(published.guest_swaps.load() == 1);
+  CHECK(state() == R::kActive);  // the sleep of the frame just swapped
+  // A swap without a simulation start: the sleep is now two frames old.
+  c.OnGuestSwap();
+  CHECK(state() == R::kStaleSleep);
+  // The next simulation start sleeps again: fresh.
+  c.OnSimulationStart(config);
+  CHECK(published.last_sleep_frame.load() == 3);
+  CHECK(state() == R::kActive);
+  // A second simulation start in the same frame does not sleep (or change it).
+  c.OnSimulationStart(config);
+  CHECK(published.last_sleep_frame.load() == 3);
+  c.OnGuestSwap();
+  // A failed driver sleep.
+  b->sleep_ok = false;
+  c.OnSimulationStart(config);
+  CHECK(state() == R::kSleepFailed);
+  b->sleep_ok = true;
+  c.OnGuestSwap();
+  c.OnSimulationStart(config);
+  CHECK(state() == R::kActive);
+  c.OnGuestSwap();
+  // Markers only: published at the simulation start, no sleep.
+  config.markers_only = true;
+  c.OnSimulationStart(config);
+  CHECK(state() == R::kMarkersOnly);
+  c.OnGuestSwap();
+  config.markers_only = false;
+  c.OnSimulationStart(config);
+  CHECK(state() == R::kActive);
+  c.OnGuestSwap();
+  // Three sleeps over 250 ms turn the sleep off for the session.
+  b->driver_us = 300000;
+  for (int i = 0; i < 3; ++i) {
+    c.OnSimulationStart(config);
+    c.OnGuestSwap();
+  }
+  CHECK_FALSE(published.sleeping.load());
+  c.OnSimulationStart(config);
+  CHECK(state() == R::kSleepOff);
+  // The controller's own atomics when nothing is passed.
+  FakeTime time2;
+  ll::Controller own(std::make_unique<TimedBackend>(&time2), ll::Mode::kReflex, &time2);
+  own.OnSimulationStart(config);
+  CHECK(own.lead().last_sleep_frame.load() == 1);
+  CHECK(published.last_sleep_frame.load() != 1);
+}
+
+TEST_CASE("l97 low latency runtime lead state stays undecided", "[l97][low_latency]") {
+  // No device attached in the unit test process.
+  const ll::LeadStateInputs s = ll::QueryLeadState();
+  CHECK_FALSE(s.decided);
+  CHECK_FALSE(s.init_ok);
+  CHECK(ll::EvaluateLeadActive(s, true) == ll::LeadActiveReason::kUndecided);
 }
