@@ -40,15 +40,17 @@ namespace rex::perf {
 
 inline constexpr uint32_t kHitchVersion = 1;
 // A frame is a hitch when its interval is above max(floor, factor x median).
-inline constexpr uint64_t kHitchFloorUs = 50000;
-inline constexpr uint64_t kHitchMedianFactor = 2;
+// l101: floor 50 -> 35 ms and factor 2 -> 1.6 (8 / 5, integer arithmetic).
+inline constexpr uint64_t kHitchFloorUs = 35000;
+inline constexpr uint64_t kHitchMedianFactorNum = 8;
+inline constexpr uint64_t kHitchMedianFactorDen = 5;
 // Hitch lines per minute; further hitches of the minute are only counted.
 inline constexpr uint32_t kHitchLinesPerMinute = 20;
 // Frames in the running median (odd, so a full window has one middle).
 inline constexpr size_t kHitchMedianWindow = 255;
 
 constexpr uint64_t HitchThresholdUs(uint64_t median_us) {
-  return std::max(kHitchFloorUs, kHitchMedianFactor * median_us);
+  return std::max(kHitchFloorUs, kHitchMedianFactorNum * median_us / kHitchMedianFactorDen);
 }
 
 constexpr bool IsHitch(uint64_t interval_us, uint64_t median_us) {
@@ -351,10 +353,10 @@ inline std::string FormatHitchSummaryLine(const HitchMinute& m, uint64_t frames,
                                           uint64_t total) {
   return fmt::format(
       "MCLA_HITCH v={} kind=summary count={} max_ms={:.1f} suppressed={} logged={} frames={} "
-      "median_ms={:.1f} max_frame={} total={} floor_ms={} factor={} lines_max={}",
+      "median_ms={:.1f} max_frame={} total={} floor_ms={} factor={:.1f} lines_max={}",
       kHitchVersion, m.count, double(m.max_us) / 1000.0, m.suppressed, m.logged, frames,
-      double(median_us) / 1000.0, m.max_frame, total, kHitchFloorUs / 1000, kHitchMedianFactor,
-      kHitchLinesPerMinute);
+      double(median_us) / 1000.0, m.max_frame, total, kHitchFloorUs / 1000,
+      double(kHitchMedianFactorNum) / double(kHitchMedianFactorDen), kHitchLinesPerMinute);
 }
 
 // ---------------------------------------------------------------------------

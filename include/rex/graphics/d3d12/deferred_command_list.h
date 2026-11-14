@@ -56,6 +56,8 @@ class DeferredCommandList {
   // the streaming worker's native thread handle (null before the first
   // streamed submission). The worker is named "D3D12 Replay".
   static uint64_t TotalReplayMicroseconds();
+  // M11 l101 (d3d12_rt_update_memo_verify): commands written since creation.
+  uint64_t commands_written() const { return commands_written_; }
   void* WorkerNativeHandle() {
     return worker_.joinable() ? reinterpret_cast<void*>(worker_.native_handle()) : nullptr;
   }
@@ -695,6 +697,7 @@ class DeferredCommandList {
   // cache line the worker polls from bouncing on every command.
   static constexpr uint32_t kPublishBatchCommands = 32;
   uint32_t unpublished_commands_ = 0;
+  uint64_t commands_written_ = 0;
   // M10-CPU-F (d3d12_replay_batched_wake): CP-side wake decisions.
   ReplayWakeBatcher wake_batcher_;
   // (block << 32) | elements: everything before this position is complete.

@@ -135,6 +135,64 @@ inline uint32_t HashFetchDwords(const FetchDwords& dwords) {
   return uint32_t(h);
 }
 
+// l101: why a raw-fetch memo lookup missed (the first that applies):
+//   kGeneration: an entry with these dwords is present but stamped with an
+//                older generation (it would have hit without the bumps since);
+//   kEmpty:      every way of the slot / set has never been stored since the
+//                memo was cleared;
+//   kConflict:   every way holds a live entry (current generation) of other
+//                dwords (capacity or index conflict);
+//   kNewDwords:  otherwise: there is room (an empty way or a stale entry of
+//                other dwords) but these dwords are not stored, i.e. fetch
+//                constant content not seen since that way was last reused.
+enum class TexMemoMiss : uint8_t { kGeneration, kEmpty, kConflict, kNewDwords, kCount };
+inline constexpr size_t kTexMemoMissCount = size_t(TexMemoMiss::kCount);
+
+inline TexMemoMiss ClassifyTexMemoMiss(const FetchDwords* keys, const uint64_t* stamps,
+                                       uint32_t ways, const FetchDwords& dwords,
+                                       uint64_t generation) {
+  bool all_empty = true;
+  bool all_live_other = true;
+  for (uint32_t i = 0; i < ways; ++i) {
+    if (stamps[i] != 0 && keys[i] == dwords) {
+      return TexMemoMiss::kGeneration;
+    }
+    all_empty = all_empty && stamps[i] == 0;
+    all_live_other = all_live_other && stamps[i] == generation;
+  }
+  if (all_empty) {
+    return TexMemoMiss::kEmpty;
+  }
+  return all_live_other ? TexMemoMiss::kConflict : TexMemoMiss::kNewDwords;
+}
+
+// l101: why the texture cache bumped the memo generation. kCreate is only
+// counted while d3d12_fetch_identity_v2 is off (v1 keeps the conservative
+// creation bump); with v2 a creation is counted in creates_nobump instead.
+enum class FetchBumpReason : uint8_t { kCreate, kDestroy, kResolve, kOther, kCount };
+inline constexpr size_t kFetchBumpReasonCount = size_t(FetchBumpReason::kCount);
+
+// l101 cumulative counters of the texture memo (the miss reasons on the CP
+// thread; the bumps can come from a CPU write-fault thread, so the texture
+// cache keeps those in atomics and copies them here for the line).
+struct TexMemoCounters {
+  uint64_t lookups = 0;
+  uint64_t hits = 0;
+  uint64_t mismatch = 0;  // d3d12_fetch_identity_verify
+  std::array<uint64_t, kTexMemoMissCount> miss{};
+  std::array<uint64_t, kFetchBumpReasonCount> bumps{};
+  uint64_t creates_nobump = 0;
+};
+
+struct TexMemoOptions {
+  bool enabled = false;  // d3d12_fetch_identity_cache
+  bool v2 = false;       // d3d12_fetch_identity_v2
+  bool verify = false;   // d3d12_fetch_identity_verify
+};
+
+inline constexpr uint32_t kTexMemoV1Entries = 512;
+inline constexpr uint32_t kTexMemoV2Entries = 4096;
+
 // Direct-mapped memo from 6 raw fetch dwords to a payload, valid while the
 // generation stamp matches.
 template <typename Payload, uint32_t kLog2Entries = 9>
@@ -167,6 +225,13 @@ class FetchIdentityMemo {
     }
   }
 
+  // l101: why Find just missed (only meaningful after a miss with the same
+  // arguments; never changes the memo).
+  TexMemoMiss Classify(const FetchDwords& dwords, uint64_t generation) const {
+    const Entry& entry = entries_[Index(dwords)];
+    return ClassifyTexMemoMiss(&entry.dwords, &entry.generation, 1, dwords, generation);
+  }
+
   static uint32_t Index(const FetchDwords& dwords) {
     return HashFetchDwords(dwords) >> (32 - kLog2Entries);
   }
@@ -178,6 +243,100 @@ class FetchIdentityMemo {
     Payload payload{};
   };
   std::array<Entry, kEntryCount> entries_{};
+};
+
+// l101 (d3d12_fetch_identity_v2): the same memo with 2-way set-associative
+// sets (default 2048 sets, 4096 entries). Find and Store keep the same
+// contract as FetchIdentityMemo (an entry is valid only while its generation
+// stamp equals the current generation); Find refreshes the set's LRU bit, so
+// it is not const. Replacement on Store: the way that already holds these
+// dwords, else a way that is empty or stamped with another generation (the
+// least recently used of the two if both are), else the least recently used
+// way.
+template <typename Payload, uint32_t kLog2Sets = 11>
+class FetchIdentityMemo2Way {
+ public:
+  static constexpr uint32_t kWays = 2;
+  static constexpr uint32_t kSetCount = UINT32_C(1) << kLog2Sets;
+  static constexpr uint32_t kEntryCount = kSetCount * kWays;
+
+  const Payload* Find(const FetchDwords& dwords, uint64_t generation) {
+    Set& set = sets_[Index(dwords)];
+    for (uint32_t way = 0; way < kWays; ++way) {
+      Way& w = set.ways[way];
+      if (w.generation == generation && w.dwords == dwords) {
+        set.lru = uint8_t(way ^ 1);
+        return &w.payload;
+      }
+    }
+    return nullptr;
+  }
+
+  void Store(const FetchDwords& dwords, uint64_t generation, const Payload& payload) {
+    Set& set = sets_[Index(dwords)];
+    const uint32_t way = VictimWay(set, dwords, generation);
+    Way& w = set.ways[way];
+    w.dwords = dwords;
+    w.generation = generation;
+    w.payload = payload;
+    set.lru = uint8_t(way ^ 1);
+  }
+
+  void Clear() {
+    for (Set& set : sets_) {
+      for (Way& w : set.ways) {
+        w.generation = 0;
+      }
+      set.lru = 0;
+    }
+  }
+
+  TexMemoMiss Classify(const FetchDwords& dwords, uint64_t generation) const {
+    const Set& set = sets_[Index(dwords)];
+    const FetchDwords keys[kWays] = {set.ways[0].dwords, set.ways[1].dwords};
+    const uint64_t stamps[kWays] = {set.ways[0].generation, set.ways[1].generation};
+    return ClassifyTexMemoMiss(keys, stamps, kWays, dwords, generation);
+  }
+
+  // Test hooks: the way Store would replace, and the LRU way of a set.
+  uint32_t VictimWayForTest(const FetchDwords& dwords, uint64_t generation) const {
+    return VictimWay(sets_[Index(dwords)], dwords, generation);
+  }
+  uint32_t LruWayForTest(const FetchDwords& dwords) const { return sets_[Index(dwords)].lru; }
+
+  static uint32_t Index(const FetchDwords& dwords) {
+    return HashFetchDwords(dwords) >> (32 - kLog2Sets);
+  }
+
+ private:
+  struct Way {
+    FetchDwords dwords{};
+    uint64_t generation = 0;
+    Payload payload{};
+  };
+  struct Set {
+    std::array<Way, kWays> ways{};
+    uint8_t lru = 0;  // the least recently used way
+  };
+
+  static uint32_t VictimWay(const Set& set, const FetchDwords& dwords, uint64_t generation) {
+    for (uint32_t way = 0; way < kWays; ++way) {
+      if (set.ways[way].generation != 0 && set.ways[way].dwords == dwords) {
+        return way;
+      }
+    }
+    const bool free0 = set.ways[0].generation != generation;
+    const bool free1 = set.ways[1].generation != generation;
+    if (free0 && free1) {
+      return set.lru;
+    }
+    if (free0 != free1) {
+      return free0 ? 0 : 1;
+    }
+    return set.lru;
+  }
+
+  std::array<Set, kSetCount> sets_{};
 };
 
 // Packs the shader-side sampler binding fields (fetch constant index and the

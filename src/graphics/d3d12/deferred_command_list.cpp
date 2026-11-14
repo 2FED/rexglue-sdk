@@ -177,6 +177,7 @@ void DeferredCommandList::Publish(bool force_wake) {
 }
 
 void* DeferredCommandList::WriteCommand(Command command, size_t arguments_size_bytes) {
+  ++commands_written_;
   size_t arguments_size_elements =
       (arguments_size_bytes + sizeof(uintmax_t) - 1) / sizeof(uintmax_t);
   size_t command_size_elements = kCommandHeaderSizeElements + arguments_size_elements;

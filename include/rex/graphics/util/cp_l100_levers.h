@@ -173,6 +173,37 @@ inline constexpr uint32_t CbKindBit(CbKind kind) {
   return uint32_t(1) << uint32_t(kind);
 }
 
+// l101: the size class of a cb_mismatch (an upload the skip would have
+// avoided whose bytes differ from the previous upload of that buffer).
+//   kNewSizeZero: the new upload is empty (the stage reads no float
+//     constants: its map became empty without marking the buffer, which the
+//     normal path does too, D3D12CommandProcessor::UpdateBindings; the upload
+//     only happened because a write the skip would have skipped marked the
+//     real buffer). With the skip the old buffer stays bound and the draw
+//     reads none of it: not a stale draw. Only the float kinds can have it.
+//   kSizeChangedNonzero: both non-empty, other size (a constant-map change
+//     marks the shadow too, so this should not happen; a real error if seen).
+//   kSameSizeDiffBytes: same size, other bytes: the skip would have drawn
+//     with stale constants (the only class that is a real stale draw).
+enum class CbMismatchClass : uint8_t {
+  kNewSizeZero,
+  kSizeChangedNonzero,
+  kSameSizeDiffBytes,
+  kCount
+};
+inline constexpr size_t kCbMismatchClassCount = size_t(CbMismatchClass::kCount);
+inline constexpr std::array<const char*, kCbMismatchClassCount> kCbMismatchClassNames = {
+    "new_size_zero", "size_changed_nonzero", "same_size_diff_bytes"};
+inline constexpr std::array<const char*, 3> kCbKindShortNames = {"vf", "pf", "bl"};
+
+constexpr CbMismatchClass ClassifyCbMismatch(size_t previous_size, size_t new_size) {
+  if (new_size == 0) {
+    return CbMismatchClass::kNewSizeZero;
+  }
+  return previous_size != new_size ? CbMismatchClass::kSizeChangedNonzero
+                                   : CbMismatchClass::kSameSizeDiffBytes;
+}
+
 // cp_reg_write_skip_verify: a shadow of the "out of date" state the constant
 // buffers would have with the skip on. Every reason the normal path marks a
 // buffer out of date also marks the shadow, except the writes the skip would
@@ -197,13 +228,25 @@ class ConstantSkipVerifier {
   bool stale(CbKind kind) const { return stale_[size_t(kind)]; }
 
   Upload OnUpload(CbKind kind, const void* data, size_t size) {
+    return OnUploadClassified(kind, data, size).upload;
+  }
+
+  // l101: a kMismatch with its size class (CbMismatchClass).
+  struct Classified {
+    Upload upload = Upload::kNeeded;
+    CbMismatchClass mismatch_class = CbMismatchClass::kCount;  // kCount unless kMismatch
+  };
+  Classified OnUploadClassified(CbKind kind, const void* data, size_t size) {
     const size_t k = size_t(kind);
     size = std::min(size, kMaxBytes);
-    Upload result = Upload::kNeeded;
+    Classified result;
     if (!stale_[k] && have_[k]) {
-      result = size == size_[k] && std::memcmp(bytes_[k].data(), data, size) == 0
-                   ? Upload::kSaved
-                   : Upload::kMismatch;
+      if (size == size_[k] && std::memcmp(bytes_[k].data(), data, size) == 0) {
+        result.upload = Upload::kSaved;
+      } else {
+        result.upload = Upload::kMismatch;
+        result.mismatch_class = ClassifyCbMismatch(size_[k], size);
+      }
     }
     std::memcpy(bytes_[k].data(), data, size);
     size_[k] = size;
@@ -292,6 +335,8 @@ struct CpL100Counters {
   uint64_t reg_side_mismatch = 0;  // verify: such a write changed other state
   uint64_t cb_saved = 0;           // verify: uploads the skip avoids, same bytes
   uint64_t cb_mismatch = 0;        // verify: uploads the skip avoids, other bytes
+  // l101: cb_mismatch split by buffer kind and size class (sums to it).
+  std::array<std::array<uint64_t, kCbMismatchClassCount>, kCbKindCount> cb_mm{};
   // B
   uint64_t draws_eval = 0;
   uint64_t draws_qualify = 0;
@@ -304,6 +349,16 @@ inline void NoteConstantUpload(ConstantSkipVerifier::Upload upload, CpL100Counte
     ++c.cb_saved;
   } else if (upload == ConstantSkipVerifier::Upload::kMismatch) {
     ++c.cb_mismatch;
+  }
+}
+
+// l101: the same with the mismatch split by kind and class.
+inline void NoteConstantUpload(CbKind kind, const ConstantSkipVerifier::Classified& upload,
+                               CpL100Counters& c) {
+  NoteConstantUpload(upload.upload, c);
+  if (upload.upload == ConstantSkipVerifier::Upload::kMismatch &&
+      upload.mismatch_class < CbMismatchClass::kCount && kind < CbKind::kCount) {
+    ++c.cb_mm[size_t(kind)][size_t(upload.mismatch_class)];
   }
 }
 
@@ -431,6 +486,15 @@ inline std::string FormatCpL100Line(std::string_view reason, uint64_t seq,
   for (size_t i = 0; i < kDrawFastMismatchCount; ++i) {
     fmt::format_to(out, "{}{}:{}", i ? "," : "", kDrawFastMismatchNames[i],
                    d(current.mismatch[i], previous.mismatch[i]));
+  }
+  // l101: cb_mismatch by class and kind (vf/pf float vertex/pixel, bl
+  // bool/loop; only these three buffers are verified).
+  for (size_t m = 0; m < kCbMismatchClassCount; ++m) {
+    fmt::format_to(out, " cb_mm_{}=", kCbMismatchClassNames[m]);
+    for (size_t k = 0; k < kCbKindCount; ++k) {
+      fmt::format_to(out, "{}{}:{}", k ? "," : "", kCbKindShortNames[k],
+                     d(current.cb_mm[k][m], previous.cb_mm[k][m]));
+    }
   }
   return line;
 }

@@ -46,15 +46,21 @@ std::string FieldValue(const std::string& line, const std::string& key) {
 
 }  // namespace
 
-TEST_CASE("Hitch: threshold is max(50 ms, 2 x median)", "[perf][frame_hitch][l99]") {
-  CHECK(rex::perf::HitchThresholdUs(0) == 50000);
-  CHECK(rex::perf::HitchThresholdUs(16667) == 50000);
-  CHECK(rex::perf::HitchThresholdUs(25000) == 50000);
-  CHECK(rex::perf::HitchThresholdUs(30000) == 60000);
-  CHECK_FALSE(IsHitch(50000, 10000));
-  CHECK(IsHitch(50001, 10000));
-  CHECK_FALSE(IsHitch(60000, 30000));
-  CHECK(IsHitch(60001, 30000));
+TEST_CASE("Hitch: threshold is max(35 ms, 1.6 x median)", "[perf][frame_hitch][l99]") {
+  // l101: max(35 ms, 1.6 x median).
+  CHECK(rex::perf::HitchThresholdUs(0) == 35000);
+  CHECK(rex::perf::HitchThresholdUs(16667) == 35000);
+  CHECK(rex::perf::HitchThresholdUs(21875) == 35000);
+  CHECK(rex::perf::HitchThresholdUs(25000) == 40000);
+  CHECK(rex::perf::HitchThresholdUs(30000) == 48000);
+  CHECK_FALSE(IsHitch(35000, 10000));
+  CHECK(IsHitch(35001, 10000));
+  CHECK_FALSE(IsHitch(48000, 30000));
+  CHECK(IsHitch(48001, 30000));
+  // The l100 PC normal frame (19.2 ms median): the 35 ms floor applies.
+  CHECK(rex::perf::HitchThresholdUs(19240) == 35000);
+  CHECK(IsHitch(35500, 19240));
+  CHECK(rex::perf::HitchThresholdUs(24000) == 38400);
   // Every interval at or below the floor is never a hitch, whatever the median.
   for (uint64_t median = 0; median <= 100000; median += 997) {
     CHECK_FALSE(IsHitch(rex::perf::kHitchFloorUs, median));
@@ -283,7 +289,7 @@ TEST_CASE("Hitch: reporter rate limit and summary", "[perf][frame_hitch][l99]") 
   const std::string line = FormatHitchSummaryLine(m, 2700, 22000, r.seq());
   CHECK(line ==
         "MCLA_HITCH v=1 kind=summary count=35 max_ms=94.0 suppressed=15 logged=20 frames=2700 "
-        "median_ms=22.0 max_frame=134 total=35 floor_ms=50 factor=2 lines_max=20");
+        "median_ms=22.0 max_frame=134 total=35 floor_ms=35 factor=1.6 lines_max=20");
   // A new minute has a new budget; the sequences continue.
   CHECK(r.Note(70000, 200));
   CHECK(r.seq() == 36);

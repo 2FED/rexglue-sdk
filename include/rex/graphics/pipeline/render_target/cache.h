@@ -196,6 +196,34 @@ class RenderTargetCache {
     return key;
   }
 
+  // M11 l101 (d3d12_rt_update_memo): a counter bumped by everything that can
+  // change what Update does or what it leaves bound, other than its own
+  // inputs: ownership changes (ChangeOwnership, every call, also inside
+  // Update), render-target creation and destruction, ownership resets (EDRAM
+  // snapshot restore, the interlock barrier), the accumulated render-target
+  // reset (BeginFrame), and in the D3D12 implementation a new submission, a
+  // resolve, render-target dumps, transfers and resolve clears, trace
+  // downloads. The command processor compares it with the value read after
+  // the previous Update.
+  uint64_t update_epoch() const { return update_epoch_; }
+  // Whether the last Update produced no ownership transfer (host render
+  // targets).
+  bool LastUpdateTransfersEmpty() const {
+    for (const auto& transfers : last_update_transfers_) {
+      if (!transfers.empty()) {
+        return false;
+      }
+    }
+    return true;
+  }
+  // The render targets used by the last successful Update as opaque values
+  // (depth first); the l101 verify compares them.
+  void GetLastUpdateUsedRenderTargetIds(uint64_t* ids_out) const {
+    for (size_t i = 0; i < 1 + xenos::kMaxColorRenderTargets; ++i) {
+      ids_out[i] = uint64_t(reinterpret_cast<uintptr_t>(last_update_used_render_targets_[i]));
+    }
+  }
+
  protected:
   RenderTargetCache(const RegisterFile& register_file, const memory::Memory& memory,
                     TraceWriter* trace_writer, uint32_t draw_resolution_scale_x,
@@ -504,7 +532,11 @@ class RenderTargetCache {
   // false).
   virtual bool IsHostDepthEncodingDifferent(xenos::DepthRenderTargetFormat format) const = 0;
 
-  void ResetAccumulatedRenderTargets() { are_accumulated_render_targets_valid_ = false; }
+  void ResetAccumulatedRenderTargets() {
+    are_accumulated_render_targets_valid_ = false;
+    BumpUpdateEpoch();
+  }
+  void BumpUpdateEpoch() { ++update_epoch_; }
   RenderTarget* const* last_update_accumulated_render_targets() const {
     assert_true(GetPath() == Path::kHostRenderTargets);
     return last_update_accumulated_render_targets_;
@@ -691,7 +723,7 @@ class RenderTargetCache {
   // Render targets actually used by the draw call with the last successful
   // update. 0 is depth, color starting from 1, nullptr if not bound.
   // Only valid for non-pixel-shader-interlock paths.
-  RenderTarget* last_update_used_render_targets_[1 + xenos::kMaxColorRenderTargets];
+  RenderTarget* last_update_used_render_targets_[1 + xenos::kMaxColorRenderTargets] = {};
   // Render targets used by the draw call with the last successful update or
   // previous updates, unless a different or a totally new one was bound (or
   // surface info was changed), to avoid unneeded render target switching (which
@@ -711,6 +743,8 @@ class RenderTargetCache {
   // render targets. They are reordered so for one source, all transfers are
   // consecutive in the array.
   std::vector<Transfer> last_update_transfers_[1 + xenos::kMaxColorRenderTargets];
+  // M11 l101: see update_epoch().
+  uint64_t update_epoch_ = 1;
 };
 
 }  // namespace rex::graphics

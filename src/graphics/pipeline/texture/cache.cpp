@@ -263,6 +263,35 @@ void TextureCache::ClearCache() {
   DestroyAllTextures();
 }
 
+static_assert(FetchIdentityMemo<int>::kEntryCount == kTexMemoV1Entries);
+static_assert(FetchIdentityMemo2Way<int>::kEntryCount == kTexMemoV2Entries);
+
+void TextureCache::SetFetchIdentityV2(bool v2) {
+  if (v2 == fetch_identity_v2_) {
+    return;
+  }
+  if (v2 && !fetch_memo_v2_) {
+    fetch_memo_v2_ = std::make_unique<FetchIdentityMemo2Way<FetchMemoPayload>>();
+  }
+  fetch_identity_v2_ = v2;
+  // l101: no entry of either memo survives a switch (conservative: entries
+  // were stamped under the other memo's bump rule).
+  BumpFetchIdentityGeneration(FetchBumpReason::kOther);
+}
+
+TexMemoCounters TextureCache::tex_memo_counters() const {
+  TexMemoCounters c;
+  c.hits = fetch_identity_counters_.tex_memo_hit;
+  c.lookups = c.hits + fetch_identity_counters_.tex_memo_miss;
+  c.mismatch = fetch_identity_counters_.tex_memo_mismatch;
+  c.miss = tex_memo_miss_;
+  for (size_t i = 0; i < kFetchBumpReasonCount; ++i) {
+    c.bumps[i] = fetch_bump_counts_[i].load(std::memory_order_relaxed);
+  }
+  c.creates_nobump = tex_memo_creates_nobump_;
+  return c;
+}
+
 void TextureCache::GetEffectiveMemoryLimitsMb(uint32_t& soft_mb_out, uint32_t& hard_mb_out) const {
   // texture_cache_memory_limit_render_to_texture is assumed to be included in
   // texture_cache_memory_limit_soft and texture_cache_memory_limit_hard, at 1x,
@@ -329,7 +358,7 @@ void TextureCache::CompletedSubmissionUpdated(uint64_t completed_submission_inde
       // `texture` is invalid now.
     }
     // M11-016: memo entries may point at the destroyed texture.
-    BumpFetchIdentityGeneration();
+    BumpFetchIdentityGeneration(FetchBumpReason::kDestroy);
   }
   if (destroyed_any) {
     COUNT_profile_set("gpu/texture_cache/textures", textures_.size());
@@ -388,7 +417,7 @@ void TextureCache::MarkRangeAsResolved(uint32_t start_unscaled, uint32_t length_
     }
     if (pages_changed) {
       // A texture over these pages now resolves to its scaled version.
-      BumpFetchIdentityGeneration();
+      BumpFetchIdentityGeneration(FetchBumpReason::kResolve);
     }
   }
 
@@ -557,15 +586,23 @@ void TextureCache::RequestTextures(uint32_t used_texture_mask) {
     uint64_t memo_generation = 0;
     const bool memo_usable =
         fetch_identity_enabled_ && fetch.type == xenos::FetchConstantType::kTexture;
+    // l101 d3d12_fetch_identity_v2: the 2-way memo (allocated when switched
+    // on) instead of the direct-mapped one.
+    const bool memo_v2 = memo_usable && fetch_identity_v2_ && fetch_memo_v2_;
     if (memo_usable) {
       memo_dwords =
           LoadFetchDwords(&regs.values[XE_GPU_REG_SHADER_CONSTANT_FETCH_00_0 + 6 * index]);
       memo_generation = fetch_identity_generation_.Current();
-      memo_hit = fetch_memo_->Find(memo_dwords, memo_generation);
+      memo_hit = memo_v2 ? fetch_memo_v2_->Find(memo_dwords, memo_generation)
+                         : fetch_memo_->Find(memo_dwords, memo_generation);
       if (memo_hit) {
         ++fetch_identity_counters_.tex_memo_hit;
       } else {
         ++fetch_identity_counters_.tex_memo_miss;
+        // l101: the miss reason (always counted; MCLA_TEXMEMO).
+        const TexMemoMiss reason = memo_v2 ? fetch_memo_v2_->Classify(memo_dwords, memo_generation)
+                                           : fetch_memo_->Classify(memo_dwords, memo_generation);
+        ++tex_memo_miss_[size_t(reason)];
       }
     }
     if (memo_hit && fetch_identity_verify_) {
@@ -694,7 +731,11 @@ void TextureCache::RequestTextures(uint32_t used_texture_mask) {
         payload.swizzled_signs = binding.swizzled_signs;
         payload.texture = needs_unsigned ? binding.texture : nullptr;
         payload.texture_signed = needs_signed ? binding.texture_signed : nullptr;
-        fetch_memo_->Store(memo_dwords, memo_generation, payload);
+        if (memo_v2) {
+          fetch_memo_v2_->Store(memo_dwords, memo_generation, payload);
+        } else {
+          fetch_memo_->Store(memo_dwords, memo_generation, payload);
+        }
       }
     }
   }
@@ -980,7 +1021,7 @@ void TextureCache::LiveryDiag2ReportInvalidation(LiveryDiag2TextureTracker& trac
 void TextureCache::DestroyAllTextures(bool from_destructor) {
   ResetTextureBindings(from_destructor);
   textures_.clear();
-  BumpFetchIdentityGeneration();
+  BumpFetchIdentityGeneration(FetchBumpReason::kDestroy);
   COUNT_profile_set("gpu/texture_cache/textures", 0);
 }
 
@@ -1111,8 +1152,14 @@ TextureCache::Texture* TextureCache::FindOrCreateTexture(TextureKey key) {
     ++churn_.recreates;
   }
   // M11-016: conservative; a memo entry is only stored for found textures,
-  // but a new texture may change what a later lookup returns.
-  BumpFetchIdentityGeneration();
+  // but a new texture may change what a later lookup returns. l101: with
+  // d3d12_fetch_identity_v2 this bump is not needed (see fetch_identity_v2_
+  // in cache.h; d3d12_fetch_identity_verify checks it at every hit).
+  if (fetch_identity_v2_) {
+    ++tex_memo_creates_nobump_;
+  } else {
+    BumpFetchIdentityGeneration(FetchBumpReason::kCreate);
+  }
   COUNT_profile_set("gpu/texture_cache/textures", textures_.size());
   texture->LogAction("Created");
   return texture;
@@ -1378,7 +1425,7 @@ void TextureCache::ScaledResolveGlobalWatchCallback(
   }
   if (pages_changed) {
     // M11-016: textures over these pages no longer resolve to scaled versions.
-    BumpFetchIdentityGeneration();
+    BumpFetchIdentityGeneration(FetchBumpReason::kResolve);
   }
 }
 

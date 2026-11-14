@@ -198,6 +198,31 @@ REXCVAR_DEFINE_BOOL(d3d12_fetch_identity_verify, false, "GPU/D3D12",
                     "difference and count it (tex_memo_mismatch in MCLA_PERF_SPLIT)")
     .lifecycle(rex::cvar::Lifecycle::kHotReload);
 
+REXCVAR_DEFINE_BOOL(d3d12_fetch_identity_v2, false, "GPU/D3D12",
+                    "M11 l101: with d3d12_fetch_identity_cache, use a 4096-entry 2-way "
+                    "set-associative texture binding memo instead of the 512-entry direct-mapped "
+                    "one, and do not invalidate it when a texture is created (destruction and "
+                    "scaled-resolve changes still do; d3d12_fetch_identity_verify checks every "
+                    "hit). Counters in MCLA_TEXMEMO. Applied at the next frame")
+    .lifecycle(rex::cvar::Lifecycle::kHotReload);
+
+REXCVAR_DEFINE_BOOL(d3d12_rt_update_memo, false, "GPU/D3D12",
+                    "M11 l101: skip the render-target cache update of a draw when every input it "
+                    "reads equals the previous draw's, nothing changed the render-target cache "
+                    "since (ownership, resolves, render-target creation, a new submission or "
+                    "frame) and the previous update had no ownership transfer (host render "
+                    "targets only; never for draws whose extent may come from the vertex shader "
+                    "on the CPU). Counters in MCLA_CP_L101. Applied at the next frame")
+    .lifecycle(rex::cvar::Lifecycle::kHotReload);
+
+REXCVAR_DEFINE_BOOL(d3d12_rt_update_memo_verify, false, "GPU/D3D12",
+                    "M11 l101: verify of d3d12_rt_update_memo without changing behaviour (wins "
+                    "over it): the update always runs; for every draw the memo would have "
+                    "skipped, the bound render targets, formats, depth, transfers and "
+                    "command-list writes must be unchanged by it (rt_mm in MCLA_CP_L101). "
+                    "Applied at the next frame")
+    .lifecycle(rex::cvar::Lifecycle::kHotReload);
+
 REXCVAR_DEFINE_BOOL(d3d12_readback_sync_composite, false, "GPU/D3D12",
                     "KI-047 fix candidate: with readback_resolve fast or some, copy a read-back "
                     "resolve synchronously and fenced (as full does) when its destination "
@@ -2356,6 +2381,162 @@ CpL100Counters D3D12CommandProcessor::L100Snapshot() const {
   return s;
 }
 
+// ---------------------------------------------------------------------------
+// M11 l101: texture memo options, render-target Update memo, MCLA_DIP
+// ---------------------------------------------------------------------------
+
+void D3D12CommandProcessor::LatchL101Options() {
+  TexMemoOptions tex;
+  tex.enabled = fetch_identity_cache_;
+  tex.v2 = REXCVAR_GET(d3d12_fetch_identity_v2);
+  tex.verify = fetch_identity_cache_ && REXCVAR_GET(d3d12_fetch_identity_verify);
+  if (!tex_memo_latched_ || tex.enabled != tex_memo_options_.enabled ||
+      tex.v2 != tex_memo_options_.v2 || tex.verify != tex_memo_options_.verify) {
+    tex_memo_latched_ = true;
+    REXGPU_INFO("{}", FormatTexMemoConfigLine(tex, frame_current_));
+  }
+  tex_memo_options_ = tex;
+  if (texture_cache_) {
+    texture_cache_->SetFetchIdentityV2(tex.v2);
+  }
+  RtMemoOptions rt;
+  rt.memo = REXCVAR_GET(d3d12_rt_update_memo);
+  rt.verify = REXCVAR_GET(d3d12_rt_update_memo_verify);
+  if (!rt_memo_latched_ || rt.memo != rt_memo_options_.memo ||
+      rt.verify != rt_memo_options_.verify) {
+    rt_memo_latched_ = true;
+    rt_update_memo_.Invalidate();
+    REXGPU_INFO("{}", FormatRtMemoConfigLine(rt, frame_current_));
+  }
+  rt_memo_options_ = rt;
+}
+
+RtUpdateInputs D3D12CommandProcessor::GatherRtUpdateInputs(
+    bool is_rasterization_done, reg::RB_DEPTHCONTROL normalized_depth_control,
+    uint32_t normalized_color_mask, const Shader& vertex_shader) const {
+  // Every value RenderTargetCache::Update and DrawExtentEstimator::EstimateMaxY
+  // read on the memoised path (see RtInput in cp_l101_levers.h).
+  const RegisterFile& regs = *register_file_;
+  RtUpdateInputs in;
+  in[RtInput::kRasterizationDone] = uint32_t(is_rasterization_done);
+  in[RtInput::kNormalizedDepthControl] = normalized_depth_control.value;
+  in[RtInput::kNormalizedColorMask] = normalized_color_mask;
+  in[RtInput::kMrtClampToMin] = uint32_t(REXCVAR_GET(mrt_edram_used_range_clamp_to_min));
+  in[RtInput::kRbSurfaceInfo] = regs[XE_GPU_REG_RB_SURFACE_INFO];
+  in[RtInput::kRbDepthInfo] = regs[XE_GPU_REG_RB_DEPTH_INFO];
+  in[RtInput::kRbColorInfo0] = regs[XE_GPU_REG_RB_COLOR_INFO];
+  in[RtInput::kRbColorInfo1] = regs[XE_GPU_REG_RB_COLOR1_INFO];
+  in[RtInput::kRbColorInfo2] = regs[XE_GPU_REG_RB_COLOR2_INFO];
+  in[RtInput::kRbColorInfo3] = regs[XE_GPU_REG_RB_COLOR3_INFO];
+  in[RtInput::kPaScWindowOffset] = regs[XE_GPU_REG_PA_SC_WINDOW_OFFSET];
+  in[RtInput::kPaScWindowScissorTl] = regs[XE_GPU_REG_PA_SC_WINDOW_SCISSOR_TL];
+  in[RtInput::kPaScWindowScissorBr] = regs[XE_GPU_REG_PA_SC_WINDOW_SCISSOR_BR];
+  in[RtInput::kPaScScreenScissorBr] = regs[XE_GPU_REG_PA_SC_SCREEN_SCISSOR_BR];
+  in[RtInput::kPaClClipCntl] = regs[XE_GPU_REG_PA_CL_CLIP_CNTL];
+  in[RtInput::kPaClVteCntl] = regs[XE_GPU_REG_PA_CL_VTE_CNTL];
+  in[RtInput::kPaSuScModeCntl] = regs[XE_GPU_REG_PA_SU_SC_MODE_CNTL];
+  in[RtInput::kPaSuVtxCntl] = regs[XE_GPU_REG_PA_SU_VTX_CNTL];
+  in[RtInput::kPaClVportYScale] = regs[XE_GPU_REG_PA_CL_VPORT_YSCALE];
+  in[RtInput::kPaClVportYOffset] = regs[XE_GPU_REG_PA_CL_VPORT_YOFFSET];
+  in.vertex_shader = uint64_t(reinterpret_cast<uintptr_t>(&vertex_shader));
+  return in;
+}
+
+RtUpdateContext D3D12CommandProcessor::RtUpdateContextNow() const {
+  RtUpdateContext ctx;
+  ctx.host_render_targets =
+      render_target_cache_->GetPath() == RenderTargetCache::Path::kHostRenderTargets;
+  ctx.cpu_vertex_extent = register_file_->Get<reg::PA_CL_CLIP_CNTL>().clip_disable != 0;
+  ctx.epoch = render_target_cache_->update_epoch();
+  ctx.copy_epoch = draw_fast_copy_epoch_;
+  ctx.submission = submission_current_;
+  ctx.frame = frame_current_;
+  return ctx;
+}
+
+RtUpdateState D3D12CommandProcessor::RtUpdateStateNow() const {
+  RtUpdateState s;
+  s.bound_bits = render_target_cache_->GetLastUpdateBoundRenderTargets(s.formats.data());
+  s.key = render_target_cache_->LastUpdateRenderTargetKey();
+  render_target_cache_->GetLastUpdateUsedRenderTargetIds(s.used.data());
+  s.transfers_empty = render_target_cache_->LastUpdateTransfersEmpty();
+  s.commands = deferred_command_list_.commands_written();
+  s.barriers = barriers_.size();
+  return s;
+}
+
+bool D3D12CommandProcessor::UpdateRenderTargetsMemo(bool is_rasterization_done,
+                                                    reg::RB_DEPTHCONTROL normalized_depth_control,
+                                                    uint32_t normalized_color_mask,
+                                                    const Shader& vertex_shader) {
+  const RtMemoOptions options = rt_memo_options_;
+  if (!options.memo && !options.verify) {
+    return render_target_cache_->Update(is_rasterization_done, normalized_depth_control,
+                                        normalized_color_mask, vertex_shader);
+  }
+  const RtUpdateInputs in = GatherRtUpdateInputs(is_rasterization_done, normalized_depth_control,
+                                                 normalized_color_mask, vertex_shader);
+  const bool hit = rt_update_memo_.Decide(in, RtUpdateContextNow(), rt_memo_counters_);
+  if (hit && !options.verify) {
+    // Update would be a no-op (cp_l101_levers.h, section 2).
+    return true;
+  }
+  RtUpdateState before;
+  if (hit) {
+    before = RtUpdateStateNow();
+  }
+  const bool ok = render_target_cache_->Update(is_rasterization_done, normalized_depth_control,
+                                               normalized_color_mask, vertex_shader);
+  if (hit) {
+    ++rt_memo_counters_.verified;
+    const auto mismatch = CompareRtUpdateStates(ok, before, RtUpdateStateNow());
+    for (size_t i = 0; i < kRtMemoMismatchCount; ++i) {
+      rt_memo_counters_.mismatch[i] += mismatch[i] ? 1 : 0;
+    }
+  }
+  if (!ok) {
+    rt_update_memo_.Invalidate();
+    return false;
+  }
+  rt_update_memo_.Record(in, RtUpdateContextNow(),
+                         render_target_cache_->LastUpdateTransfersEmpty());
+  return true;
+}
+
+void D3D12CommandProcessor::DipFrameEnd(uint64_t interval_us, uint64_t draws,
+                                        const rex::perf::HitchCounters& current) {
+  if (!dip_have_start_) {
+    dip_second_start_ = current;
+    dip_have_start_ = true;
+    dip_accumulator_.Reset();
+    return;
+  }
+  if (!dip_accumulator_.AddFrame(interval_us, draws)) {
+    return;
+  }
+  const rex::perf::DipAccumulator::Second second = dip_accumulator_.Take();
+  rex::perf::HitchFrameInputs in;
+  in.frame = frame_current_;
+  in.interval_us = second.elapsed_us;
+  const uint64_t now_ns = uint64_t(std::chrono::duration_cast<std::chrono::nanoseconds>(
+                                       std::chrono::steady_clock::now().time_since_epoch())
+                                       .count());
+  in.tsc_mhz =
+      rex::perf::TscMhz(rex::perf::ReadTsc() - tsc_calibration_tsc_, now_ns - tsc_calibration_ns_);
+  in.draws = second.draws;
+  in.split = perf_split_active_ != nullptr;
+  const rex::perf::DipSecondStats stats = rex::perf::ComputeDipSecond(
+      rex::perf::ComputeHitchFrame(dip_second_start_, current, in), second);
+  dip_second_start_ = current;
+  const rex::perf::DipStep step = dip_detector_.OnSecond(stats);
+  if (step.write_second_line) {
+    REXGPU_INFO("{}", rex::perf::FormatDipSecondLine(step, stats, frame_current_));
+  }
+  if (step.kind == rex::perf::DipStep::Kind::kClose) {
+    REXGPU_INFO("{}", rex::perf::FormatDipSummaryLine(step.summary, frame_current_));
+  }
+}
+
 void D3D12CommandProcessor::LatchL100Options() {
   const bool reg_skip = REXCVAR_GET(cp_reg_write_skip_unchanged);
   const bool reg_verify = REXCVAR_GET(cp_reg_write_skip_verify);
@@ -2445,6 +2626,8 @@ void D3D12CommandProcessor::LatchFetchIdentityOptions() {
     texture_cache_->SetFetchIdentityOptions(fetch_identity_cache_,
                                             REXCVAR_GET(d3d12_fetch_identity_verify));
   }
+  // M11 l101: the texture memo v2 and the render-target Update memo.
+  LatchL101Options();
 }
 
 void D3D12CommandProcessor::WriteRegistersFromMem(uint32_t start_index, uint32_t* base,
@@ -4446,6 +4629,19 @@ void D3D12CommandProcessor::PerfSplitEmit(const std::string& reason) {
                                        cb_now >= cb_before ? cb_now - cb_before : 0, options));
     l100_previous_ = snapshot;
   }
+  {
+    // M11 l101: the texture memo and the render-target Update memo of the
+    // same window.
+    if (texture_cache_) {
+      const TexMemoCounters tex = texture_cache_->tex_memo_counters();
+      REXGPU_INFO(
+          "{}", FormatTexMemoLine(reason, window.seq, tex_memo_previous_, tex, tex_memo_options_));
+      tex_memo_previous_ = tex;
+    }
+    REXGPU_INFO("{}", FormatCpL101Line(reason, window.seq, rt_memo_previous_, rt_memo_counters_,
+                                       rt_memo_options_));
+    rt_memo_previous_ = rt_memo_counters_;
+  }
   rex::perf::PublishPerfSplitSnapshot(window);
   perf_split_previous_ = current;
 }
@@ -4661,6 +4857,8 @@ void D3D12CommandProcessor::HitchFrameEnd(uint64_t interval_us, bool have_interv
   }
   if (have_interval) {
     hitch_median_.Push(uint32_t(std::min<uint64_t>(interval_us, UINT32_MAX)));
+    // M11 l101 MCLA_DIP: the same interval and counters, per second.
+    DipFrameEnd(interval_us, draws, current);
   }
   hitch_previous_ = current;
   hitch_have_previous_ = true;
@@ -5071,8 +5269,9 @@ bool D3D12CommandProcessor::IssueDraw(xenos::PrimitiveType primitive_type, uint3
   uint32_t normalized_color_mask =
       pixel_shader ? draw_util::GetNormalizedColorMask(regs, pixel_shader->writes_color_targets())
                    : 0;
-  if (!render_target_cache_->Update(is_rasterization_done, normalized_depth_control,
-                                    normalized_color_mask, *vertex_shader)) {
+  // M11 l101: d3d12_rt_update_memo may skip a no-op Update.
+  if (!UpdateRenderTargetsMemo(is_rasterization_done, normalized_depth_control,
+                               normalized_color_mask, *vertex_shader)) {
     return false;
   }
   perf_chain.Mark(rex::perf::PerfPhase::kRenderTargets);
@@ -7246,6 +7445,9 @@ bool D3D12CommandProcessor::EndSubmission(bool is_swap) {
             "{}", rex::perf::FormatHitchSummaryLine(hitch_reporter_.TakeMinute(), sorted.size(),
                                                     hitch_median_.Median(), hitch_reporter_.seq()));
         REXGPU_INFO("{}", VramCensusLine("minute"));
+        // M11 l101: the MCLA_DIP minute line (always).
+        REXGPU_INFO(
+            "{}", rex::perf::FormatDipMinuteLine(dip_detector_.TakeMinute(), dip_detector_.seq()));
         fence_defer_queue_.TakeCounters();
         submission_stats_ = {};
         frame_lead_limit_stats_ = {};
@@ -8376,9 +8578,10 @@ bool D3D12CommandProcessor::UpdateBindings(const D3D12Shader* vertex_shader,
       // M11 l100: an upload the skip would have avoided must repeat the bytes.
       const size_t size = GatherFloatConstantsForVerify(float_constant_map_vertex,
                                                         XE_GPU_REG_SHADER_CONSTANT_000_X);
-      NoteConstantUpload(
-          cb_skip_verifier_->OnUpload(CbKind::kFloatVertex, cb_verify_scratch_.data(), size),
-          l100_counters_);
+      NoteConstantUpload(CbKind::kFloatVertex,
+                         cb_skip_verifier_->OnUploadClassified(CbKind::kFloatVertex,
+                                                               cb_verify_scratch_.data(), size),
+                         l100_counters_);
     }
     cbuffer_binding_float_vertex_.up_to_date = true;
     current_graphics_root_up_to_date_ &= ~(1u << root_parameter_float_constants_vertex);
@@ -8415,9 +8618,10 @@ bool D3D12CommandProcessor::UpdateBindings(const D3D12Shader* vertex_shader,
                               ? GatherFloatConstantsForVerify(pixel_shader->constant_register_map(),
                                                               XE_GPU_REG_SHADER_CONSTANT_256_X)
                               : 0;
-      NoteConstantUpload(
-          cb_skip_verifier_->OnUpload(CbKind::kFloatPixel, cb_verify_scratch_.data(), size),
-          l100_counters_);
+      NoteConstantUpload(CbKind::kFloatPixel,
+                         cb_skip_verifier_->OnUploadClassified(CbKind::kFloatPixel,
+                                                               cb_verify_scratch_.data(), size),
+                         l100_counters_);
     }
     cbuffer_binding_float_pixel_.up_to_date = true;
     current_graphics_root_up_to_date_ &= ~(1u << root_parameter_float_constants_pixel);
@@ -8436,9 +8640,10 @@ bool D3D12CommandProcessor::UpdateBindings(const D3D12Shader* vertex_shader,
     std::memcpy(bool_loop_constants, &regs[XE_GPU_REG_SHADER_CONSTANT_BOOL_000_031],
                 kBoolLoopConstantsSize);
     if (reg_skip_verify_) {
-      NoteConstantUpload(cb_skip_verifier_->OnUpload(CbKind::kBoolLoop,
-                                                     &regs[XE_GPU_REG_SHADER_CONSTANT_BOOL_000_031],
-                                                     kBoolLoopConstantsSize),
+      NoteConstantUpload(CbKind::kBoolLoop,
+                         cb_skip_verifier_->OnUploadClassified(
+                             CbKind::kBoolLoop, &regs[XE_GPU_REG_SHADER_CONSTANT_BOOL_000_031],
+                             kBoolLoopConstantsSize),
                          l100_counters_);
     }
     cbuffer_binding_bool_loop_.up_to_date = true;

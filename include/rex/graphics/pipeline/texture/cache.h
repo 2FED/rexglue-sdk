@@ -138,6 +138,15 @@ class TextureCache {
     fetch_identity_verify_ = enabled && verify;
   }
   bool fetch_identity_enabled() const { return fetch_identity_enabled_; }
+  // l101 (d3d12_fetch_identity_v2): the 4096-entry 2-way memo, without the
+  // generation bump on texture creation (latched by the owner once per
+  // frame; a change bumps the generation, so neither memo keeps an entry
+  // across a switch).
+  void SetFetchIdentityV2(bool v2);
+  bool fetch_identity_v2() const { return fetch_identity_v2_; }
+  // l101: the memo lookups, hits, miss reasons and generation bumps by reason
+  // (cumulative; MCLA_TEXMEMO prints the deltas of a perf-split window).
+  TexMemoCounters tex_memo_counters() const;
   const FetchIdentityCounters& fetch_identity_counters() const { return fetch_identity_counters_; }
   // Number of generation bumps since creation.
   uint64_t fetch_identity_generation_bumps() const {
@@ -687,12 +696,28 @@ class TextureCache {
     Texture* texture = nullptr;
     Texture* texture_signed = nullptr;
   };
-  void BumpFetchIdentityGeneration() { fetch_identity_generation_.Bump(); }
+  // l101: every bump names its reason (counted; any thread).
+  void BumpFetchIdentityGeneration(FetchBumpReason reason) {
+    fetch_bump_counts_[size_t(reason)].fetch_add(1, std::memory_order_relaxed);
+    fetch_identity_generation_.Bump();
+  }
   bool fetch_identity_enabled_ = false;
   bool fetch_identity_verify_ = false;
+  // l101 d3d12_fetch_identity_v2 (CP thread): the 2-way memo is used instead
+  // of fetch_memo_ and a texture creation does not bump the generation: a
+  // memo entry is stored only with textures that exist, and creating a
+  // texture for another key cannot change what FindOrCreateTexture returns
+  // for an existing one (its key adjustment reads the key, the host limits
+  // and the scaled-resolve pages, whose changes still bump). Destruction and
+  // scaled-resolve page changes keep their bumps.
+  bool fetch_identity_v2_ = false;
   FetchIdentityGeneration fetch_identity_generation_;
   FetchIdentityCounters fetch_identity_counters_;
   std::unique_ptr<FetchIdentityMemo<FetchMemoPayload>> fetch_memo_;
+  std::unique_ptr<FetchIdentityMemo2Way<FetchMemoPayload>> fetch_memo_v2_;
+  std::array<uint64_t, kTexMemoMissCount> tex_memo_miss_{};
+  std::array<std::atomic<uint64_t>, kFetchBumpReasonCount> fetch_bump_counts_{};
+  uint64_t tex_memo_creates_nobump_ = 0;
 
   // l99 (texture_churn.h): churn counters, recently evicted keys (for
   // recreates), the youngest eviction age of the minute and the time of the

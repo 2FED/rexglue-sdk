@@ -529,7 +529,10 @@ TEST_CASE("l100 MCLA_CP_L100 lines", "[l100]") {
           "draw_fast_verify=1 regs_skipped=6 const_dw_skipped=7 cb_uploads=99 reg_would_skip=3 "
           "reg_side_mismatch=0 cb_saved=5 cb_mismatch=1 draws_eval=20 draws_qualify=8 "
           "rej=first:0,state:1,shader:2,fetch:3,copy:4,submission:5,initiator:6,memexport:7,"
-          "textures:8 mm=pso:7,root:11,rt:12,vs:13,ps:14,prim:15,tex_desc:16");
+          "textures:8 mm=pso:7,root:11,rt:12,vs:13,ps:14,prim:15,tex_desc:16"
+          // l101: the cb_mismatch split (all 0 here).
+          " cb_mm_new_size_zero=vf:0,pf:0,bl:0 cb_mm_size_changed_nonzero=vf:0,pf:0,bl:0"
+          " cb_mm_same_size_diff_bytes=vf:0,pf:0,bl:0");
   // Counters that went backwards (a reset) give 0, not a wrap.
   const std::string back = FormatCpL100Line("f10", 8, c, p, 0, o);
   REQUIRE(back.find("regs_skipped=0 ") != std::string::npos);

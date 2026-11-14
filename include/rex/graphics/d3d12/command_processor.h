@@ -43,6 +43,8 @@
 #include <rex/graphics/util/cp_freeze_watchdog.h>
 #include <rex/graphics/util/draw.h>
 #include <rex/graphics/util/fetch_identity.h>
+#include <rex/graphics/util/cp_l101_levers.h>
+#include <rex/perf/frame_dip.h>
 #include <rex/graphics/util/livery_diag.h>
 #include <rex/graphics/readback_range.h>
 #include <rex/graphics/util/livery_diag2.h>
@@ -963,6 +965,39 @@ class D3D12CommandProcessor : public CommandProcessor {
   size_t GatherFloatConstantsForVerify(const Shader::ConstantRegisterMap& map,
                                        uint32_t first_register);
   CpL100Counters L100Snapshot() const;
+
+  // M11 l101 (latched with LatchFetchIdentityOptions; util/cp_l101_levers.h):
+  // the texture memo options and the MCLA_TEXMEMO window line, the
+  // render-target Update memo d3d12_rt_update_memo (+ _verify) and the
+  // MCLA_CP_L101 line.
+  TexMemoOptions tex_memo_options_;
+  bool tex_memo_latched_ = false;
+  TexMemoCounters tex_memo_previous_;
+  RtMemoOptions rt_memo_options_;
+  bool rt_memo_latched_ = false;
+  RtUpdateMemo rt_update_memo_;
+  RtMemoCounters rt_memo_counters_;
+  RtMemoCounters rt_memo_previous_;
+  void LatchL101Options();
+  // The Update / extent-estimator inputs of the current draw.
+  RtUpdateInputs GatherRtUpdateInputs(bool is_rasterization_done,
+                                      reg::RB_DEPTHCONTROL normalized_depth_control,
+                                      uint32_t normalized_color_mask,
+                                      const Shader& vertex_shader) const;
+  RtUpdateContext RtUpdateContextNow() const;
+  RtUpdateState RtUpdateStateNow() const;
+  // Runs (or, with the memo, may skip) render_target_cache_->Update.
+  bool UpdateRenderTargetsMemo(bool is_rasterization_done,
+                               reg::RB_DEPTHCONTROL normalized_depth_control,
+                               uint32_t normalized_color_mask, const Shader& vertex_shader);
+
+  // M11 l101 MCLA_DIP (frame_dip.h, always on): the one-second accumulator,
+  // the detector and the counters at the start of the current second.
+  rex::perf::DipAccumulator dip_accumulator_;
+  rex::perf::DipDetector dip_detector_;
+  rex::perf::HitchCounters dip_second_start_;
+  bool dip_have_start_ = false;
+  void DipFrameEnd(uint64_t interval_us, uint64_t draws, const rex::perf::HitchCounters& current);
   bool cp_sched_available_ = true;
   bool cp_sched_have_previous_ = false;
   CpSchedstat cp_sched_previous_;

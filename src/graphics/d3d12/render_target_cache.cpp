@@ -1098,6 +1098,8 @@ void D3D12RenderTargetCache::CompletedSubmissionUpdated() {
 }
 
 void D3D12RenderTargetCache::BeginSubmission() {
+  // M11 l101 (update_epoch): the bindings below are reset.
+  BumpUpdateEpoch();
   // New command list - render targets not bound.
   InvalidateCommandListRenderTargets();
   // ExecuteCommandLists is a full UAV barrier.
@@ -1214,6 +1216,8 @@ void D3D12RenderTargetCache::WriteEdramUintPow2UAVDescriptor(D3D12_CPU_DESCRIPTO
 bool D3D12RenderTargetCache::Resolve(const memory::Memory& memory, D3D12SharedMemory& shared_memory,
                                      D3D12TextureCache& texture_cache,
                                      uint32_t& written_address_out, uint32_t& written_length_out) {
+  // M11 l101 (update_epoch).
+  BumpUpdateEpoch();
   if (render_audit_enabled_) {
     ++render_audit_resolve_calls_;
   }
@@ -1560,6 +1564,8 @@ bool D3D12RenderTargetCache::Resolve(const memory::Memory& memory, D3D12SharedMe
 }
 
 bool D3D12RenderTargetCache::InitializeTraceSubmitDownloads() {
+  // M11 l101 (update_epoch).
+  BumpUpdateEpoch();
   if (IsDrawResolutionScaled()) {
     // No 1:1 mapping.
     return false;
@@ -1595,6 +1601,8 @@ bool D3D12RenderTargetCache::InitializeTraceSubmitDownloads() {
 }
 
 void D3D12RenderTargetCache::InitializeTraceCompleteDownloads() {
+  // M11 l101 (update_epoch).
+  BumpUpdateEpoch();
   if (!edram_snapshot_download_buffer_) {
     return;
   }
@@ -1613,6 +1621,8 @@ void D3D12RenderTargetCache::InitializeTraceCompleteDownloads() {
 }
 
 void D3D12RenderTargetCache::RestoreEdramSnapshot(const void* snapshot) {
+  // M11 l101 (update_epoch).
+  BumpUpdateEpoch();
   if (IsDrawResolutionScaled()) {
     // No 1:1 mapping.
     return;
@@ -4151,6 +4161,8 @@ void D3D12RenderTargetCache::PerformTransfersAndResolveClears(
     const uint64_t* render_target_resolve_clear_values,
     const Transfer::Rectangle* resolve_clear_rectangle) {
   assert_true(GetPath() == Path::kHostRenderTargets);
+  // M11 l101 (update_epoch): resource states and bindings may change.
+  BumpUpdateEpoch();
 
   const ui::d3d12::D3D12Provider& provider = command_processor_.GetD3D12Provider();
   ID3D12Device* device = provider.GetDevice();
@@ -5970,6 +5982,8 @@ bool D3D12RenderTargetCache::TryResolveCopyDirectly(const draw_util::ResolveInfo
 
 bool D3D12RenderTargetCache::DumpRenderTargets(uint32_t dump_base, uint32_t dump_row_length_used,
                                                uint32_t dump_rows, uint32_t dump_pitch) {
+  // M11 l101 (update_epoch): render-target resource states change.
+  BumpUpdateEpoch();
   assert_true(GetPath() == Path::kHostRenderTargets);
 
   GetResolveCopyRectanglesToDump(dump_base, dump_row_length_used, dump_rows, dump_pitch,
