@@ -1260,6 +1260,8 @@ bool D3D12RenderTargetCache::Resolve(const memory::Memory& memory, D3D12SharedMe
     }
     return true;
   }
+  // M11 l105 (MCLA_GPU_CAT).
+  ++command_processor_.gpu_cat_counters().resolves;
 
   DeferredCommandList& command_list = command_processor_.GetDeferredCommandList();
 
@@ -1437,6 +1439,21 @@ bool D3D12RenderTargetCache::Resolve(const memory::Memory& memory, D3D12SharedMe
           if (render_audit_enabled_) {
             ++render_audit_resolve_copy_dispatch_;
           }
+          {
+            // M11 l105 (MCLA_GPU_CAT): the resolved rectangle's host samples.
+            GpuCatCounters& gpu_cat = command_processor_.gpu_cat_counters();
+            const draw_util::ResolveEdramInfo& gpu_cat_source = resolve_info.IsCopyingDepth()
+                                                                    ? resolve_info.depth_edram_info
+                                                                    : resolve_info.color_edram_info;
+            const uint32_t gpu_cat_msaa =
+                std::min(uint32_t(gpu_cat_source.msaa_samples), uint32_t(2));
+            ++gpu_cat.resolve_copies;
+            ++gpu_cat.resolves_msaa[gpu_cat_msaa];
+            gpu_cat.resolve_samples += (uint64_t(resolve_info.coordinate_info.width_div_8) * 8 *
+                                        resolve_info.height_div_8 * 8 * draw_resolution_scale_x() *
+                                        draw_resolution_scale_y())
+                                       << gpu_cat_msaa;
+          }
 
           // Order the resolve with other work using the destination as a UAV.
           if (draw_resolution_scaled) {
@@ -1468,7 +1485,10 @@ bool D3D12RenderTargetCache::Resolve(const memory::Memory& memory, D3D12SharedMe
   bool cleared = false;
   bool clear_depth = resolve_info.IsClearingDepth();
   bool clear_color = resolve_info.IsClearingColor();
+  // M11 l105 (MCLA_GPU_CAT).
+  GpuCatScope gpu_cat_clear_scope(command_processor_, GpuCat::kResolveClear);
   if (clear_depth || clear_color) {
+    ++command_processor_.gpu_cat_counters().resolve_clears;
     switch (GetPath()) {
       case Path::kHostRenderTargets: {
         Transfer::Rectangle clear_rectangle;
@@ -4198,6 +4218,8 @@ void D3D12RenderTargetCache::PerformTransfersAndResolveClears(
       continue;
     }
     const std::vector<Transfer>& depth_transfers = render_target_transfers[i];
+    // M11 l105 (MCLA_GPU_CAT): the host depth store belongs to the depth transfer.
+    GpuCatScope gpu_cat_scope(command_processor_, GpuCat::kTransferDepth);
     for (const Transfer& transfer : depth_transfers) {
       if (transfer.host_depth_source != dest_rt) {
         continue;
@@ -4277,6 +4299,7 @@ void D3D12RenderTargetCache::PerformTransfersAndResolveClears(
         if (render_audit_enabled_) {
           ++render_audit_host_depth_store_;
         }
+        ++command_processor_.gpu_cat_counters().host_depth_stores;
         MarkEdramBufferModified();
       }
     }
@@ -4476,6 +4499,12 @@ void D3D12RenderTargetCache::PerformTransfersAndResolveClears(
         dest_d3d12_rt.resource(), dest_d3d12_rt.SetResourceState(dest_state), dest_state);
 
     if (!current_transfers.empty()) {
+      // M11 l105 (MCLA_GPU_CAT): transfers into this render target.
+      GpuCatScope gpu_cat_scope(command_processor_, dest_rt_key.is_depth ? GpuCat::kTransferDepth
+                                                                         : GpuCat::kTransferColor);
+      (dest_rt_key.is_depth ? command_processor_.gpu_cat_counters().transfers_depth
+                            : command_processor_.gpu_cat_counters().transfers_color) +=
+          current_transfers.size();
       are_current_command_list_render_targets_valid_ = false;
       if (dest_rt_key.is_depth) {
         D3D12_CPU_DESCRIPTOR_HANDLE dsv_handle = dest_d3d12_rt.descriptor_draw().GetHandle();
@@ -4667,6 +4696,19 @@ void D3D12RenderTargetCache::PerformTransfersAndResolveClears(
             kTransferUsedRootParameters[size_t(transfer_root_signature_index)];
         bool is_stencil_bit =
             (transfer_root_parameters_used & kTransferUsedRootParameterStencilMaskConstantBit) != 0;
+        // M11 l105 (MCLA_GPU_CAT): the per-bit stencil passes separately.
+        GpuCatScope gpu_cat_pass_scope(command_processor_,
+                                       is_stencil_bit         ? GpuCat::kTransferStencilBit
+                                       : dest_rt_key.is_depth ? GpuCat::kTransferDepth
+                                                              : GpuCat::kTransferColor);
+        {
+          GpuCatCounters& gpu_cat = command_processor_.gpu_cat_counters();
+          gpu_cat.transfer_draws += is_stencil_bit ? 8 : 1;
+          if (is_stencil_bit) {
+            gpu_cat.stencil_bit_passes += 8;
+            ++gpu_cat.stencil_bit_transfers;
+          }
+        }
 
         // Late barriers in case there was cross-copying that prevented merging
         // of barriers.
@@ -5985,12 +6027,15 @@ bool D3D12RenderTargetCache::DumpRenderTargets(uint32_t dump_base, uint32_t dump
   // M11 l101 (update_epoch): render-target resource states change.
   BumpUpdateEpoch();
   assert_true(GetPath() == Path::kHostRenderTargets);
+  // M11 l105 (MCLA_GPU_CAT).
+  GpuCatScope gpu_cat_scope(command_processor_, GpuCat::kResolveDump);
 
   GetResolveCopyRectanglesToDump(dump_base, dump_row_length_used, dump_rows, dump_pitch,
                                  dump_rectangles_);
   if (dump_rectangles_.empty()) {
     return true;
   }
+  ++command_processor_.gpu_cat_counters().resolve_dumps;
 
   // Clear previously set temporary indices.
   for (const ResolveCopyDumpRectangle& rectangle : dump_rectangles_) {

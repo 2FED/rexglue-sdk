@@ -58,6 +58,14 @@ class DeferredCommandList {
   static uint64_t TotalReplayMicroseconds();
   // M11 l101 (d3d12_rt_update_memo_verify): commands written since creation.
   uint64_t commands_written() const { return commands_written_; }
+  // M11 l105 (d3d12_gpu_category_timing): called before every command is
+  // written (nullptr: off). Commands the hook writes itself do not call it
+  // again.
+  using CommandHook = void (*)(void* context, DeferredCommandList& command_list);
+  void SetCommandHook(CommandHook hook, void* context) {
+    command_hook_ = hook;
+    command_hook_context_ = context;
+  }
   void* WorkerNativeHandle() {
     return worker_.joinable() ? reinterpret_cast<void*>(worker_.native_handle()) : nullptr;
   }
@@ -698,6 +706,10 @@ class DeferredCommandList {
   static constexpr uint32_t kPublishBatchCommands = 32;
   uint32_t unpublished_commands_ = 0;
   uint64_t commands_written_ = 0;
+  // M11 l105: see SetCommandHook.
+  CommandHook command_hook_ = nullptr;
+  void* command_hook_context_ = nullptr;
+  bool command_hook_active_ = false;
   // M10-CPU-F (d3d12_replay_batched_wake): CP-side wake decisions.
   ReplayWakeBatcher wake_batcher_;
   // (block << 32) | elements: everything before this position is complete.

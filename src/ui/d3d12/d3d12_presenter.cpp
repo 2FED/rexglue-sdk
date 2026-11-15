@@ -18,6 +18,7 @@
 
 #include <rex/assert.h>
 #include <rex/cvar.h>
+#include <rex/graphics/util/gpu_category_timing.h>
 #include <rex/logging.h>
 #include <rex/math.h>
 #include <rex/ui/d3d12/d3d12_presenter.h>
@@ -66,6 +67,86 @@ namespace shaders {
 #endif
 #include "ui/shaders/bytecode/d3d12_5_1/guest_output_triangle_strip_rect_vs.h"
 }  // namespace shaders
+
+namespace {
+
+std::string MclaWideToUtf8(const wchar_t* text) {
+  const int size = WideCharToMultiByte(CP_UTF8, 0, text, -1, nullptr, 0, nullptr, nullptr);
+  if (size <= 1) {
+    return {};
+  }
+  std::string out(size_t(size - 1), char(0));
+  WideCharToMultiByte(CP_UTF8, 0, text, -1, out.data(), size, nullptr, nullptr);
+  return out;
+}
+
+// M11 l105: MCLA_OUTPUT v=1 (gpu_category_timing.h): the adapter that owns
+// the monitor the window is on, against the adapter that renders.
+void LogMclaOutput(IDXGIFactory2* factory, ID3D12Device* device, HWND hwnd,
+                   IDXGISwapChain1* swap_chain, uint32_t swap_width, uint32_t swap_height) {
+  rex::graphics::GpuOutputInfo info;
+  info.swap_width = swap_width;
+  info.swap_height = swap_height;
+  const LUID render_luid = device->GetAdapterLuid();
+  auto same_luid = [](const LUID& a, const LUID& b) {
+    return a.LowPart == b.LowPart && a.HighPart == b.HighPart;
+  };
+  const HMONITOR monitor = MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST);
+  Microsoft::WRL::ComPtr<IDXGIFactory1> factory1;
+  if (factory && SUCCEEDED(factory->QueryInterface(IID_PPV_ARGS(&factory1)))) {
+    for (UINT adapter_index = 0; adapter_index < 16; ++adapter_index) {
+      Microsoft::WRL::ComPtr<IDXGIAdapter1> adapter;
+      if (FAILED(factory1->EnumAdapters1(adapter_index, &adapter))) {
+        break;
+      }
+      ++info.adapters;
+      DXGI_ADAPTER_DESC1 adapter_desc = {};
+      if (FAILED(adapter->GetDesc1(&adapter_desc))) {
+        continue;
+      }
+      const bool is_render = same_luid(adapter_desc.AdapterLuid, render_luid);
+      if (is_render) {
+        info.render_adapter = MclaWideToUtf8(adapter_desc.Description);
+        info.render_vendor = adapter_desc.VendorId;
+      }
+      for (UINT output_index = 0; output_index < 16; ++output_index) {
+        Microsoft::WRL::ComPtr<IDXGIOutput> output;
+        if (FAILED(adapter->EnumOutputs(output_index, &output))) {
+          break;
+        }
+        DXGI_OUTPUT_DESC output_desc = {};
+        if (FAILED(output->GetDesc(&output_desc)) || output_desc.Monitor != monitor) {
+          continue;
+        }
+        info.adapter = MclaWideToUtf8(adapter_desc.Description);
+        info.vendor = adapter_desc.VendorId;
+        info.output = MclaWideToUtf8(output_desc.DeviceName);
+        info.same_adapter = is_render ? 1 : 0;
+        info.desktop_width =
+            uint32_t(output_desc.DesktopCoordinates.right - output_desc.DesktopCoordinates.left);
+        info.desktop_height =
+            uint32_t(output_desc.DesktopCoordinates.bottom - output_desc.DesktopCoordinates.top);
+        DEVMODEW mode = {};
+        mode.dmSize = sizeof(mode);
+        if (EnumDisplaySettingsW(output_desc.DeviceName, ENUM_CURRENT_SETTINGS, &mode)) {
+          info.refresh_hz = mode.dmDisplayFrequency;
+        }
+      }
+    }
+  }
+  Microsoft::WRL::ComPtr<IDXGIOutput> containing;
+  if (swap_chain && SUCCEEDED(swap_chain->GetContainingOutput(&containing)) && containing) {
+    Microsoft::WRL::ComPtr<IDXGIAdapter> parent;
+    DXGI_ADAPTER_DESC parent_desc = {};
+    if (SUCCEEDED(containing->GetParent(IID_PPV_ARGS(&parent))) &&
+        SUCCEEDED(parent->GetDesc(&parent_desc))) {
+      info.containing_same = same_luid(parent_desc.AdapterLuid, render_luid) ? 1 : 0;
+    }
+  }
+  REXLOG_INFO("{}", rex::graphics::FormatGpuOutputLine(info));
+}
+
+}  // namespace
 
 D3D12Presenter::~D3D12Presenter() {
   // Await completion of the usage of everything before destroying anything.
@@ -456,6 +537,9 @@ D3D12Presenter::ConnectOrReconnectPaintingToSurfaceFromUIThread(Surface& new_sur
         // support ALLOW_TEARING, and the window implementation provides
         // borderless fullscreen anyway with better state tracking.
         dxgi_factory->MakeWindowAssociation(surface_hwnd, DXGI_MWA_NO_ALT_ENTER);
+        // M11 l105: which adapter owns the output (once per new swap chain).
+        LogMclaOutput(dxgi_factory, provider_.GetDevice(), surface_hwnd, swap_chain_1.Get(),
+                      uint32_t(new_swap_chain_width), uint32_t(new_swap_chain_height));
       } break;
 #endif
       default:

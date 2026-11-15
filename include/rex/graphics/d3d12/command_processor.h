@@ -44,6 +44,7 @@
 #include <rex/graphics/util/draw.h>
 #include <rex/graphics/util/fetch_identity.h>
 #include <rex/graphics/util/cp_l101_levers.h>
+#include <rex/graphics/util/gpu_category_timing.h>
 #include <rex/perf/frame_dip.h>
 #include <rex/graphics/util/livery_diag.h>
 #include <rex/graphics/readback_range.h>
@@ -224,6 +225,16 @@ class D3D12CommandProcessor : public CommandProcessor {
   void SetScissorRect(const D3D12_RECT& scissor_rect);
   void SetStencilReference(uint32_t stencil_ref);
   void SetPrimitiveTopology(D3D12_PRIMITIVE_TOPOLOGY primitive_topology);
+
+  // M11 l105 (MCLA_GPU_CAT, gpu_category_timing.h): the category of the
+  // commands recorded next (use GpuCatScope) and the always-on counters.
+  GpuCat GpuCatPush(GpuCat category) {
+    const GpuCat previous = gpu_cat_recorder_.pending();
+    gpu_cat_recorder_.SetPending(category);
+    return previous;
+  }
+  void GpuCatPop(GpuCat previous) { gpu_cat_recorder_.SetPending(previous); }
+  GpuCatCounters& gpu_cat_counters() { return gpu_cat_counters_; }
 
   // Returns the text to display in the GPU backend name in the window title.
   std::string GetWindowTitleText() const;
@@ -755,6 +766,36 @@ class D3D12CommandProcessor : public CommandProcessor {
   void CollectReadbackGpuTimers();
   void ShutdownReadbackGpuTimers();
   std::string ReadbackCountersReport(const char* kind, const char* reason);
+
+  // M11 l105 d3d12_gpu_category_timing (gpu_category_timing.h): timestamps
+  // at category changes inside the command processor's lists, in their own
+  // ring (GpuCatRecorder::kCapacity), resolved at every submission end; the
+  // always-on counters and the tiling audit.
+  GpuCatRecorder gpu_cat_recorder_;
+  GpuCatCounters gpu_cat_counters_;
+  GpuCatCounters gpu_cat_counters_previous_;
+  GpuCatTimes gpu_cat_times_;
+  GpuCatTimes gpu_cat_times_previous_;
+  GpuSurfaceAudit gpu_surf_audit_;
+  GpuSurfCounters gpu_surf_previous_;
+  GpuSurfKey gpu_surf_last_key_;
+  bool gpu_surf_last_valid_ = false;
+  Microsoft::WRL::ComPtr<ID3D12QueryHeap> gpu_cat_heap_;
+  Microsoft::WRL::ComPtr<ID3D12Resource> gpu_cat_readback_;
+  uint64_t* gpu_cat_mapping_ = nullptr;
+  uint64_t gpu_cat_frequency_ = 0;
+  bool gpu_cat_init_failed_ = false;
+  bool gpu_cat_enabled_ = false;
+  int32_t gpu_cat_config_logged_ = -1;
+  std::deque<GpuCatRecorder::Batch> gpu_cat_pending_;
+  bool GpuCatEnsureHeap();
+  // At every frame open: latches the switch, decides sampling, sets the hook.
+  void GpuCatFrameOpen();
+  // On command_list_ at the end of a submission, after its commands.
+  void GpuCatEndSubmission(bool frame_end);
+  void GpuCatCollect();
+  void GpuCatShutdown();
+  static void GpuCatCommandHook(void* context, DeferredCommandList& command_list);
 
   Microsoft::WRL::ComPtr<ID3D12QueryHeap> performance_timestamp_query_heap_;
   Microsoft::WRL::ComPtr<ID3D12Resource> performance_timestamp_readback_;
@@ -1393,6 +1434,21 @@ class D3D12CommandProcessor : public CommandProcessor {
 
   // Temporary storage for memexport stream constants used in the draw.
   std::vector<draw_util::MemExportRange> memexport_ranges_;
+};
+
+// M11 l105 (MCLA_GPU_CAT): the GPU time category of the commands recorded
+// while the scope lives; the previous category is restored at its end.
+class GpuCatScope {
+ public:
+  GpuCatScope(D3D12CommandProcessor& command_processor, GpuCat category)
+      : command_processor_(command_processor), previous_(command_processor.GpuCatPush(category)) {}
+  ~GpuCatScope() { command_processor_.GpuCatPop(previous_); }
+  GpuCatScope(const GpuCatScope&) = delete;
+  GpuCatScope& operator=(const GpuCatScope&) = delete;
+
+ private:
+  D3D12CommandProcessor& command_processor_;
+  GpuCat previous_;
 };
 
 }  // namespace rex::graphics::d3d12

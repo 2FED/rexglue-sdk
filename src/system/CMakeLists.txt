@@ -99,6 +99,10 @@ if(REXGLUE_USE_D3D12)
     target_link_libraries(rexruntime PUBLIC dxgi dxguid dxc-headers)
     target_compile_definitions(rexruntime PUBLIC REX_HAS_D3D12=1)
 endif()
+# M11 l105: see src/ui/CMakeLists.txt (the Presenter layout of every consumer).
+if(REXGLUE_ENABLE_FFX_PRESENTER_SHADERS AND NOT REXGLUE_FIDELITYFX_SOURCE_DIR)
+    target_compile_definitions(rexruntime PUBLIC REX_HAS_FIDELITYFX_SDK=1)
+endif()
 if(REXGLUE_USE_VULKAN)
     target_link_libraries(rexruntime PUBLIC
         volk::volk

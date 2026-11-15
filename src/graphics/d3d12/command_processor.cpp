@@ -413,6 +413,32 @@ REXCVAR_DEFINE_BOOL(d3d12_readback_gpu_timing, true, "GPU/D3D12",
                     "summed into gpu_readback_ms of the MCLA_READBACK v=1 lines")
     .lifecycle(rex::cvar::Lifecycle::kHotReload);
 
+REXCVAR_DEFINE_BOOL(d3d12_gpu_category_timing, false, "GPU/D3D12",
+                    "M11 l105: GPU timestamp queries at every change of the command category "
+                    "inside the command processor's lists (draws by MSAA, resolve dump / copy / "
+                    "clear, render-target transfers, texture loads, shared-memory uploads, "
+                    "read-back copies, guest output), summed per MCLA_PERF_SPLIT window into "
+                    "MCLA_GPU_CAT v=1 lines. Measurement only: the queries can perturb the "
+                    "driver. The counters of the line are always on")
+    .lifecycle(rex::cvar::Lifecycle::kHotReload);
+
+REXCVAR_DEFINE_INT32(d3d12_gpu_category_timing_every, 1, "GPU/D3D12",
+                     "M11 l105: measure at least every Nth frame with d3d12_gpu_category_timing "
+                     "(the interval doubles by itself, up to 64, when a frame needs more "
+                     "timestamps than the per-frame budget)")
+    .range(1, 64)
+    .lifecycle(rex::cvar::Lifecycle::kHotReload);
+
+// M11 l105: the D3D12_RESOURCE_STATES bits of the barrier classification.
+static_assert(rex::graphics::kGpuStateRenderTarget == uint32_t(D3D12_RESOURCE_STATE_RENDER_TARGET));
+static_assert(rex::graphics::kGpuStateDepthWrite == uint32_t(D3D12_RESOURCE_STATE_DEPTH_WRITE));
+static_assert(rex::graphics::kGpuStateDepthRead == uint32_t(D3D12_RESOURCE_STATE_DEPTH_READ));
+static_assert(rex::graphics::kGpuStateNonPixelShaderResource ==
+              uint32_t(D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE));
+static_assert(rex::graphics::kGpuStatePixelShaderResource ==
+              uint32_t(D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE));
+static_assert(rex::graphics::kGpuStateCopyDest == uint32_t(D3D12_RESOURCE_STATE_COPY_DEST));
+
 REXCVAR_DEFINE_INT32(d3d12_cp_freeze_watchdog_ms, 1000, "GPU/D3D12",
                      "KI-069: log one MCLA_CP_FREEZE line per episode when the command "
                      "processor completes no frame for longer than this many ms (0 = off)")
@@ -658,6 +684,22 @@ void D3D12CommandProcessor::PushUAVBarrier(ID3D12Resource* resource) {
 void D3D12CommandProcessor::SubmitBarriers() {
   UINT barrier_count = UINT(barriers_.size());
   if (barrier_count != 0) {
+    // M11 l105 (MCLA_GPU_CAT): ResourceBarrier calls and entries by class.
+    ID3D12Resource* shared_memory_buffer = shared_memory_ ? shared_memory_->GetBuffer() : nullptr;
+    bool any_shared_memory = false;
+    bool any_render_target = false;
+    for (const D3D12_RESOURCE_BARRIER& barrier : barriers_) {
+      const bool transition = barrier.Type == D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
+      const GpuBarrierClass barrier_class = ClassifyGpuBarrier(
+          transition, transition && barrier.Transition.pResource == shared_memory_buffer,
+          transition ? uint32_t(barrier.Transition.StateBefore) : 0,
+          transition ? uint32_t(barrier.Transition.StateAfter) : 0);
+      ++gpu_cat_counters_.barrier_entries[size_t(barrier_class)];
+      any_shared_memory |= barrier_class == GpuBarrierClass::kSharedMemoryCopyDest;
+      any_render_target |= barrier_class == GpuBarrierClass::kRenderTargetShaderResource;
+    }
+    ++gpu_cat_counters_
+          .barrier_calls[size_t(GpuBarrierCallClass(any_shared_memory, any_render_target))];
     deferred_command_list_.D3DResourceBarrier(barrier_count, barriers_.data());
     barriers_.clear();
   }
@@ -1169,6 +1211,7 @@ void D3D12CommandProcessor::SetExternalPipeline(ID3D12PipelineState* pipeline) {
   if (current_external_pipeline_ != pipeline) {
     current_external_pipeline_ = pipeline;
     current_guest_pipeline_ = nullptr;
+    ++gpu_cat_counters_.pso_external;
     deferred_command_list_.D3DSetPipelineState(pipeline);
   }
 }
@@ -2120,6 +2163,7 @@ void D3D12CommandProcessor::ShutdownContext() {
   }
   ShutdownPerformanceTelemetry();
   ShutdownReadbackGpuTimers();
+  GpuCatShutdown();
   InvalidateAllVertexBufferResidency();
   ShutdownOcclusionQueryResources();
 
@@ -2873,6 +2917,10 @@ void D3D12CommandProcessor::IssueSwap(uint32_t frontbuffer_ptr, uint32_t frontbu
     REXGPU_ERROR("IssueSwap: BeginSubmission failed");
     return;
   }
+  // M11 l105 (MCLA_GPU_CAT): the guest-output refresh, and the front buffer
+  // size of the tiling audit.
+  GpuCatScope gpu_cat_scope(*this, GpuCat::kGuestOutput);
+  gpu_surf_audit_.OnSwap(frontbuffer_width, frontbuffer_height);
 
   // Obtain the actual swap source texture size (resolution-scaled if it's a
   // resolve destination, or not otherwise).
@@ -4642,6 +4690,29 @@ void D3D12CommandProcessor::PerfSplitEmit(const std::string& reason) {
                                        rt_memo_options_));
     rt_memo_previous_ = rt_memo_counters_;
   }
+  {
+    // M11 l105: GPU time by category, the per-pixel counters and the tiling
+    // audit of the same window.
+    GpuCatLineOptions options;
+    options.enabled = gpu_cat_enabled_;
+    options.every = gpu_cat_recorder_.every();
+    options.frequency = gpu_cat_frequency_;
+    options.frames = current.counters.frames >= perf_split_previous_.counters.frames
+                         ? current.counters.frames - perf_split_previous_.counters.frames
+                         : 0;
+    options.gpu_busy_us = current.gpu_busy_us >= perf_split_previous_.gpu_busy_us
+                              ? current.gpu_busy_us - perf_split_previous_.gpu_busy_us
+                              : 0;
+    REXGPU_INFO("{}", FormatGpuCatLine(reason, window.seq, gpu_cat_times_previous_, gpu_cat_times_,
+                                       gpu_cat_counters_previous_, gpu_cat_counters_, options));
+    gpu_cat_times_previous_ = gpu_cat_times_;
+    gpu_cat_counters_previous_ = gpu_cat_counters_;
+    REXGPU_INFO(
+        "{}", FormatGpuSurfLine(reason, window.seq, gpu_surf_previous_, gpu_surf_audit_.counters(),
+                                gpu_surf_audit_.last_keys(), gpu_surf_audit_.last_key_count()));
+    gpu_surf_previous_ = gpu_surf_audit_.counters();
+    gpu_surf_audit_.ResetWindowMaxima();
+  }
   rex::perf::PublishPerfSplitSnapshot(window);
   perf_split_previous_ = current;
 }
@@ -5234,6 +5305,22 @@ bool D3D12CommandProcessor::IssueDraw(xenos::PrimitiveType primitive_type, uint3
   }
   ++readback_sync_submission_draws_;
   perf_chain.Mark(rex::perf::PerfPhase::kSetup);
+  // M11 l105 (MCLA_GPU_CAT): the draw's commands by render-target MSAA, and
+  // the tiling audit (only configuration changes are reported).
+  const reg::RB_SURFACE_INFO gpu_cat_surface_info = regs.Get<reg::RB_SURFACE_INFO>();
+  const uint32_t gpu_cat_msaa = std::min(uint32_t(gpu_cat_surface_info.msaa_samples), uint32_t(2));
+  GpuCatScope gpu_cat_scope(*this, GpuCatForDrawMsaa(gpu_cat_msaa));
+  {
+    const GpuSurfKey gpu_surf_key = MakeGpuSurfKey(gpu_cat_surface_info.surface_pitch, gpu_cat_msaa,
+                                                   regs.Get<reg::RB_COLOR_INFO>().value & 0xFFF,
+                                                   regs.Get<reg::RB_DEPTH_INFO>().value & 0xFFF,
+                                                   regs[XE_GPU_REG_PA_SC_WINDOW_OFFSET]);
+    if (!gpu_surf_last_valid_ || !(gpu_surf_key == gpu_surf_last_key_)) {
+      gpu_surf_last_key_ = gpu_surf_key;
+      gpu_surf_last_valid_ = true;
+      gpu_surf_audit_.OnKeyChange(gpu_surf_key);
+    }
+  }
 
   // Process primitives.
   PrimitiveProcessor::ProcessingResult primitive_processing_result;
@@ -5360,6 +5447,7 @@ bool D3D12CommandProcessor::IssueDraw(xenos::PrimitiveType primitive_type, uint3
   // Bind the pipeline after configuring it and doing everything that may bind
   // other pipelines.
   if (current_guest_pipeline_ != pipeline_handle) {
+    ++gpu_cat_counters_.pso_guest;
     deferred_command_list_.SetPipelineStateHandle(reinterpret_cast<void*>(pipeline_handle));
     current_guest_pipeline_ = pipeline_handle;
     current_external_pipeline_ = nullptr;
@@ -5708,6 +5796,16 @@ bool D3D12CommandProcessor::IssueDraw(xenos::PrimitiveType primitive_type, uint3
     }
   }
 
+  // M11 l105 (MCLA_GPU_CAT): draws by MSAA, the scissor x samples proxy and
+  // the rectangle-list draws of the tiling audit.
+  ++gpu_cat_counters_.draws_msaa[gpu_cat_msaa];
+  gpu_cat_counters_.scissor_samples += (uint64_t(scissor.extent[0]) * scissor.extent[1])
+                                       << gpu_cat_msaa;
+  if (primitive_type == xenos::PrimitiveType::kRectangleList) {
+    gpu_surf_audit_.OnRectDraw(scissor.extent[0] >=
+                               gpu_cat_surface_info.surface_pitch * draw_resolution_scale_x);
+  }
+
   if (render_audit_enabled_) {
     ++render_audit_draw_issued_;
     bool draw_indexed = primitive_processing_result.index_buffer_type !=
@@ -5838,6 +5936,8 @@ bool D3D12CommandProcessor::IssueDraw_MemexportReadbackFullPath(uint32_t total_s
   if (!total_size || memexport_ranges_.empty()) {
     return true;
   }
+  // M11 l105 (MCLA_GPU_CAT).
+  GpuCatScope gpu_cat_scope(*this, GpuCat::kReadbackCopy);
 
   ID3D12Resource* readback_buffer = RequestReadbackBuffer(total_size);
   if (!readback_buffer) {
@@ -5883,6 +5983,8 @@ bool D3D12CommandProcessor::IssueDraw_MemexportReadbackFastPath(uint32_t total_s
   if (!total_size || memexport_ranges_.empty()) {
     return true;
   }
+  // M11 l105 (MCLA_GPU_CAT).
+  GpuCatScope gpu_cat_scope(*this, GpuCat::kReadbackCopy);
 
   const uint64_t readback_key =
       MakeMemexportReadbackKey(memexport_ranges_.front().base_address_dwords, total_size);
@@ -6017,6 +6119,9 @@ bool D3D12CommandProcessor::IssueCopy() {
   if (!BeginSubmission(true)) {
     return false;
   }
+  // M11 l105 (MCLA_GPU_CAT): the resolve (its dump and clear have their own
+  // categories, read-back copies too).
+  GpuCatScope gpu_cat_scope(*this, GpuCat::kResolveCopy);
   ReadbackResolveMode readback_mode = GetReadbackResolveMode(REXCVAR_GET(d3d12_readback_resolve));
   if (readback_mode == ReadbackResolveMode::kDisabled) {
     uint32_t written_address, written_length;
@@ -6436,6 +6541,8 @@ bool D3D12CommandProcessor::IssueCopy_ReadbackResolvePath() {
     // M10-002: the checks and allocations above are kept for an elided
     // resolve (its exits are identical); only the recording is skipped.
     if (plan.record_gpu) {
+      // M11 l105 (MCLA_GPU_CAT).
+      GpuCatScope gpu_cat_scope(*this, GpuCat::kReadbackCopy);
       uint32_t timer_pair = BeginReadbackGpuTimer();
 
       const ui::d3d12::D3D12Provider& provider = GetD3D12Provider();
@@ -6489,6 +6596,8 @@ bool D3D12CommandProcessor::IssueCopy_ReadbackResolvePath() {
       EndReadbackGpuTimer(timer_pair);
     }
   } else if (plan.record_gpu) {
+    // M11 l105 (MCLA_GPU_CAT).
+    GpuCatScope gpu_cat_scope(*this, GpuCat::kReadbackCopy);
     uint32_t timer_pair = BeginReadbackGpuTimer();
     shared_memory_->UseAsCopySource();
     SubmitBarriers();
@@ -6794,6 +6903,9 @@ void D3D12CommandProcessor::CheckSubmissionFence(uint64_t await_submission) {
   if (readback_timestamp_mapping_) {
     CollectReadbackGpuTimers();
   }
+  if (gpu_cat_mapping_) {
+    GpuCatCollect();
+  }
 
   // Reclaim command allocators.
   while (command_allocator_submitted_first_) {
@@ -7040,6 +7152,8 @@ bool D3D12CommandProcessor::BeginSubmission(bool is_guest_command) {
   if (is_opening_frame) {
     // l95: low-latency render submit start (a no-op while off).
     rex::ui::low_latency::OnRenderSubmitStart();
+    // M11 l105 (MCLA_GPU_CAT): sampling of this frame.
+    GpuCatFrameOpen();
     const uint32_t performance_slot = uint32_t(frame_current_ % kQueueFrames);
     ConsumePerformanceTimestamp(performance_slot);
     if (performance_timestamp_query_heap_ && rex::perf::IsFrameAuditEnabled()) {
@@ -7065,6 +7179,8 @@ bool D3D12CommandProcessor::BeginSubmission(bool is_guest_command) {
     submission_open_ = true;
     submission_begin_us_ = LiveryDiag2NowUs();
     readback_sync_submission_draws_ = 0;
+    // M11 l105 (MCLA_GPU_CAT).
+    gpu_cat_recorder_.BeginSubmission();
     if (read_watch_was_enabled_) {
       // l92: the read watch ages count from this clock.
       memory_->ReadWatchSetClock(frame_current_, submission_current_);
@@ -7267,6 +7383,8 @@ bool D3D12CommandProcessor::EndSubmission(bool is_swap) {
       WriteSubmissionStartTimestamp();
       deferred_command_list_.Execute(command_list_, command_list_1_);
     }
+    // M11 l105 (MCLA_GPU_CAT): the closing timestamp and the resolve.
+    GpuCatEndSubmission(is_closing_frame);
     ResolveReadbackGpuTimers();
     WriteSubmissionEndTimestamp();
     if (is_closing_frame && performance_timestamp_query_heap_ &&
@@ -7312,6 +7430,9 @@ bool D3D12CommandProcessor::EndSubmission(bool is_swap) {
   }
 
   if (is_closing_frame) {
+    // M11 l105 (MCLA_GPU_SURF): the frame's tiling audit.
+    gpu_surf_audit_.EndFrame();
+    gpu_surf_last_valid_ = false;
     if (async_pipeline_wait_always_.enabled()) {
       ObserveAlwaysPipelineWait();
     }
@@ -7770,6 +7891,125 @@ void D3D12CommandProcessor::CollectReadbackGpuTimers() {
     }
     readback_timestamp_in_flight_ -= std::min(readback_timestamp_in_flight_, batch.count);
   }
+}
+
+// ---------------------------------------------------------------------------
+// M11 l105 d3d12_gpu_category_timing (MCLA_GPU_CAT, gpu_category_timing.h)
+// ---------------------------------------------------------------------------
+
+bool D3D12CommandProcessor::GpuCatEnsureHeap() {
+  if (gpu_cat_heap_) {
+    return true;
+  }
+  if (gpu_cat_init_failed_) {
+    return false;
+  }
+  gpu_cat_init_failed_ = true;
+  ID3D12Device* device = GetD3D12Provider().GetDevice();
+  ID3D12CommandQueue* queue = GetD3D12Provider().GetDirectQueue();
+  if (FAILED(queue->GetTimestampFrequency(&gpu_cat_frequency_)) || !gpu_cat_frequency_) {
+    gpu_cat_frequency_ = 0;
+    return false;
+  }
+  const uint32_t capacity = gpu_cat_recorder_.capacity();
+  D3D12_QUERY_HEAP_DESC query_desc = {};
+  query_desc.Type = D3D12_QUERY_HEAP_TYPE_TIMESTAMP;
+  query_desc.Count = capacity;
+  Microsoft::WRL::ComPtr<ID3D12QueryHeap> heap;
+  if (FAILED(device->CreateQueryHeap(&query_desc, IID_PPV_ARGS(&heap)))) {
+    return false;
+  }
+  D3D12_RESOURCE_DESC buffer_desc;
+  ui::d3d12::util::FillBufferResourceDesc(buffer_desc, sizeof(uint64_t) * capacity,
+                                          D3D12_RESOURCE_FLAG_NONE);
+  Microsoft::WRL::ComPtr<ID3D12Resource> readback;
+  if (FAILED(device->CreateCommittedResource(&ui::d3d12::util::kHeapPropertiesReadback,
+                                             GetD3D12Provider().GetHeapFlagCreateNotZeroed(),
+                                             &buffer_desc, D3D12_RESOURCE_STATE_COPY_DEST, nullptr,
+                                             IID_PPV_ARGS(&readback)))) {
+    return false;
+  }
+  D3D12_RANGE read_range = {0, sizeof(uint64_t) * capacity};
+  void* mapping = nullptr;
+  if (FAILED(readback->Map(0, &read_range, &mapping))) {
+    return false;
+  }
+  gpu_cat_heap_ = heap;
+  gpu_cat_readback_ = readback;
+  gpu_cat_mapping_ = reinterpret_cast<uint64_t*>(mapping);
+  gpu_cat_init_failed_ = false;
+  return true;
+}
+
+void D3D12CommandProcessor::GpuCatFrameOpen() {
+  const bool enabled = REXCVAR_GET(d3d12_gpu_category_timing) && GpuCatEnsureHeap();
+  const uint32_t min_every = uint32_t(std::max(1, REXCVAR_GET(d3d12_gpu_category_timing_every)));
+  if (int32_t(enabled) != gpu_cat_config_logged_) {
+    gpu_cat_config_logged_ = int32_t(enabled);
+    REXGPU_INFO("{}", FormatGpuCatConfigLine(enabled, min_every, gpu_cat_recorder_.capacity(),
+                                             gpu_cat_recorder_.frame_budget(), gpu_cat_frequency_,
+                                             frame_current_));
+  }
+  gpu_cat_enabled_ = enabled;
+  if (gpu_cat_recorder_.frame_sampled() && !submission_open_) {
+    // A measured frame that ended without a submission to close (no
+    // timestamp is open): end it now, so it is accounted for.
+    gpu_cat_pending_.push_back(gpu_cat_recorder_.EndSubmission(true, submission_current_));
+  }
+  const bool sampled = gpu_cat_recorder_.BeginFrame(enabled, min_every);
+  deferred_command_list_.SetCommandHook(sampled ? &GpuCatCommandHook : nullptr,
+                                        sampled ? this : nullptr);
+}
+
+void D3D12CommandProcessor::GpuCatCommandHook(void* context, DeferredCommandList& command_list) {
+  auto& command_processor = *static_cast<D3D12CommandProcessor*>(context);
+  const uint32_t slot = command_processor.gpu_cat_recorder_.OnCommand();
+  if (slot != GpuCatRecorder::kNoSlot) {
+    command_list.D3DEndQuery(command_processor.gpu_cat_heap_.Get(), D3D12_QUERY_TYPE_TIMESTAMP,
+                             slot);
+  }
+}
+
+void D3D12CommandProcessor::GpuCatEndSubmission(bool frame_end) {
+  const bool sampled = gpu_cat_recorder_.frame_sampled();
+  const GpuCatRecorder::Batch batch =
+      gpu_cat_recorder_.EndSubmission(frame_end, submission_current_);
+  if (batch.count && gpu_cat_heap_) {
+    command_list_->EndQuery(gpu_cat_heap_.Get(), D3D12_QUERY_TYPE_TIMESTAMP, batch.closing);
+    for (const auto& range : gpu_cat_recorder_.Ranges(batch)) {
+      if (range.second) {
+        command_list_->ResolveQueryData(gpu_cat_heap_.Get(), D3D12_QUERY_TYPE_TIMESTAMP,
+                                        range.first, range.second, gpu_cat_readback_.Get(),
+                                        uint64_t(range.first) * sizeof(uint64_t));
+      }
+    }
+  }
+  if (batch.count || (frame_end && sampled)) {
+    gpu_cat_pending_.push_back(batch);
+  }
+  if (frame_end) {
+    deferred_command_list_.SetCommandHook(nullptr, nullptr);
+  }
+}
+
+void D3D12CommandProcessor::GpuCatCollect() {
+  while (!gpu_cat_pending_.empty() &&
+         gpu_cat_pending_.front().submission <= submission_completed_) {
+    const GpuCatRecorder::Batch batch = gpu_cat_pending_.front();
+    gpu_cat_pending_.pop_front();
+    gpu_cat_recorder_.Collect(batch, gpu_cat_mapping_, gpu_cat_times_);
+  }
+}
+
+void D3D12CommandProcessor::GpuCatShutdown() {
+  deferred_command_list_.SetCommandHook(nullptr, nullptr);
+  if (gpu_cat_readback_ && gpu_cat_mapping_) {
+    gpu_cat_readback_->Unmap(0, nullptr);
+  }
+  gpu_cat_mapping_ = nullptr;
+  gpu_cat_readback_.Reset();
+  gpu_cat_heap_.Reset();
+  gpu_cat_pending_.clear();
 }
 
 void D3D12CommandProcessor::ShutdownReadbackGpuTimers() {

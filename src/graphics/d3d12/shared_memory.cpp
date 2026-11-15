@@ -378,6 +378,8 @@ bool D3D12SharedMemory::UploadRanges(
   if (upload_page_ranges.empty()) {
     return true;
   }
+  // M11 l105 (MCLA_GPU_CAT).
+  GpuCatScope gpu_cat_scope(command_processor_, GpuCat::kSharedMemoryUpload);
   CommitUAVWritesAndTransitionBuffer(D3D12_RESOURCE_STATE_COPY_DEST);
   command_processor_.SubmitBarriers();
   auto& command_list = command_processor_.GetDeferredCommandList();

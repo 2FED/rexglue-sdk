@@ -177,6 +177,12 @@ void DeferredCommandList::Publish(bool force_wake) {
 }
 
 void* DeferredCommandList::WriteCommand(Command command, size_t arguments_size_bytes) {
+  // M11 l105 (d3d12_gpu_category_timing): may write a timestamp query first.
+  if (command_hook_ && !command_hook_active_) [[unlikely]] {
+    command_hook_active_ = true;
+    command_hook_(command_hook_context_, *this);
+    command_hook_active_ = false;
+  }
   ++commands_written_;
   size_t arguments_size_elements =
       (arguments_size_bytes + sizeof(uintmax_t) - 1) / sizeof(uintmax_t);

@@ -12,6 +12,7 @@
 #include <cstdlib>
 
 #include <rex/cvar.h>
+#include <rex/graphics/util/gpu_category_timing.h>
 #include <rex/logging.h>
 #include <rex/math.h>
 #include <rex/ui/d3d12/d3d12_immediate_drawer.h>
@@ -464,6 +465,66 @@ bool D3D12Provider::Initialize() {
       uint32_t(programmable_sample_positions_tier_),
       rasterizer_ordered_views_supported_ ? "yes" : "no", uint32_t(resource_binding_tier_),
       uint32_t(tiled_resources_tier_), unaligned_block_textures_supported_ ? "yes" : "no");
+
+  {
+    // M11 l105: MCLA_GPUCAPS v=1 (gpu_category_timing.h): the capabilities that
+    // decide the per-pixel paths (stencil transfer passes, upload heaps, MSAA).
+    rex::graphics::GpuCapsInfo caps;
+    caps.vendor = adapter_desc.VendorId;
+    caps.dedicated_mb = uint64_t(adapter_desc.DedicatedVideoMemory) >> 20;
+    caps.shared_mb = uint64_t(adapter_desc.SharedSystemMemory) >> 20;
+    D3D12_FEATURE_DATA_D3D12_OPTIONS16 options16 = {};
+    if (SUCCEEDED(device->CheckFeatureSupport(D3D12_FEATURE_D3D12_OPTIONS16, &options16,
+                                              sizeof(options16)))) {
+      caps.gpu_upload_heap = options16.GPUUploadHeapSupported ? 1 : 0;
+    }
+    D3D12_FEATURE_DATA_ARCHITECTURE1 architecture = {};
+    architecture.NodeIndex = 0;
+    if (SUCCEEDED(device->CheckFeatureSupport(D3D12_FEATURE_ARCHITECTURE1, &architecture,
+                                              sizeof(architecture)))) {
+      caps.uma = architecture.UMA ? 1 : 0;
+      caps.cache_coherent_uma = architecture.CacheCoherentUMA ? 1 : 0;
+    }
+    caps.ps_stencil_ref = ps_specified_stencil_reference_supported_ ? 1 : 0;
+    caps.rov = rasterizer_ordered_views_supported_ ? 1 : 0;
+    caps.sample_positions_tier = int32_t(programmable_sample_positions_tier_);
+    // The host render-target formats (render_target_cache.cpp
+    // GetColorResourceDXGIFormat / GetDepthDSVDXGIFormat), typed for the query.
+    static const struct {
+      DXGI_FORMAT format;
+      const char* name;
+    } kMsaaFormats[] = {
+        {DXGI_FORMAT_R8G8B8A8_UNORM, "rgba8"},
+        {DXGI_FORMAT_R16G16B16A16_UNORM, "rgba16_unorm"},
+        {DXGI_FORMAT_R10G10B10A2_UNORM, "rgb10a2"},
+        {DXGI_FORMAT_R16G16B16A16_FLOAT, "rgba16f"},
+        {DXGI_FORMAT_R16G16_UINT, "rg16"},
+        {DXGI_FORMAT_R32_FLOAT, "r32f"},
+        {DXGI_FORMAT_R32G32_FLOAT, "rg32f"},
+        {DXGI_FORMAT_D24_UNORM_S8_UINT, "d24s8"},
+        {DXGI_FORMAT_D32_FLOAT_S8X24_UINT, "d32fs8"},
+    };
+    for (const auto& entry : kMsaaFormats) {
+      if (caps.msaa_count >= caps.msaa.size()) {
+        break;
+      }
+      rex::graphics::GpuCapsMsaa& msaa = caps.msaa[caps.msaa_count++];
+      msaa.format = entry.name;
+      for (uint32_t samples = 2; samples <= 4; samples *= 2) {
+        D3D12_FEATURE_DATA_MULTISAMPLE_QUALITY_LEVELS levels = {};
+        levels.Format = entry.format;
+        levels.SampleCount = samples;
+        levels.Flags = D3D12_MULTISAMPLE_QUALITY_LEVELS_FLAG_NONE;
+        const int32_t value =
+            SUCCEEDED(device->CheckFeatureSupport(D3D12_FEATURE_MULTISAMPLE_QUALITY_LEVELS, &levels,
+                                                  sizeof(levels)))
+                ? int32_t(levels.NumQualityLevels)
+                : -1;
+        (samples == 2 ? msaa.levels_2x : msaa.levels_4x) = value;
+      }
+    }
+    REXGPU_INFO("{}", rex::graphics::FormatGpuCapsLine(caps));
+  }
 
   // Get the graphics analysis interface, will silently fail if PIX is not
   // attached.

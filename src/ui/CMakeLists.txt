@@ -117,6 +117,12 @@ if(REXGLUE_FIDELITYFX_SOURCE_DIR AND EXISTS "${REXGLUE_FIDELITYFX_SOURCE_DIR}/sd
         "${REXGLUE_FIDELITYFX_SOURCE_DIR}/ffx-api/include"
     )
     target_compile_definitions(rexui PRIVATE REX_HAS_FIDELITYFX_SDK=1)
+elseif(REXGLUE_ENABLE_FFX_PRESENTER_SHADERS)
+    # M11 l105: only the committed CAS / FSR1 bytecode and the presenter's own
+    # constants (no ffx_api: REX_HAS_FIDELITYFX_RUNTIME stays undefined). PUBLIC,
+    # and on rexruntime too (src/system/CMakeLists.txt), because the define
+    # changes the layout of rex::ui::Presenter in the installed headers.
+    target_compile_definitions(rexui PUBLIC REX_HAS_FIDELITYFX_SDK=1)
 endif()
 
 set(REXUI_HAS_FIDELITYFX_RUNTIME OFF)
