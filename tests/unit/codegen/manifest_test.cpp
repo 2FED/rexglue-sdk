@@ -12,20 +12,46 @@
 #include <catch2/catch_test_macros.hpp>
 #include <rex/codegen/manifest.h>
 
+#include <atomic>
+#include <cstdint>
 #include <filesystem>
 #include <fstream>
+#include <random>
+#include <string>
+#include <system_error>
 
 namespace fs = std::filesystem;
 
 namespace {
 
+// Each test case gets its own new directory under the temp folder (parallel
+// ctest runs every case in its own process, so a shared fixed name raced:
+// one case's cleanup removed another's files). The directory is reserved with
+// create_directory, which fails when the name exists, so the destructor only
+// ever removes a directory this instance created and filled itself.
 struct TempDir {
   fs::path path;
-  TempDir() : path(fs::temp_directory_path() / "manifest_test") {
-    fs::remove_all(path);
-    fs::create_directories(path);
+  TempDir() {
+    static std::atomic<uint64_t> sequence{0};
+    std::random_device random;
+    const auto parent = fs::temp_directory_path();
+    for (uint32_t attempt = 0; attempt < 128; ++attempt) {
+      const auto candidate = parent / ("manifest_test-" + std::to_string(random()) + "-" +
+                                       std::to_string(random()) + "-" + std::to_string(++sequence));
+      std::error_code error;
+      if (fs::create_directory(candidate, error) && !error) {
+        path = candidate;
+        return;
+      }
+    }
+    FAIL("Could not reserve a unique manifest_test directory");
   }
-  ~TempDir() { fs::remove_all(path); }
+  ~TempDir() {
+    if (!path.empty()) {
+      std::error_code error;
+      fs::remove_all(path, error);
+    }
+  }
   void writeFile(const std::string& name, const std::string& content) const {
     std::ofstream f(path / name);
     f << content;
