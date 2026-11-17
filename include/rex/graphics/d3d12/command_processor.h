@@ -59,6 +59,7 @@
 #include <rex/perf/frame_hitch.h>
 #include <rex/graphics/util/submission_stats.h>
 #include <rex/graphics/util/transfer_elision.h>
+#include <rex/graphics/util/transfer_diagnostics.h>
 #include <rex/graphics/pipeline/shader/interpreter.h>
 #include <rex/graphics/xenos.h>
 #include <rex/memory/read_watch.h>
@@ -101,8 +102,15 @@ class D3D12CommandProcessor : public CommandProcessor {
   // M11 l108 (d3d12_transfer_elide_full_overwrite, transfer_elision.h): the
   // full-overwrite proof of the guest draw being issued; called by the
   // render-target cache from Update when the draw needs transfers.
+  // M11 l109: diag (MCLA_XFER_REFUSE) and state_out receive the details.
   ElideDescriptor ProveFullOverwriteForCurrentDraw(reg::RB_DEPTHCONTROL normalized_depth_control,
-                                                   uint32_t normalized_color_mask);
+                                                   uint32_t normalized_color_mask,
+                                                   ElideDiag* diag = nullptr,
+                                                   ElideDrawState* state_out = nullptr);
+  // M11 l109 (MCLA_XFER_TRIG, MCLA_XFER_LAZY, transfer_diagnostics.h): the
+  // class of the guest draw being issued.
+  XferDrawClass DescribeCurrentDrawForXfer(reg::RB_DEPTHCONTROL normalized_depth_control,
+                                           uint32_t normalized_color_mask) const;
 
   DeferredCommandList& GetDeferredCommandList() {
     assert_true(submission_open_);

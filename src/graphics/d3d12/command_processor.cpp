@@ -4741,6 +4741,11 @@ void D3D12CommandProcessor::PerfSplitEmit(const std::string& reason) {
       if (!elide_line.empty()) {
         REXGPU_INFO("{}", elide_line);
       }
+      // M11 l109: MCLA_XFER_REFUSE, MCLA_XFER_TRIG, MCLA_XFER_LAZY while on.
+      for (const std::string& line : render_target_cache_->TakeXferDiagnosticLines(
+               reason, window.seq, options.frames, xfer_color_ms, xfer_depth_ms)) {
+        REXGPU_INFO("{}", line);
+      }
     }
   }
   rex::perf::PublishPerfSplitSnapshot(window);
@@ -5299,7 +5304,8 @@ class ElidePositionExportSink : public ShaderInterpreter::ExportSink {
 }  // namespace
 
 ElideDescriptor D3D12CommandProcessor::ProveFullOverwriteForCurrentDraw(
-    reg::RB_DEPTHCONTROL normalized_depth_control, uint32_t normalized_color_mask) {
+    reg::RB_DEPTHCONTROL normalized_depth_control, uint32_t normalized_color_mask, ElideDiag* diag,
+    ElideDrawState* state_out) {
   // M11 l108: gathers the state of transfer_elision.h ProveFullOverwrite;
   // the vertex shader runs on the CPU only when the rest can still pass.
   const RegisterFile& regs = *register_file_;
@@ -5307,6 +5313,7 @@ ElideDescriptor D3D12CommandProcessor::ProveFullOverwriteForCurrentDraw(
   const auto vgt_draw_initiator = regs.Get<reg::VGT_DRAW_INITIATOR>();
   s.rectangle_list = elide_draw_.primitive_type == xenos::PrimitiveType::kRectangleList &&
                      elide_draw_.vertex_shader != nullptr;
+  s.primitive_type_raw = uint32_t(elide_draw_.primitive_type);
   s.auto_index =
       !elide_draw_.indexed && vgt_draw_initiator.source_select == xenos::SourceSelect::kAutoIndex;
   s.vertex_count = elide_draw_.index_count;
@@ -5369,6 +5376,10 @@ ElideDescriptor D3D12CommandProcessor::ProveFullOverwriteForCurrentDraw(
   s.stencil_zpass = uint32_t(normalized_depth_control.stencilzpass);
   s.stencil_func_bf = uint32_t(normalized_depth_control.stencilfunc_bf);
   s.stencil_zpass_bf = uint32_t(normalized_depth_control.stencilzpass_bf);
+  s.stencil_fail = uint32_t(normalized_depth_control.stencilfail);
+  s.stencil_zfail = uint32_t(normalized_depth_control.stencilzfail);
+  s.stencil_fail_bf = uint32_t(normalized_depth_control.stencilfail_bf);
+  s.stencil_zfail_bf = uint32_t(normalized_depth_control.stencilzfail_bf);
   s.stencil_write_mask =
       regs.Get<reg::RB_STENCILREFMASK>(XE_GPU_REG_RB_STENCILREFMASK).stencilwritemask;
   s.stencil_write_mask_bf =
@@ -5410,7 +5421,81 @@ ElideDescriptor D3D12CommandProcessor::ProveFullOverwriteForCurrentDraw(
     }
     elide_interpreter_->SetExportSink(nullptr);
   }
-  return ProveFullOverwrite(s);
+  if (diag) {
+    diag->vs_hash = elide_draw_.vertex_shader ? elide_draw_.vertex_shader->ucode_data_hash() : 0;
+  }
+  if (state_out) {
+    *state_out = s;
+  }
+  return ProveFullOverwrite(s, diag);
+}
+
+XferDrawClass D3D12CommandProcessor::DescribeCurrentDrawForXfer(
+    reg::RB_DEPTHCONTROL normalized_depth_control, uint32_t normalized_color_mask) const {
+  // M11 l109: the registers and shaders of the draw being issued (IssueDraw
+  // set elide_draw_ before the render-target update).
+  const RegisterFile& regs = *register_file_;
+  XferDrawClass c;
+  c.valid = true;
+  c.primitive_type = uint32_t(elide_draw_.primitive_type);
+  c.vertex_count = elide_draw_.index_count;
+  c.rectangle_list = elide_draw_.primitive_type == xenos::PrimitiveType::kRectangleList;
+  c.indexed = elide_draw_.indexed;
+  c.z_enable = normalized_depth_control.z_enable != 0;
+  c.z_write = normalized_depth_control.z_write_enable != 0;
+  c.zfunc = uint32_t(normalized_depth_control.zfunc);
+  c.stencil_enable = normalized_depth_control.stencil_enable != 0;
+  c.stencil_backface = normalized_depth_control.backface_enable != 0;
+  const auto ref_front = regs.Get<reg::RB_STENCILREFMASK>(XE_GPU_REG_RB_STENCILREFMASK);
+  const auto ref_back = regs.Get<reg::RB_STENCILREFMASK>(XE_GPU_REG_RB_STENCILREFMASK_BF);
+  c.front.func = uint32_t(normalized_depth_control.stencilfunc);
+  c.front.fail = uint32_t(normalized_depth_control.stencilfail);
+  c.front.zfail = uint32_t(normalized_depth_control.stencilzfail);
+  c.front.zpass = uint32_t(normalized_depth_control.stencilzpass);
+  c.front.read_mask = ref_front.stencilmask;
+  c.front.write_mask = ref_front.stencilwritemask;
+  c.back.func = uint32_t(normalized_depth_control.stencilfunc_bf);
+  c.back.fail = uint32_t(normalized_depth_control.stencilfail_bf);
+  c.back.zfail = uint32_t(normalized_depth_control.stencilzfail_bf);
+  c.back.zpass = uint32_t(normalized_depth_control.stencilzpass_bf);
+  c.back.read_mask = ref_back.stencilmask;
+  c.back.write_mask = ref_back.stencilwritemask;
+  c.color_mask = normalized_color_mask;
+  for (uint32_t i = 0; i < xenos::kMaxColorRenderTargets; ++i) {
+    if (!((normalized_color_mask >> (4 * i)) & 0xF)) {
+      continue;
+    }
+    const auto blend = regs.Get<reg::RB_BLENDCONTROL>(reg::RB_BLENDCONTROL::rt_register_indices[i]);
+    // The destination is read unless both factors on it are ZERO and the
+    // operations are ADD, SUBTRACT or REV_SUBTRACT (MIN / MAX read it).
+    auto reads = [](xenos::BlendFactor dest, xenos::BlendOp op) {
+      return dest != xenos::BlendFactor::kZero ||
+             (op != xenos::BlendOp::kAdd && op != xenos::BlendOp::kSubtract &&
+              op != xenos::BlendOp::kRevSubtract);
+    };
+    if (reads(blend.color_destblend, blend.color_comb_fcn) ||
+        reads(blend.alpha_destblend, blend.alpha_comb_fcn)) {
+      c.blended |= uint32_t(1) << i;
+    }
+  }
+  const auto rb_colorcontrol = regs.Get<reg::RB_COLORCONTROL>();
+  const Shader* pixel_shader = elide_draw_.pixel_shader;
+  c.alpha_test = pixel_shader && rb_colorcontrol.alpha_test_enable &&
+                 rb_colorcontrol.alpha_func != xenos::CompareFunction::kAlways;
+  c.alpha_to_coverage = rb_colorcontrol.alpha_to_mask_enable != 0;
+  c.ps_hash = pixel_shader ? pixel_shader->ucode_data_hash() : 0;
+  c.ps_writes_depth = pixel_shader && pixel_shader->writes_depth();
+  c.ps_kills = pixel_shader && pixel_shader->kills_pixels();
+  draw_util::Scissor scissor;
+  draw_util::GetScissor(regs, scissor);
+  c.scissor.x = scissor.offset[0];
+  c.scissor.y = scissor.offset[1];
+  c.scissor.width = scissor.extent[0];
+  c.scissor.height = scissor.extent[1];
+  const auto surface_info = regs.Get<reg::RB_SURFACE_INFO>();
+  c.surface_pitch = surface_info.surface_pitch;
+  c.msaa_log2 = uint32_t(surface_info.msaa_samples);
+  return c;
 }
 
 bool D3D12CommandProcessor::IssueDraw(xenos::PrimitiveType primitive_type, uint32_t index_count,
@@ -5577,6 +5662,12 @@ bool D3D12CommandProcessor::IssueDraw(xenos::PrimitiveType primitive_type, uint3
       normalized_depth_control, normalized_color_mask,
       uint8_t(regs.Get<reg::RB_STENCILREFMASK>(XE_GPU_REG_RB_STENCILREFMASK).stencilwritemask |
               regs.Get<reg::RB_STENCILREFMASK>(XE_GPU_REG_RB_STENCILREFMASK_BF).stencilwritemask));
+  // M11 l109 (d3d12_transfer_trigger_profile, d3d12_stencil_transfer_lazy_verify):
+  // the next-event tracking of transferred planes sees every draw.
+  if (render_target_cache_->XferTrackActive()) {
+    render_target_cache_->OnDrawXferTrack(
+        DescribeCurrentDrawForXfer(normalized_depth_control, normalized_color_mask));
+  }
   perf_chain.Mark(rex::perf::PerfPhase::kRenderTargets);
 
   // Create the pipeline (for this, need the actually used render target formats

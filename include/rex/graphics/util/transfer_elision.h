@@ -55,6 +55,16 @@
 // - the scissor (guest pixels of the render targets, draw_util::GetScissor)
 //   is not empty and the host viewport contains it (the implicit viewport
 //   scissor of the host).
+// M11 l109: the coverage criterion above (the inner edges within 1/16 host
+// pixel of the scissor) is replaced by the exact sample coverage of
+// ElideCoverAxis: the rasterizer's 1/256 snapping (with the CPU / GPU rounding
+// range), the top-left rule and the standard 1x / 2x / 4x sample positions;
+// the proven region is the guest pixels of the scissor all of whose host
+// samples are covered (the whole scissor, or less: partial), and the verify
+// expects the covered samples of the whole host scissor. A host Z exactly on
+// a clip plane is accepted where the host computes it exactly (see the clip
+// check). ElideDiag reports the details of a refusal (MCLA_XFER_REFUSE,
+// transfer_diagnostics.h).
 // The proven region is then the scissor rectangle, for every plane in the
 // result. The host scissor of the draw is the same rectangle times the draw
 // resolution scale, so a single rectangle covering it writes each of its
@@ -66,6 +76,7 @@
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
+#include <limits>
 #include <string>
 #include <string_view>
 
@@ -140,6 +151,7 @@ struct ElideBlend {
 struct ElideDrawState {
   // Primitive.
   bool rectangle_list = false;
+  uint32_t primitive_type_raw = 0;  // M11 l109 diagnostics: xenos::PrimitiveType
   bool auto_index = false;
   uint32_t vertex_count = 0;
   bool tessellated = false;
@@ -182,6 +194,12 @@ struct ElideDrawState {
   uint32_t stencil_zpass = 0;
   uint32_t stencil_func_bf = kElideCompareAlways;
   uint32_t stencil_zpass_bf = 0;
+  // M11 l109: the other stencil operations (diagnostics: which planes a draw
+  // writes at all).
+  uint32_t stencil_fail = 0;
+  uint32_t stencil_zfail = 0;
+  uint32_t stencil_fail_bf = 0;
+  uint32_t stencil_zfail_bf = 0;
   uint32_t stencil_write_mask = 0;
   uint32_t stencil_write_mask_bf = 0;
   uint32_t color_mask = 0;  // normalized, 4 bits per render target
@@ -199,8 +217,82 @@ struct ElideRect {
 struct ElideDescriptor {
   uint32_t planes = 0;  // kElidePlane* bits; 0 = nothing proven
   ElideRefusal refusal = ElideRefusal::kNone;
+  // M11 l109: the guest pixels of the render targets every host sample of
+  // which the draw writes (the scissor, or less when the rectangle covers only
+  // part of its edge pixels: partial).
   ElideRect rect;
-  uint64_t samples = 0;  // host samples of rect (the verify expectation)
+  // M11 l109 (the verify expectation): the host samples the draw writes inside
+  // the host scissor, under the least (samples) and the most (samples_max)
+  // favourable rasterizer snapping of the edges; equal unless an edge lies
+  // within the CPU / GPU rounding of a 1/256 host pixel half step.
+  uint64_t samples = 0;
+  uint64_t samples_max = 0;
+  bool partial = false;  // rect is smaller than the scissor
+  bool zplane = false;   // proven with a Z exactly on a clip plane (kept by D3D clipping)
+};
+
+// M11 l109 (MCLA_XFER_REFUSE): why a proof failed in more detail, and what
+// the draw writes at all. Filled by ProveFullOverwrite when asked.
+enum class ElideSub : uint8_t {
+  kNone,
+  kFull,           // proven, the whole scissor
+  kPartial,        // proven, the fully covered guest pixels only
+  kRectPrimitive,  // not a rectangle list
+  kRectCount,      // not 3 vertices
+  kRectIndexed,    // indexed (DMA)
+  kRectTessellated,
+  kVsNotInterpretable,  // ShaderInterpreter::CanInterpretShader (texture fetch)
+  kVsNoPosition,
+  kVsKill,
+  kVsW,  // W not finite or not positive
+  kVsWUnequal,
+  kVsNotFinite,
+  kClipUserPlanes,
+  kClipNear,        // host Z below the margin, at or above 0
+  kClipFar,         // host Z above 1 - margin, at or below 1
+  kClipOutside,     // host Z outside [0, 1]: really clipped
+  kCovDegenerate,   // narrower or lower than one host pixel
+  kCovNotCorners,   // a vertex is not on a corner of an axis-aligned rectangle
+  kCovDuplicate,    // two vertices on one corner
+  kCovNoFullPixel,  // no guest pixel of the scissor has every sample covered
+  kCount,
+};
+inline constexpr size_t kElideSubCount = size_t(ElideSub::kCount);
+inline constexpr std::array<std::string_view, kElideSubCount> kElideSubNames = {
+    "none",   "full",  "partial",  "prim",  "count",   "indexed",   "tess",
+    "tfetch", "nopos", "vkill",    "w",     "wdiff",   "nonfinite", "ucp",
+    "znear",  "zfar",  "zoutside", "degen", "corners", "dup",       "nopixel"};
+
+// Planes a draw writes at all (not necessarily in full).
+inline constexpr uint32_t kElideWritesColor = 1;
+inline constexpr uint32_t kElideWritesDepth = 2;
+inline constexpr uint32_t kElideWritesStencil = 4;
+
+struct ElideDiag {
+  ElideSub sub = ElideSub::kNone;
+  uint32_t writes = 0;  // kElideWrites* bits
+  // Coverage (host pixels): the rectangle's inner edges as computed on the
+  // CPU, and the host scissor. valid_edges once the corners were found.
+  bool valid_edges = false;
+  float left = 0.0f;
+  float top = 0.0f;
+  float right = 0.0f;
+  float bottom = 0.0f;
+  int64_t sc_left = 0;
+  int64_t sc_top = 0;
+  int64_t sc_right = 0;
+  int64_t sc_bottom = 0;
+  // The l108 criterion (every inner edge within 1/16 host pixel of the
+  // scissor) on the same edges.
+  bool l108_ok = false;
+  // Host NDC Z of the vertices (clipping on), and whether a Z exactly on a
+  // clip plane would be kept if the W reciprocal (1 / w, rounded by the GPU)
+  // were trusted.
+  bool valid_z = false;
+  float z_min = 0.0f;
+  float z_max = 0.0f;
+  bool zplane_needs_reciprocal = false;
+  uint64_t vs_hash = 0;  // set by the caller
 };
 
 constexpr bool ElideBlendWrites(const ElideBlend& b) {
@@ -243,15 +335,159 @@ inline uint32_t ElideWrittenPlanes(const ElideDrawState& s, ElideRefusal* refusa
   return planes;
 }
 
-inline ElideDescriptor ProveFullOverwrite(const ElideDrawState& s) {
+// M11 l109: what a draw writes at all (diagnostics; not necessarily in full).
+inline uint32_t ElideAnyWrites(const ElideDrawState& s) {
+  uint32_t w = 0;
+  if (s.color_mask & 0xFFFF) {
+    w |= kElideWritesColor;
+  }
+  if (s.z_enable && s.z_write) {
+    w |= kElideWritesDepth;
+  }
+  if (s.stencil_enable) {
+    const bool front =
+        (s.stencil_write_mask & 0xFF) && (s.stencil_fail || s.stencil_zfail || s.stencil_zpass);
+    const bool back = s.stencil_backface && (s.stencil_write_mask_bf & 0xFF) &&
+                      (s.stencil_fail_bf || s.stencil_zfail_bf || s.stencil_zpass_bf);
+    if (front || back) {
+      w |= kElideWritesStencil;
+    }
+  }
+  return w;
+}
+
+// ---------------------------------------------------------------------------
+// M11 l109: exact sample coverage of an axis-aligned screen rectangle.
+//
+// The host draws a rectangle list as two triangles; the D3D rasterizer snaps
+// the vertex positions to 1/256 host pixel and applies the top-left rule, so
+// with the rectangle's snapped edges L, R (x) and T, B (y, down) a sample at
+// (x, y) is covered exactly when L <= x < R and T <= y < B (the left and the
+// top edges are inclusive, the right and the bottom edges exclusive; the
+// shared diagonal covers every sample once). The samples sit at the D3D10+
+// standard positions (draw_util::kD3D10StandardSamplePositions2x / 4x, which
+// this SDK's host render-target and ROV paths already assume; 1x: the pixel
+// centre) on the 1/16 grid, so with the snapped edges every comparison is
+// exact in integer units of 1/256 host pixel. The snapped edge itself is
+// uncertain by the CPU / GPU rounding of the position (kElideSnapToleranceHostPx
+// or 4 float ulps of the coordinate, whichever is larger) and the tie rule of
+// the snapping: ElideSnapEdge gives the range of the possible snapped values,
+// and the proof uses its least favourable end.
+// ---------------------------------------------------------------------------
+
+inline constexpr int64_t kElideSubpixels = 256;
+inline constexpr float kElideSnapToleranceHostPx = 1.0f / 1024.0f;
+
+struct ElideSampleOffsets {
+  uint32_t count = 1;
+  // Offsets from the pixel centre in 1/16 pixel (D3D: y down).
+  std::array<int32_t, 4> x{};
+  std::array<int32_t, 4> y{};
+};
+
+constexpr ElideSampleOffsets ElideStandardSampleOffsets(uint32_t msaa_log2) {
+  ElideSampleOffsets o;
+  if (msaa_log2 == 1) {
+    o.count = 2;
+    o.x = {4, -4, 0, 0};
+    o.y = {4, -4, 0, 0};
+  } else if (msaa_log2 >= 2) {
+    o.count = 4;
+    o.x = {-2, 6, -6, 2};
+    o.y = {-6, -2, 2, 6};
+  }
+  return o;
+}
+
+constexpr int64_t ElideFloorDiv(int64_t a, int64_t b) {
+  const int64_t q = a / b;
+  return (a % b != 0 && ((a < 0) != (b < 0))) ? q - 1 : q;
+}
+constexpr int64_t ElideCeilDiv(int64_t a, int64_t b) {
+  return -ElideFloorDiv(-a, b);
+}
+
+// The possible snapped positions (1/256 host pixel) of an edge the CPU
+// computed at `edge` host pixels.
+struct ElideSnapRange {
+  int64_t lo = 0;
+  int64_t hi = 0;
+};
+inline ElideSnapRange ElideSnapEdge(float edge) {
+  const float a = std::abs(edge);
+  const double ulp = double(std::nextafter(a, std::numeric_limits<float>::infinity()) - a);
+  const double t = std::max(double(kElideSnapToleranceHostPx), 4.0 * ulp);
+  const double e = double(edge);
+  ElideSnapRange r;
+  r.lo = int64_t(std::ceil((e - t) * double(kElideSubpixels) - 0.5));
+  r.hi = int64_t(std::floor((e + t) * double(kElideSubpixels) + 0.5));
+  return r;
+}
+
+// Coverage along one axis: host pixel columns (or rows) [c0, c1) of the
+// scissor, the snapped edges begin (inclusive) and end (exclusive), the
+// sample offsets of the axis.
+struct ElideAxisCoverage {
+  int64_t full_begin = 0;  // host pixels with every sample covered, [full_begin, full_end)
+  int64_t full_end = 0;
+  std::array<int64_t, 4> covered{};  // covered pixels per sample index
+};
+inline ElideAxisCoverage ElideCoverAxis(int64_t begin, int64_t end, int64_t c0, int64_t c1,
+                                        const std::array<int32_t, 4>& offsets, uint32_t count) {
+  ElideAxisCoverage a;
+  int64_t fb = c0;
+  int64_t fe = c1;
+  for (uint32_t i = 0; i < count; ++i) {
+    // Sample position of pixel c: 256 c + 128 + 16 offset.
+    const int64_t base = kElideSubpixels / 2 + 16 * int64_t(offsets[i]);
+    const int64_t cmin = ElideCeilDiv(begin - base, kElideSubpixels);
+    const int64_t cend = ElideCeilDiv(end - base, kElideSubpixels);
+    const int64_t lo = std::max(c0, cmin);
+    const int64_t hi = std::min(c1, cend);
+    a.covered[i] = hi > lo ? hi - lo : 0;
+    fb = std::max(fb, cmin);
+    fe = std::min(fe, cend);
+  }
+  a.full_begin = fb;
+  a.full_end = std::max(fb, fe);
+  return a;
+}
+
+// Host samples inside the scissor covered under the given edges.
+inline uint64_t ElideCoveredSamples(const ElideAxisCoverage& x, const ElideAxisCoverage& y,
+                                    uint32_t count) {
+  uint64_t n = 0;
+  for (uint32_t i = 0; i < count; ++i) {
+    n += uint64_t(x.covered[i]) * uint64_t(y.covered[i]);
+  }
+  return n;
+}
+
+inline ElideDescriptor ProveFullOverwrite(const ElideDrawState& s, ElideDiag* diag = nullptr) {
   ElideDescriptor d;
-  auto refuse = [&d](ElideRefusal r) {
+  ElideDiag local_diag;
+  ElideDiag& g = diag ? *diag : local_diag;
+  const uint64_t vs_hash = g.vs_hash;
+  g = ElideDiag();
+  g.vs_hash = vs_hash;
+  g.writes = ElideAnyWrites(s);
+  auto refuse = [&d, &g](ElideRefusal r, ElideSub sub = ElideSub::kNone) {
     d.planes = 0;
     d.refusal = r;
+    g.sub = sub;
     return d;
   };
-  if (!s.rectangle_list || !s.auto_index || s.vertex_count != 3 || s.tessellated) {
-    return refuse(ElideRefusal::kNotRectangle);
+  if (!s.rectangle_list) {
+    return refuse(ElideRefusal::kNotRectangle, ElideSub::kRectPrimitive);
+  }
+  if (!s.auto_index) {
+    return refuse(ElideRefusal::kNotRectangle, ElideSub::kRectIndexed);
+  }
+  if (s.vertex_count != 3) {
+    return refuse(ElideRefusal::kNotRectangle, ElideSub::kRectCount);
+  }
+  if (s.tessellated) {
+    return refuse(ElideRefusal::kNotRectangle, ElideSub::kRectTessellated);
   }
   if (s.memexport) {
     return refuse(ElideRefusal::kMemexport);
@@ -284,40 +520,49 @@ inline ElideDescriptor ProveFullOverwrite(const ElideDrawState& s) {
     return refuse(ElideRefusal::kScissor);
   }
   // Scissor in host pixels (integers).
-  const uint64_t sc_left = uint64_t(s.scissor_x) * s.scale_x;
-  const uint64_t sc_top = uint64_t(s.scissor_y) * s.scale_y;
-  const uint64_t sc_right = uint64_t(s.scissor_x + s.scissor_width) * s.scale_x;
-  const uint64_t sc_bottom = uint64_t(s.scissor_y + s.scissor_height) * s.scale_y;
-  if (uint64_t(s.viewport_x) > sc_left || uint64_t(s.viewport_y) > sc_top ||
-      uint64_t(s.viewport_x) + s.viewport_width < sc_right ||
-      uint64_t(s.viewport_y) + s.viewport_height < sc_bottom) {
+  const int64_t sc_left = int64_t(s.scissor_x) * s.scale_x;
+  const int64_t sc_top = int64_t(s.scissor_y) * s.scale_y;
+  const int64_t sc_right = int64_t(uint64_t(s.scissor_x) + s.scissor_width) * s.scale_x;
+  const int64_t sc_bottom = int64_t(uint64_t(s.scissor_y) + s.scissor_height) * s.scale_y;
+  g.sc_left = sc_left;
+  g.sc_top = sc_top;
+  g.sc_right = sc_right;
+  g.sc_bottom = sc_bottom;
+  if (int64_t(s.viewport_x) > sc_left || int64_t(s.viewport_y) > sc_top ||
+      int64_t(s.viewport_x) + int64_t(s.viewport_width) < sc_right ||
+      int64_t(s.viewport_y) + int64_t(s.viewport_height) < sc_bottom) {
     return refuse(ElideRefusal::kScissor);
   }
   if (!s.clip_disable && s.user_clip_planes) {
-    return refuse(ElideRefusal::kClip);
+    return refuse(ElideRefusal::kClip, ElideSub::kClipUserPlanes);
   }
   if (!s.vs_interpretable) {
-    return refuse(ElideRefusal::kVertexShader);
+    return refuse(ElideRefusal::kVertexShader, ElideSub::kVsNotInterpretable);
   }
   // Host screen positions (Direct3D: x right, y down).
   float hx[3];
   float hy[3];
   float w_first = 0.0f;
+  bool zplane = false;
+  ElideSub clip_sub = ElideSub::kNone;
   for (uint32_t i = 0; i < 3; ++i) {
     const ElideVertex& v = s.vertices[i];
-    if (!v.position || v.killed) {
-      return refuse(ElideRefusal::kVertexShader);
+    if (!v.position) {
+      return refuse(ElideRefusal::kVertexShader, ElideSub::kVsNoPosition);
+    }
+    if (v.killed) {
+      return refuse(ElideRefusal::kVertexShader, ElideSub::kVsKill);
     }
     // The translated vertex shader: W = 1 / w unless vtx_w0_fmt; XY (and Z)
     // are in clip space unless pre-divided.
     const float w = s.w_not_reciprocal ? v.w : 1.0f / v.w;
     if (!std::isfinite(w) || !(w > 0.0f)) {
-      return refuse(ElideRefusal::kVertexShader);
+      return refuse(ElideRefusal::kVertexShader, ElideSub::kVsW);
     }
     if (i == 0) {
       w_first = w;
     } else if (std::abs(w - w_first) > kElideWRelativeTolerance * w_first) {
-      return refuse(ElideRefusal::kVertexShader);
+      return refuse(ElideRefusal::kVertexShader, ElideSub::kVsWUnequal);
     }
     const float ndc_x = s.xy_divided ? v.x : v.x / w;
     const float ndc_y = s.xy_divided ? v.y : v.y / w;
@@ -326,29 +571,69 @@ inline ElideDescriptor ProveFullOverwrite(const ElideDrawState& s) {
     hx[i] = float(s.viewport_x) + (host_ndc_x + 1.0f) * 0.5f * float(s.viewport_width);
     hy[i] = float(s.viewport_y) + (1.0f - host_ndc_y) * 0.5f * float(s.viewport_height);
     if (!std::isfinite(hx[i]) || !std::isfinite(hy[i])) {
-      return refuse(ElideRefusal::kVertexShader);
+      return refuse(ElideRefusal::kVertexShader, ElideSub::kVsNotFinite);
     }
     if (!s.clip_disable) {
       const float ndc_z = s.z_divided ? v.z : v.z / w;
       const float host_z = ndc_z * s.ndc_scale[2] + s.ndc_offset[2];
+      if (!g.valid_z) {
+        g.valid_z = true;
+        g.z_min = host_z;
+        g.z_max = host_z;
+      } else {
+        g.z_min = std::min(g.z_min, host_z);
+        g.z_max = std::max(g.z_max, host_z);
+      }
       if (!(host_z >= kElideZMargin && host_z <= 1.0f - kElideZMargin)) {
-        return refuse(ElideRefusal::kClip);
+        // M11 l109: a Z exactly on a clip plane is kept by D3D clipping
+        // (0 <= z <= w, inclusive) when the host computes it exactly. The
+        // host vertex shader writes z' = z * ndc_scale.z + ndc_offset.z * W
+        // (mad), w' = W: with ndc_offset.z == 0 and z == 0, z' is exactly 0
+        // (also when Z is pre-divided: 0 * W); with ndc_scale.z == 1,
+        // ndc_offset.z == 0, Z not pre-divided and W not reciprocal
+        // (no GPU division), z == w gives z' == w' exactly. Anything else
+        // (including 1 / w rounded by the GPU) stays refused.
+        bool kept = false;
+        if (s.ndc_offset[2] == 0.0f && v.z == 0.0f) {
+          kept = true;
+        } else if (s.ndc_offset[2] == 0.0f && s.ndc_scale[2] == 1.0f && !s.z_divided &&
+                   s.w_not_reciprocal && v.z == v.w) {
+          kept = true;
+        } else if (s.ndc_offset[2] == 0.0f && s.ndc_scale[2] == 1.0f && !s.z_divided &&
+                   !s.w_not_reciprocal && v.z == w) {
+          g.zplane_needs_reciprocal = true;
+        }
+        if (kept) {
+          zplane = true;
+        } else if (clip_sub == ElideSub::kNone) {
+          clip_sub = (host_z < 0.0f || host_z > 1.0f || !std::isfinite(host_z))
+                         ? ElideSub::kClipOutside
+                         : (host_z < kElideZMargin ? ElideSub::kClipNear : ElideSub::kClipFar);
+        }
       }
     }
+  }
+  if (clip_sub != ElideSub::kNone) {
+    return refuse(ElideRefusal::kClip, clip_sub);
   }
   const float min_x = std::min({hx[0], hx[1], hx[2]});
   const float max_x = std::max({hx[0], hx[1], hx[2]});
   const float min_y = std::min({hy[0], hy[1], hy[2]});
   const float max_y = std::max({hy[0], hy[1], hy[2]});
   if (max_x - min_x < 1.0f || max_y - min_y < 1.0f) {
-    return refuse(ElideRefusal::kCoverage);
+    return refuse(ElideRefusal::kCoverage, ElideSub::kCovDegenerate);
   }
   // Three distinct corners; the inner edges bound the rectangle the host
-  // draws (the fourth vertex mirrors one across the longest edge).
+  // draws (the fourth vertex mirrors one across the longest edge). Per edge
+  // the least (worst) and the most (best) favourable snapped position.
   float left = min_x;
   float right = max_x;
   float top = min_y;
   float bottom = max_y;
+  int64_t l_worst = INT64_MIN, l_best = INT64_MAX;
+  int64_t r_worst = INT64_MAX, r_best = INT64_MIN;
+  int64_t t_worst = INT64_MIN, t_best = INT64_MAX;
+  int64_t b_worst = INT64_MAX, b_best = INT64_MIN;
   uint32_t corners = 0;
   for (uint32_t i = 0; i < 3; ++i) {
     const bool near_left = hx[i] - min_x <= kElideCornerToleranceHostPx;
@@ -356,37 +641,74 @@ inline ElideDescriptor ProveFullOverwrite(const ElideDrawState& s) {
     const bool near_top = hy[i] - min_y <= kElideCornerToleranceHostPx;
     const bool near_bottom = max_y - hy[i] <= kElideCornerToleranceHostPx;
     if (near_left == near_right || near_top == near_bottom) {
-      return refuse(ElideRefusal::kCoverage);
+      return refuse(ElideRefusal::kCoverage, ElideSub::kCovNotCorners);
     }
+    const ElideSnapRange sx = ElideSnapEdge(hx[i]);
+    const ElideSnapRange sy = ElideSnapEdge(hy[i]);
     if (near_left) {
       left = std::max(left, hx[i]);
+      l_worst = std::max(l_worst, sx.hi);
+      l_best = std::min(l_best, sx.lo);
     } else {
       right = std::min(right, hx[i]);
+      r_worst = std::min(r_worst, sx.lo);
+      r_best = std::max(r_best, sx.hi);
     }
     if (near_top) {
       top = std::max(top, hy[i]);
+      t_worst = std::max(t_worst, sy.hi);
+      t_best = std::min(t_best, sy.lo);
     } else {
       bottom = std::min(bottom, hy[i]);
+      b_worst = std::min(b_worst, sy.lo);
+      b_best = std::max(b_best, sy.hi);
     }
     const uint32_t corner = uint32_t(1) << ((near_right ? 1 : 0) | (near_bottom ? 2 : 0));
     if (corners & corner) {
-      return refuse(ElideRefusal::kCoverage);
+      return refuse(ElideRefusal::kCoverage, ElideSub::kCovDuplicate);
     }
     corners |= corner;
   }
-  if (left > float(sc_left) + kElideCoverageMarginHostPx ||
-      top > float(sc_top) + kElideCoverageMarginHostPx ||
-      right < float(sc_right) - kElideCoverageMarginHostPx ||
-      bottom < float(sc_bottom) - kElideCoverageMarginHostPx) {
-    return refuse(ElideRefusal::kCoverage);
+  g.valid_edges = true;
+  g.left = left;
+  g.top = top;
+  g.right = right;
+  g.bottom = bottom;
+  g.l108_ok = !(left > float(sc_left) + kElideCoverageMarginHostPx ||
+                top > float(sc_top) + kElideCoverageMarginHostPx ||
+                right < float(sc_right) - kElideCoverageMarginHostPx ||
+                bottom < float(sc_bottom) - kElideCoverageMarginHostPx);
+  const ElideSampleOffsets offsets = ElideStandardSampleOffsets(s.msaa_log2);
+  const ElideAxisCoverage x_worst =
+      ElideCoverAxis(l_worst, r_worst, sc_left, sc_right, offsets.x, offsets.count);
+  const ElideAxisCoverage y_worst =
+      ElideCoverAxis(t_worst, b_worst, sc_top, sc_bottom, offsets.y, offsets.count);
+  const ElideAxisCoverage x_best =
+      ElideCoverAxis(l_best, r_best, sc_left, sc_right, offsets.x, offsets.count);
+  const ElideAxisCoverage y_best =
+      ElideCoverAxis(t_best, b_best, sc_top, sc_bottom, offsets.y, offsets.count);
+  // Guest pixels all of whose host pixels have every sample covered.
+  const int64_t gx0 = std::max<int64_t>(s.scissor_x, ElideCeilDiv(x_worst.full_begin, s.scale_x));
+  const int64_t gx1 = std::min<int64_t>(int64_t(s.scissor_x) + s.scissor_width,
+                                        ElideFloorDiv(x_worst.full_end, s.scale_x));
+  const int64_t gy0 = std::max<int64_t>(s.scissor_y, ElideCeilDiv(y_worst.full_begin, s.scale_y));
+  const int64_t gy1 = std::min<int64_t>(int64_t(s.scissor_y) + s.scissor_height,
+                                        ElideFloorDiv(y_worst.full_end, s.scale_y));
+  if (gx1 <= gx0 || gy1 <= gy0) {
+    return refuse(ElideRefusal::kCoverage, ElideSub::kCovNoFullPixel);
   }
   d.planes = planes;
   d.refusal = ElideRefusal::kNone;
-  d.rect.x = s.scissor_x;
-  d.rect.y = s.scissor_y;
-  d.rect.width = s.scissor_width;
-  d.rect.height = s.scissor_height;
-  d.samples = (sc_right - sc_left) * (sc_bottom - sc_top) * (uint64_t(1) << s.msaa_log2);
+  d.rect.x = uint32_t(gx0);
+  d.rect.y = uint32_t(gy0);
+  d.rect.width = uint32_t(gx1 - gx0);
+  d.rect.height = uint32_t(gy1 - gy0);
+  d.partial = d.rect.x != s.scissor_x || d.rect.y != s.scissor_y ||
+              d.rect.width != s.scissor_width || d.rect.height != s.scissor_height;
+  d.zplane = zplane;
+  d.samples = ElideCoveredSamples(x_worst, y_worst, offsets.count);
+  d.samples_max = ElideCoveredSamples(x_best, y_best, offsets.count);
+  g.sub = d.partial ? ElideSub::kPartial : ElideSub::kFull;
   return d;
 }
 

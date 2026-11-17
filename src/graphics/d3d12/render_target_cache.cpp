@@ -80,6 +80,21 @@ REXCVAR_DEFINE_BOOL(d3d12_transfer_elide_full_overwrite_verify, false, "GPU/D3D1
                     "lines on a mismatch). Read at start-up")
     .lifecycle(rex::cvar::Lifecycle::kInitOnly);
 
+REXCVAR_DEFINE_BOOL(d3d12_transfer_trigger_profile, false, "GPU/D3D12",
+                    "M11 l109: MCLA_XFER_TRIG per perf-split window: every ownership transfer by "
+                    "its MCLA_XFER signature and the class of the draw that triggered it "
+                    "(primitive, depth / stencil / colour state, pixel shader), with the first "
+                    "later event on the transferred plane (tested, written, transferred out, "
+                    "resolved, cleared, proven overwritten). Diagnostics only. Read at start-up")
+    .lifecycle(rex::cvar::Lifecycle::kInitOnly);
+REXCVAR_DEFINE_BOOL(d3d12_stencil_transfer_lazy_verify, false, "GPU/D3D12",
+                    "M11 l109: count mode of a deferred (lazy) stencil transfer: every transfer "
+                    "is performed as before; MCLA_XFER_LAZY counts the stencil transfers whose "
+                    "triggering draw does not use stencil and how each would have ended (never "
+                    "needed: cleared or proven overwritten first; or flushed, and why). "
+                    "Diagnostics only. Read at start-up")
+    .lifecycle(rex::cvar::Lifecycle::kInitOnly);
+
 namespace rex::graphics::d3d12 {
 
 // Generated with `xb buildshaders`.
@@ -438,6 +453,13 @@ bool D3D12RenderTargetCache::Initialize() {
       REXGPU_ERROR("D3D12RenderTargetCache: failed to create the stencil verify queries");
     }
   }
+
+  // M11 l109: the transfer diagnostics (latched).
+  xfer_profile_enabled_ =
+      REXCVAR_GET(d3d12_transfer_trigger_profile) && path_ == Path::kHostRenderTargets;
+  xfer_lazy_verify_enabled_ =
+      REXCVAR_GET(d3d12_stencil_transfer_lazy_verify) && path_ == Path::kHostRenderTargets;
+  xfer_track_enabled_ = xfer_profile_enabled_ || xfer_lazy_verify_enabled_;
 
   // M11 l108: the occlusion queries of d3d12_transfer_elide_full_overwrite_verify.
   elide_verify_enabled_ = false;
@@ -1272,6 +1294,7 @@ void D3D12RenderTargetCache::ElideVerifyEndDraw() {
   pending.submission = command_processor_.GetCurrentSubmission();
   pending.slot = elide_query_slot_;
   pending.expected = elide_desc_.samples;
+  pending.expected_max = std::max(elide_desc_.samples, elide_desc_.samples_max);
   pending.planes = elide_desc_.planes;
   pending.rect = elide_desc_.rect;
   elide_verify_pending_.push_back(pending);
@@ -1288,7 +1311,9 @@ void D3D12RenderTargetCache::ElideVerifyCollect() {
     }
     const uint64_t got = elide_verify_mapping_[p.slot];
     ++elide_counters_.checks;
-    if (got == p.expected) {
+    // M11 l109: within the snapping range of the edges (equal unless an edge
+    // is within the rounding of a half 1/256 step).
+    if (got >= p.expected && got <= p.expected_max) {
       ++elide_counters_.ok;
       continue;
     }
@@ -1297,10 +1322,61 @@ void D3D12RenderTargetCache::ElideVerifyCollect() {
       ++elide_verify_logged_;
       REXGPU_WARN(
           "MCLA_XFER_ELIDE_VERIFY v=1 result=bad expected={} got={} planes=0x{:X} "
-          "rect={},{},{}x{}",
-          p.expected, got, p.planes, p.rect.x, p.rect.y, p.rect.width, p.rect.height);
+          "rect={},{},{}x{} expected_max={}",
+          p.expected, got, p.planes, p.rect.x, p.rect.y, p.rect.width, p.rect.height,
+          p.expected_max);
     }
   }
+}
+
+void D3D12RenderTargetCache::OnDrawXferTrack(const XferDrawClass& draw_class) {
+  // M11 l109: the next event of the pending transferred planes.
+  if (!xfer_track_enabled_ || GetPath() != Path::kHostRenderTargets) {
+    return;
+  }
+  RenderTarget* const* rts = last_update_accumulated_render_targets();
+  XferDrawUse use;
+  use.cls = draw_class;
+  if (rts[0]) {
+    use.has_depth = true;
+    use.depth_key = rts[0]->key().key;
+  }
+  for (uint32_t i = 0; i < xenos::kMaxColorRenderTargets; ++i) {
+    if (rts[1 + i]) {
+      use.has_color[i] = true;
+      use.color_keys[i] = rts[1 + i]->key().key;
+    }
+  }
+  if (elide_evaluated_ && elide_desc_.planes) {
+    use.proven_planes = elide_desc_.planes;
+    use.proven_rect.x = elide_desc_.rect.x;
+    use.proven_rect.y = elide_desc_.rect.y;
+    use.proven_rect.width = elide_desc_.rect.width;
+    use.proven_rect.height = elide_desc_.rect.height;
+  }
+  xfer_tracker_.OnDraw(use);
+}
+
+std::vector<std::string> D3D12RenderTargetCache::TakeXferDiagnosticLines(std::string_view reason,
+                                                                         uint64_t seq,
+                                                                         uint64_t frames,
+                                                                         double color_ms_pf,
+                                                                         double depth_ms_pf) {
+  std::vector<std::string> lines;
+  if (ElideActive()) {
+    lines.push_back(xfer_refuse_.FormatLine(reason, seq, frames));
+  }
+  xfer_refuse_.Reset();
+  if (xfer_profile_enabled_) {
+    lines.push_back(xfer_profile_.FormatLine(reason, seq, frames, color_ms_pf, depth_ms_pf));
+  }
+  xfer_profile_.Reset();
+  if (xfer_lazy_verify_enabled_) {
+    lines.push_back(FormatLazyLine(reason, seq, frames, xfer_lazy_, xfer_tracker_.open_entries(),
+                                   xfer_tracker_.open_candidates()));
+  }
+  xfer_lazy_ = XferLazyCounters();
+  return lines;
 }
 
 std::string D3D12RenderTargetCache::TakeElideWindowLine(std::string_view reason, uint64_t seq,
@@ -1440,6 +1516,11 @@ bool D3D12RenderTargetCache::Update(bool is_rasterization_done,
       xfer_draw_overwrite_bits_ = 0;
       if (!LastUpdateTransfersEmpty()) {
         const RegisterFile& regs = register_file();
+        // M11 l109: the triggering draw's class for MCLA_XFER_TRIG / LAZY.
+        if (xfer_track_enabled_) {
+          xfer_draw_class_ = command_processor_.DescribeCurrentDrawForXfer(normalized_depth_control,
+                                                                           normalized_color_mask);
+        }
         if (xfer_draw_rectangle_list_) {
           draw_util::Scissor scissor;
           draw_util::GetScissor(regs, scissor);
@@ -1467,13 +1548,20 @@ bool D3D12RenderTargetCache::Update(bool is_rasterization_done,
         // M11 l108 (d3d12_transfer_elide_full_overwrite): the full-overwrite
         // proof of this draw, only for rectangle lists that need transfers.
         if (xfer_draw_rectangle_list_ && ElideActive()) {
+          // M11 l109: with the refusal details (MCLA_XFER_REFUSE).
+          ElideDiag elide_diag;
+          ElideDrawState elide_state;
           elide_desc_ = command_processor_.ProveFullOverwriteForCurrentDraw(
-              normalized_depth_control, normalized_color_mask);
+              normalized_depth_control, normalized_color_mask, &elide_diag, &elide_state);
           elide_evaluated_ = true;
           ElideCountDescriptor(elide_counters_, elide_desc_);
+          xfer_refuse_.Record(elide_state, elide_desc_, elide_diag);
         }
       }
       xfer_in_update_ = true;
+      if (xfer_track_enabled_) {
+        xfer_tracker_.BeginBatch();
+      }
       PerformTransfersAndResolveClears(1 + xenos::kMaxColorRenderTargets,
                                        depth_and_color_render_targets, last_update_transfers());
       xfer_in_update_ = false;
@@ -1627,6 +1715,10 @@ bool D3D12RenderTargetCache::Resolve(const memory::Memory& memory, D3D12SharedMe
   // Copying.
   bool copied = false;
   if (resolve_info.copy_dest_extent_length) {
+    // M11 l109: a resolve needs the pending planes of its kind.
+    if (xfer_track_enabled_ && GetPath() == Path::kHostRenderTargets) {
+      xfer_tracker_.OnResolveCopy(resolve_info.IsCopyingDepth());
+    }
     draw_util::ResolveCopyShaderConstants copy_shader_constants;
     uint32_t copy_group_count_x, copy_group_count_y;
     draw_util::ResolveCopyShaderIndex copy_shader =
@@ -2000,6 +2092,10 @@ void D3D12RenderTargetCache::InitializeTraceCompleteDownloads() {
 }
 
 void D3D12RenderTargetCache::RestoreEdramSnapshot(const void* snapshot) {
+  // M11 l109: every pending plane is needed (flushed) first.
+  if (xfer_track_enabled_) {
+    xfer_tracker_.OnEdramRestore();
+  }
   // M11 l101 (update_epoch).
   BumpUpdateEpoch();
   // M11 l107: drop every uniform stencil state and the round-trip history.
@@ -4558,6 +4654,10 @@ void D3D12RenderTargetCache::PerformTransfersAndResolveClears(
   assert_true(GetPath() == Path::kHostRenderTargets);
   // M11 l101 (update_epoch): resource states and bindings may change.
   BumpUpdateEpoch();
+  // M11 l109: a resolve clear's transfers are one batch of the tracking.
+  if (xfer_track_enabled_ && !xfer_in_update_ && !elide_restoring_) {
+    xfer_tracker_.BeginBatch();
+  }
 
   const ui::d3d12::D3D12Provider& provider = command_processor_.GetD3D12Provider();
   ID3D12Device* device = provider.GetDevice();
@@ -4962,6 +5062,49 @@ void D3D12RenderTargetCache::PerformTransfersAndResolveClears(
           }
           current_stencil_plans_.push_back(plan);
           current_stencil_candidate_plans_.push_back(candidate_plan);
+          // M11 l109 (MCLA_XFER_TRIG, MCLA_XFER_LAZY): the trigger profile and
+          // the pending planes of the destination.
+          if (xfer_track_enabled_ && !elide_restoring_) {
+            XferProfileKey profile_key;
+            profile_key.xfer = XferSignatureKey(record);
+            if (xfer_in_update_) {
+              profile_key.cls = MakeClassKey(xfer_draw_class_);
+            }
+            xfer_profile_.Record(profile_key, record.samples, dest_rt_key.is_depth != 0);
+            xfer_tracker_.OnTransferSource(source_rt_key.key);
+            XferRect bound;
+            for (uint32_t k = 0; k < census_rect_count; ++k) {
+              const uint32_t x1 = std::max(bound.width ? bound.x + bound.width : 0u,
+                                           census_rects[k].x_pixels + census_rects[k].width_pixels);
+              const uint32_t y1 =
+                  std::max(bound.height ? bound.y + bound.height : 0u,
+                           census_rects[k].y_pixels + census_rects[k].height_pixels);
+              const uint32_t x0 = bound.width ? std::min(bound.x, census_rects[k].x_pixels)
+                                              : census_rects[k].x_pixels;
+              const uint32_t y0 = bound.height ? std::min(bound.y, census_rects[k].y_pixels)
+                                               : census_rects[k].y_pixels;
+              bound.x = x0;
+              bound.y = y0;
+              bound.width = x1 - x0;
+              bound.height = y1 - y0;
+            }
+            if (bound.width && bound.height) {
+              if (!dest_rt_key.is_depth) {
+                xfer_tracker_.OnTransfer(dest_rt_key.key, XferPlane::kColor, bound, profile_key,
+                                         source_rt_key.key, 0, false);
+              } else {
+                xfer_tracker_.OnTransfer(dest_rt_key.key, XferPlane::kDepth, bound, profile_key,
+                                         source_rt_key.key, 0, false);
+                if (record.stencil) {
+                  const bool stencil_used = xfer_in_update_ && xfer_draw_class_.valid &&
+                                            XferStencilUse(xfer_draw_class_) != XferPlaneUse::kNone;
+                  xfer_tracker_.OnTransfer(dest_rt_key.key, XferPlane::kStencil, bound, profile_key,
+                                           source_rt_key.key,
+                                           uint32_t(std::popcount(plan.pass_mask)), !stencil_used);
+                }
+              }
+            }
+          }
           if (!elide_restoring_) {
             xfer_census_.Record(record);
             xfer_round_trips_.Add(source_rt_key.key, dest_rt_key.key, transfer.start_tiles,
@@ -5662,6 +5805,15 @@ void D3D12RenderTargetCache::PerformTransfersAndResolveClears(
     // Perform the clear.
     if (resolve_clear_needed) {
       uint64_t clear_value = render_target_resolve_clear_values[i];
+      // M11 l109: a clear of the pending planes (depth: depth and stencil).
+      if (xfer_track_enabled_) {
+        XferRect cleared_rect;
+        cleared_rect.x = resolve_clear_rectangle->x_pixels;
+        cleared_rect.y = resolve_clear_rectangle->y_pixels;
+        cleared_rect.width = resolve_clear_rectangle->width_pixels;
+        cleared_rect.height = resolve_clear_rectangle->height_pixels;
+        xfer_tracker_.OnClear(dest_rt_key.key, cleared_rect);
+      }
       // M11 l107 (MCLA_XFER): a write of the cleared render target.
       dest_d3d12_rt.SetWriteSeq(NextWriteSeq());
       if (dest_rt_key.is_depth) {

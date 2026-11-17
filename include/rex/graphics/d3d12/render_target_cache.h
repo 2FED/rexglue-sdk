@@ -31,6 +31,7 @@
 #include <rex/graphics/trace_writer.h>
 #include <rex/graphics/util/draw.h>
 #include <rex/graphics/util/transfer_census.h>
+#include <rex/graphics/util/transfer_diagnostics.h>
 #include <rex/graphics/util/transfer_elision.h>
 #include <rex/graphics/xenos.h>
 #include <rex/memory.h>
@@ -112,6 +113,16 @@ class D3D12RenderTargetCache final : public RenderTargetCache {
   // The MCLA_XFER v=1 line of a perf-split window; resets the window.
   std::string TakeXferWindowLine(std::string_view reason, uint64_t seq, uint64_t frames,
                                  double color_ms_pf, double depth_ms_pf);
+  // M11 l109 (transfer_diagnostics.h): whether the next-event tracking runs
+  // (d3d12_transfer_trigger_profile or d3d12_stencil_transfer_lazy_verify,
+  // latched at initialization); every guest draw after its render-target
+  // update; the MCLA_XFER_REFUSE / MCLA_XFER_TRIG / MCLA_XFER_LAZY lines of a
+  // perf-split window (each only while its switch is on); resets the window.
+  bool XferTrackActive() const { return xfer_track_enabled_; }
+  void OnDrawXferTrack(const XferDrawClass& draw_class);
+  std::vector<std::string> TakeXferDiagnosticLines(std::string_view reason, uint64_t seq,
+                                                   uint64_t frames, double color_ms_pf,
+                                                   double depth_ms_pf);
 
   bool msaa_2x_supported() const { return msaa_2x_supported_; }
 
@@ -939,12 +950,22 @@ class D3D12RenderTargetCache final : public RenderTargetCache {
     uint64_t submission;
     uint32_t slot;
     uint64_t expected;
+    uint64_t expected_max;  // M11 l109: the snapping range of the edges
     uint32_t planes;
     ElideRect rect;
   };
   std::deque<ElideVerifyPending> elide_verify_pending_;
   uint32_t elide_verify_next_slot_ = 0;
   uint32_t elide_verify_logged_ = 0;
+  // M11 l109 (transfer_diagnostics.h).
+  XferRefuseTable xfer_refuse_;
+  bool xfer_profile_enabled_ = false;      // d3d12_transfer_trigger_profile (latched)
+  bool xfer_lazy_verify_enabled_ = false;  // d3d12_stencil_transfer_lazy_verify (latched)
+  bool xfer_track_enabled_ = false;
+  XferTriggerProfile xfer_profile_;
+  XferLazyCounters xfer_lazy_;
+  XferPendingTracker xfer_tracker_{&xfer_profile_, &xfer_lazy_};
+  XferDrawClass xfer_draw_class_;  // the triggering draw of the current update
 
   // Temporary storage for DumpRenderTargets.
   std::vector<ResolveCopyDumpRectangle> dump_rectangles_;

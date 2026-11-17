@@ -187,11 +187,6 @@ TEST_CASE("l108 elision: each refusal reason", "[l108]") {
       {"W not positive", [](ElideDrawState& s) { s.vertices[0].w = -1.0f; },
        ElideRefusal::kVertexShader},
       {"W unequal", [](ElideDrawState& s) { s.vertices[1].w = 2.0f; }, ElideRefusal::kVertexShader},
-      {"one pixel short",
-       [](ElideDrawState& s) {
-         s.vertices = {Pixel(-0.5f, -0.5f), Pixel(958.5f, -0.5f), Pixel(-0.5f, 539.5f)};
-       },
-       ElideRefusal::kCoverage},
       {"not axis-aligned",
        [](ElideDrawState& s) {
          s.vertices = {Pixel(-0.5f, -0.5f), Pixel(959.5f, 10.5f), Pixel(-0.5f, 539.5f)};
@@ -263,12 +258,37 @@ TEST_CASE("l108 elision: the sample margin", "[l108]") {
   s.vertices = {Pixel(-0.5f + 1.0f / 64.0f, -0.5f), Pixel(959.5f, -0.5f),
                 Pixel(-0.5f + 1.0f / 64.0f, 539.5f)};
   CHECK(ProveFullOverwrite(s).planes != 0);
-  // 1/8 guest pixel = 1/4 host pixel inside: a sample may stay uncovered.
+  // M11 l109 (exact sample coverage): 1/8 guest pixel = 1/4 host pixel
+  // inside puts the left edge exactly on the left 2x sample (x + 0.25): the
+  // left edge is inclusive (top-left rule), still the whole scissor.
   s.vertices = {Pixel(-0.5f + 0.125f, -0.5f), Pixel(959.5f, -0.5f), Pixel(-0.5f + 0.125f, 539.5f)};
-  CHECK(ProveFullOverwrite(s).refusal == ElideRefusal::kCoverage);
-  // Bottom edge.
+  ElideDescriptor d = ProveFullOverwrite(s);
+  CHECK(d.planes != 0);
+  CHECK_FALSE(d.partial);
+  // 3/16 guest pixel = 3/8 host pixel: the left sample of the first host
+  // column is outside, so the first guest column is not proven.
+  s.vertices = {Pixel(-0.5f + 0.1875f, -0.5f), Pixel(959.5f, -0.5f),
+                Pixel(-0.5f + 0.1875f, 539.5f)};
+  d = ProveFullOverwrite(s);
+  CHECK(d.planes != 0);
+  CHECK(d.partial);
+  CHECK(d.rect.x == 1);
+  CHECK(d.rect.width == 959);
+  // Bottom edge 1/4 guest pixel short (host 1079.5): the 2x sample at
+  // y + 0.75 of the last host row is outside: the last guest row is not
+  // proven; the expected samples count the covered half of that row.
   s.vertices = {Pixel(-0.5f, -0.5f), Pixel(959.5f, -0.5f), Pixel(-0.5f, 539.25f)};
-  CHECK(ProveFullOverwrite(s).refusal == ElideRefusal::kCoverage);
+  d = ProveFullOverwrite(s);
+  CHECK(d.planes != 0);
+  CHECK(d.rect.height == 539);
+  CHECK(d.samples == uint64_t(1920) * 1080 * 2 - 1920);
+  CHECK(d.samples_max == d.samples);
+  // One guest pixel short on the right: 959 columns proven.
+  s.vertices = {Pixel(-0.5f, -0.5f), Pixel(958.5f, -0.5f), Pixel(-0.5f, 539.5f)};
+  d = ProveFullOverwrite(s);
+  CHECK(d.planes != 0);
+  CHECK(d.rect.width == 959);
+  CHECK(d.samples == uint64_t(1918) * 1080 * 2);
 }
 
 TEST_CASE("l108 elision: clipping on, W and the host viewport", "[l108]") {
