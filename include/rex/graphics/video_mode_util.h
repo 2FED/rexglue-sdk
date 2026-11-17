@@ -119,4 +119,24 @@ inline bool TryGetResolutionPresetFromCVar(int32_t& width_out, int32_t& height_o
   return TryParseResolutionPreset(resolution_value, width_out, height_out);
 }
 
+// M11 l107 (video_mode_force_hidef): the HiDef, widescreen and
+// VdQueryVideoFlags derivations of a guest video mode, in one place so that
+// a forced HiDef stays consistent across them. The size itself is never
+// changed. Flags: bit 0 widescreen, bit 1 HiDef (width >= 1024, or forced),
+// bit 2 width >= 1920.
+struct VideoModeDerived {
+  bool is_widescreen = false;
+  bool is_hi_def = false;
+  uint32_t flags = 0;
+};
+
+constexpr VideoModeDerived DeriveVideoMode(uint32_t width, uint32_t height, bool force_hidef) {
+  VideoModeDerived d;
+  d.is_widescreen = width * 3 >= height * 4;
+  d.is_hi_def = force_hidef || width >= 1280 || height >= 720;
+  d.flags = (d.is_widescreen ? 1u : 0u) | ((force_hidef || width >= 1024) ? 2u : 0u) |
+            (width >= 1920 ? 4u : 0u);
+  return d;
+}
+
 }  // namespace rex::graphics::video_mode_util

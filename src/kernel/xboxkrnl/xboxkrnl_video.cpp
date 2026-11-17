@@ -237,12 +237,25 @@ void VdQueryVideoMode(X_VIDEO_MODE* video_mode) {
   uint32_t display_height = GetConfiguredVideoModeHeight();
   float refresh_rate_hz = GetConfiguredVideoModeRefreshRate();
 
+  // M11 l107: video_mode_force_hidef (init-only) and one MCLA_VIDEOMODE line.
+  const bool force_hidef = REXCVAR_GET(video_mode_force_hidef);
+  const rex::graphics::video_mode_util::VideoModeDerived derived =
+      rex::graphics::video_mode_util::DeriveVideoMode(display_width, display_height, force_hidef);
+  static std::atomic<bool> video_mode_logged{false};
+  if (!video_mode_logged.exchange(true)) {
+    REXLOG_INFO(
+        "MCLA_VIDEOMODE v=1 width={} height={} hidef={} forced_hidef={} widescreen={} "
+        "interlaced=0 flags=0x{:X} refresh={:.3f}",
+        display_width, display_height, derived.is_hi_def ? 1 : 0, force_hidef ? 1 : 0,
+        derived.is_widescreen ? 1 : 0, derived.flags, refresh_rate_hz);
+  }
+
   std::memset(video_mode, 0, sizeof(X_VIDEO_MODE));
   video_mode->display_width = display_width;
   video_mode->display_height = display_height;
   video_mode->is_interlaced = 0;
-  video_mode->is_widescreen = display_width * 3 >= display_height * 4;
-  video_mode->is_hi_def = display_width >= 1280 || display_height >= 720;
+  video_mode->is_widescreen = derived.is_widescreen ? 1 : 0;
+  video_mode->is_hi_def = derived.is_hi_def ? 1 : 0;
   video_mode->refresh_rate = refresh_rate_hz;
   video_mode->video_standard = 1;  // NTSC
   video_mode->unknown_0x8a = 0x4A;
@@ -257,12 +270,12 @@ u32 VdQueryVideoFlags_entry() {
   X_VIDEO_MODE mode;
   VdQueryVideoMode(&mode);
 
-  uint32_t flags = 0;
-  flags |= mode.is_widescreen ? 1 : 0;
-  flags |= mode.display_width >= 1024 ? 2 : 0;
-  flags |= mode.display_width >= 1920 ? 4 : 0;
-
-  return flags;
+  // M11 l107: the same derivation as VdQueryVideoMode (forced HiDef sets
+  // bit 1 too).
+  return rex::graphics::video_mode_util::DeriveVideoMode(uint32_t(mode.display_width),
+                                                         uint32_t(mode.display_height),
+                                                         REXCVAR_GET(video_mode_force_hidef))
+      .flags;
 }
 
 u32 VdSetDisplayMode_entry(u32 flags) {

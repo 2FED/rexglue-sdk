@@ -31,6 +31,13 @@ REXCVAR_DEFINE_BOOL(half_pixel_offset, true, "GPU", "Enable half pixel offset");
 REXCVAR_DEFINE_BOOL(resolve_resolution_scale_fill_half_pixel_offset, true, "GPU",
                     "Fill half pixel offset during resolution scale resolve");
 
+REXCVAR_DEFINE_BOOL(
+    resolve_fill_half_pixel_only_at_origin, false, "GPU",
+    "M11 l107 (KI-083): do not apply resolve_resolution_scale_fill_half_pixel_offset "
+    "to a resolve whose applied window offset is not (0, 0): its top / left edge "
+    "is a tile boundary, not a surface edge (counts in MCLA_XFER res_fill=). "
+    "Read at every resolve");
+
 // Very prominent in 545407F2.
 // DEFINE_bool(
 //     resolve_resolution_scale_fill_half_pixel_offset, true,
@@ -1027,11 +1034,18 @@ bool GetResolveInfo(const RegisterFile& regs, const memory::Memory& memory,
       base_offset_y_tiles * surface_pitch_tiles + base_offset_x_tiles;
 
   // Write the color/depth EDRAM info.
-  bool fill_half_pixel_offset =
-      (draw_resolution_scale_x > 1 || draw_resolution_scale_y > 1) &&
-      REXCVAR_GET(resolve_resolution_scale_fill_half_pixel_offset) &&
-      REXCVAR_GET(half_pixel_offset) &&
-      regs.Get<reg::PA_SU_VTX_CNTL>().pix_center == xenos::PixelCenter::kD3DZero;
+  // M11 l107: resolve_fill_half_pixel_only_at_origin (KI-083).
+  const bool window_offset_applied = regs.Get<reg::PA_SU_SC_MODE_CNTL>().vtx_window_offset_enable;
+  bool fill_half_pixel_suppressed = false;
+  bool fill_half_pixel_offset = ResolveFillHalfPixelOffset(
+      draw_resolution_scale_x > 1 || draw_resolution_scale_y > 1,
+      REXCVAR_GET(resolve_resolution_scale_fill_half_pixel_offset), REXCVAR_GET(half_pixel_offset),
+      regs.Get<reg::PA_SU_VTX_CNTL>().pix_center == xenos::PixelCenter::kD3DZero,
+      REXCVAR_GET(resolve_fill_half_pixel_only_at_origin),
+      window_offset_applied ? int32_t(pa_sc_window_offset.window_x_offset) : 0,
+      window_offset_applied ? int32_t(pa_sc_window_offset.window_y_offset) : 0,
+      fill_half_pixel_suppressed);
+  info_out.fill_half_pixel_suppressed = fill_half_pixel_suppressed;
   int32_t exp_bias = is_depth ? 0 : rb_copy_dest_info.copy_dest_exp_bias;
   ResolveEdramInfo depth_edram_info;
   depth_edram_info.packed = 0;

@@ -4708,8 +4708,10 @@ void D3D12CommandProcessor::PerfSplitEmit(const std::string& reason) {
     gpu_cat_times_previous_ = gpu_cat_times_;
     gpu_cat_counters_previous_ = gpu_cat_counters_;
     REXGPU_INFO(
-        "{}", FormatGpuSurfLine(reason, window.seq, gpu_surf_previous_, gpu_surf_audit_.counters(),
-                                gpu_surf_audit_.last_keys(), gpu_surf_audit_.last_key_count()));
+        "{}{}",
+        FormatGpuSurfLine(reason, window.seq, gpu_surf_previous_, gpu_surf_audit_.counters(),
+                          gpu_surf_audit_.last_keys(), gpu_surf_audit_.last_key_count()),
+        gpu_surf_audit_.TakeDrawsByKeyField(6));
     gpu_surf_previous_ = gpu_surf_audit_.counters();
     gpu_surf_audit_.ResetWindowMaxima();
     // M11 l107: the ownership-transfer census of the same window, with the
@@ -5828,6 +5830,8 @@ bool D3D12CommandProcessor::IssueDraw(xenos::PrimitiveType primitive_type, uint3
   // M11 l105 (MCLA_GPU_CAT): draws by MSAA, the scissor x samples proxy and
   // the rectangle-list draws of the tiling audit.
   ++gpu_cat_counters_.draws_msaa[gpu_cat_msaa];
+  // M11 l107 (MCLA_GPU_SURF draws_by_key): draws per surface key and offset.
+  gpu_surf_audit_.OnDraw(gpu_surf_last_key_);
   gpu_cat_counters_.scissor_samples += (uint64_t(scissor.extent[0]) * scissor.extent[1])
                                        << gpu_cat_msaa;
   if (primitive_type == xenos::PrimitiveType::kRectangleList) {

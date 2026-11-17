@@ -1428,6 +1428,11 @@ bool D3D12RenderTargetCache::Resolve(const memory::Memory& memory, D3D12SharedMe
   if (render_audit_enabled_) {
     ++render_audit_resolve_info_ok_;
   }
+  // M11 l107 (MCLA_XFER res_fill=): scaled resolves with the half-pixel fill,
+  // and those where resolve_fill_half_pixel_only_at_origin suppressed it.
+  xfer_census_.RecordResolveFill(resolve_info.color_edram_info.fill_half_pixel_offset ||
+                                     resolve_info.depth_edram_info.fill_half_pixel_offset,
+                                 resolve_info.fill_half_pixel_suppressed);
   last_resolve_diag_info_.copy_dest_base = resolve_info.copy_dest_base;
   last_resolve_diag_info_.copy_dest_extent_start = resolve_info.copy_dest_extent_start;
   last_resolve_diag_info_.copy_dest_extent_length = resolve_info.copy_dest_extent_length;

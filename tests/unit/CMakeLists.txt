@@ -61,6 +61,7 @@ add_executable(unit_tests
     graphics/cp_l101_levers_test.cpp
     graphics/gpu_category_timing_test.cpp
     graphics/transfer_census_test.cpp
+    graphics/video_mode_hidef_test.cpp
     graphics/texture_churn_test.cpp
     graphics/placed_heap_allocator_test.cpp
     graphics/blend_min_max_test.cpp

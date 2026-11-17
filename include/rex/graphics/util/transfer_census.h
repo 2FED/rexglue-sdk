@@ -342,6 +342,11 @@ struct XferTotals {
   uint64_t stencil_bits_skippable = 0;
   uint64_t stencil_bits_skipped = 0;
   uint64_t overflow = 0;  // records whose signature found no free slot
+  // Resolves (valid resolve info) with the half-pixel fill, and with the fill
+  // suppressed by resolve_fill_half_pixel_only_at_origin (KI-083).
+  uint64_t resolves = 0;
+  uint64_t resolves_filled = 0;
+  uint64_t resolves_fill_suppressed = 0;
 };
 
 // Verify counters of d3d12_stencil_transfer_uniform_verify.
@@ -383,6 +388,12 @@ class XferCensus {
     s->after_resolve += r.after_resolve;
     s->stencil_uniform += r.stencil_uniform;
     s->stencil_bits_skipped += r.stencil_bits_skipped;
+  }
+
+  void RecordResolveFill(bool filled, bool suppressed) {
+    totals_.resolves += 1;
+    totals_.resolves_filled += filled;
+    totals_.resolves_fill_suppressed += suppressed;
   }
 
   const XferTotals& totals() const { return totals_; }
@@ -494,13 +505,15 @@ inline std::string FormatXferLine(std::string_view reason, uint64_t seq, const X
       "MCLA_XFER v=1 reason={} seq={} frames={} n={} color={} depth={} samples=color:{},depth:{} "
       "sigs={} overflow={} causes={} trig={} ow={} rt={} rt_clean={} after_res={} hd={} "
       "st=xfers:{},uni:{},bits_skippable:{},bits_skipped:{},on:{} "
-      "verify=on:{},checks:{},bad:{},lost:{} cat_ms_pf=color:{},depth:{} top={}",
+      "verify=on:{},checks:{},bad:{},lost:{} "
+      "res_fill=n:{},filled:{},suppressed:{} cat_ms_pf=color:{},depth:{} top={}",
       reason, seq, o.frames, t.transfers, t.color, t.depth, t.samples_color, t.samples_depth,
       census.signatures(), t.overflow, causes, triggers, t.overwrite, t.round_trip,
       t.round_trip_clean, t.after_resolve, t.host_depth, t.stencil_transfers, t.stencil_uniform,
       t.stencil_bits_skippable, t.stencil_bits_skipped, o.uniform_enabled ? 1 : 0,
-      o.verify_enabled ? 1 : 0, verify.checks, verify.bad, verify.lost, ms(o.color_ms_pf),
-      ms(o.depth_ms_pf), top_text);
+      o.verify_enabled ? 1 : 0, verify.checks, verify.bad, verify.lost, t.resolves,
+      t.resolves_filled, t.resolves_fill_suppressed, ms(o.color_ms_pf), ms(o.depth_ms_pf),
+      top_text);
 }
 
 // The expected occlusion count of one verified stencil bit: every covered

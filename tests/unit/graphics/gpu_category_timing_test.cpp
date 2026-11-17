@@ -405,3 +405,29 @@ TEST_CASE("l105 start-up lines: MCLA_OUTPUT and MCLA_GPUCAPS", "[l105]") {
   REQUIRE(Contains(FormatGpuCapsLine(none), "stencil_transfer_passes=na"));
   REQUIRE(Contains(FormatGpuCapsLine(none), "msaa_quality=na"));
 }
+
+TEST_CASE("l107 tiling audit: draws per surface key and window offset", "[l107]") {
+  rex::graphics::GpuSurfaceAudit audit;
+  // Two tiles of the main 4x surface, (0, 0) and (0, -320): offset raw is
+  // x | y << 16 with 15-bit signed fields.
+  const uint32_t tile2 = uint32_t((-320) & 0x7FFF) << 16;
+  const auto main0 = rex::graphics::MakeGpuSurfKey(960, 2, 960, 0, 0);
+  const auto main1 = rex::graphics::MakeGpuSurfKey(960, 2, 960, 0, tile2);
+  const auto post = rex::graphics::MakeGpuSurfKey(480, 0, 0, 0, 0);
+  for (int i = 0; i < 5; ++i) {
+    audit.OnDraw(main0);
+  }
+  audit.OnDraw(post);
+  for (int i = 0; i < 4; ++i) {
+    audit.OnDraw(main1);
+  }
+  const std::string field = audit.TakeDrawsByKeyField(2);
+  REQUIRE(field ==
+          " draws_by_key=p960m4c960d0o0,0:5;p960m4c960d0o0,-320:4 draw_keys=3 draws_overflow=0");
+  REQUIRE(audit.TakeDrawsByKeyField(2) == " draws_by_key=none draw_keys=0 draws_overflow=0");
+  // More keys than slots are counted as overflow.
+  for (uint32_t i = 0; i < rex::graphics::GpuSurfaceAudit::kMaxKeys + 3; ++i) {
+    audit.OnDraw(rex::graphics::MakeGpuSurfKey(80 + i, 0, 0, 0, 0));
+  }
+  REQUIRE(Contains(audit.TakeDrawsByKeyField(1), "draw_keys=32 draws_overflow=3"));
+}

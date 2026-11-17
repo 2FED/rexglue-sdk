@@ -513,6 +513,10 @@ struct ResolveInfo {
   uint32_t rb_color_clear;
   uint32_t rb_color_clear_lo;
 
+  // M11 l107 (resolve_fill_half_pixel_only_at_origin): the half-pixel fill
+  // would have applied but was suppressed because of a window offset.
+  bool fill_half_pixel_suppressed = false;
+
   bool IsCopyingDepth() const {
     return rb_copy_control.copy_src_select >= xenos::kMaxColorRenderTargets;
   }
@@ -582,6 +586,24 @@ struct ResolveInfo {
 // color render target formats are properly emulated as -32...32, true if
 // emulated as snorm, with range limited to -1...1, but with correct blending
 // within that range.
+// M11 l107 (KI-083): whether a scaled resolve stretches the first covered
+// host pixels over the left and top half-pixel gap. A window offset moves the
+// resolve rectangle (a tile of a tiled frame starts at EDRAM row 0 while it
+// is guest row 320), so its top / left edge is not a surface edge and the
+// fill copies the first covered row over the neighbour tile's rows. With
+// only_at_origin the fill is suppressed whenever the applied window offset is
+// not (0, 0) (both edges: the fill is one bit). suppressed_out: the fill
+// would have applied without only_at_origin.
+constexpr bool ResolveFillHalfPixelOffset(bool resolution_scaled, bool fill_cvar,
+                                          bool half_pixel_offset_cvar, bool pixel_center_d3d_zero,
+                                          bool only_at_origin, int32_t window_offset_x,
+                                          int32_t window_offset_y, bool& suppressed_out) {
+  const bool fill =
+      resolution_scaled && fill_cvar && half_pixel_offset_cvar && pixel_center_d3d_zero;
+  suppressed_out = fill && only_at_origin && (window_offset_x != 0 || window_offset_y != 0);
+  return fill && !suppressed_out;
+}
+
 bool GetResolveInfo(const RegisterFile& regs, const memory::Memory& memory,
                     TraceWriter& trace_writer, uint32_t draw_resolution_scale_x,
                     uint32_t draw_resolution_scale_y, bool fixed_rg16_truncated_to_minus_1_to_1,

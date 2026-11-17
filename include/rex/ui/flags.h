@@ -35,6 +35,7 @@ REXCVAR_DECLARE(int32_t, monitor);
 REXCVAR_DECLARE(int32_t, video_mode_width);
 REXCVAR_DECLARE(int32_t, video_mode_height);
 REXCVAR_DECLARE(double, video_mode_refresh_rate);
+REXCVAR_DECLARE(bool, video_mode_force_hidef);
 REXCVAR_DECLARE(std::string, resolution);
 
 #if REX_HAS_D3D12

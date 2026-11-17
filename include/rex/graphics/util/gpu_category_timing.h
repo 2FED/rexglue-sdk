@@ -502,6 +502,57 @@ class GpuSurfaceAudit {
     }
   }
 
+  // M11 l107: one issued guest draw with the current key (window table of
+  // draws per surface key and window offset: draws per tile).
+  void OnDraw(const GpuSurfKey& key) {
+    if (draw_last_ < draw_key_count_ && draw_keys_[draw_last_] == key) {
+      ++draw_counts_[draw_last_];
+      return;
+    }
+    for (size_t i = 0; i < draw_key_count_; ++i) {
+      if (draw_keys_[i] == key) {
+        draw_last_ = i;
+        ++draw_counts_[i];
+        return;
+      }
+    }
+    if (draw_key_count_ < kMaxKeys) {
+      draw_last_ = draw_key_count_++;
+      draw_keys_[draw_last_] = key;
+      draw_counts_[draw_last_] = 1;
+      return;
+    }
+    ++draw_overflow_;
+  }
+  // " draws_by_key=<key>:<draws>;...(top n by draws) draws_overflow=<n>" for
+  // the window; resets the table.
+  std::string TakeDrawsByKeyField(size_t top) {
+    std::array<size_t, kMaxKeys> order;
+    for (size_t i = 0; i < draw_key_count_; ++i) {
+      order[i] = i;
+    }
+    std::sort(order.begin(), order.begin() + draw_key_count_, [this](size_t a, size_t b) {
+      if (draw_counts_[a] != draw_counts_[b]) {
+        return draw_counts_[a] > draw_counts_[b];
+      }
+      return a < b;
+    });
+    std::string field = " draws_by_key=";
+    const size_t n = std::min(top, draw_key_count_);
+    for (size_t i = 0; i < n; ++i) {
+      field += fmt::format("{}{}:{}", i ? ";" : "", FormatGpuSurfKeyText(draw_keys_[order[i]]),
+                           draw_counts_[order[i]]);
+    }
+    if (!n) {
+      field += "none";
+    }
+    field += fmt::format(" draw_keys={} draws_overflow={}", draw_key_count_, draw_overflow_);
+    draw_key_count_ = 0;
+    draw_last_ = 0;
+    draw_overflow_ = 0;
+    return field;
+  }
+
   void OnRectDraw(bool full) {
     ++counters_.rect_draws;
     counters_.rect_full += full ? 1 : 0;
@@ -551,6 +602,13 @@ class GpuSurfaceAudit {
   size_t key_count_ = 0;
   std::array<GpuSurfKey, kMaxKeys> last_keys_{};
   size_t last_key_count_ = 0;
+  std::array<GpuSurfKey, kMaxKeys> draw_keys_{};
+  std::array<uint64_t, kMaxKeys> draw_counts_{};
+  size_t draw_key_count_ = 0;
+  size_t draw_last_ = 0;
+  uint64_t draw_overflow_ = 0;
+
+  static std::string FormatGpuSurfKeyText(const GpuSurfKey& k);
 };
 
 // "p<pitch>m<samples>c<colour base>d<depth base>o<x>,<y>" (window offset signed).
@@ -562,8 +620,13 @@ inline std::string FormatGpuSurfKey(const GpuSurfKey& k) {
                      sext15(k.window_offset & 0x7FFF), sext15((k.window_offset >> 16) & 0x7FFF));
 }
 
+inline std::string GpuSurfaceAudit::FormatGpuSurfKeyText(const GpuSurfKey& k) {
+  return FormatGpuSurfKey(k);
+}
+
 // MCLA_GPU_SURF v=1: the window's audit totals and the keys of the last
-// completed frame.
+// completed frame (l107: the command processor appends
+// GpuSurfaceAudit::TakeDrawsByKeyField).
 inline std::string FormatGpuSurfLine(std::string_view reason, uint64_t seq,
                                      const GpuSurfCounters& c0, const GpuSurfCounters& c1,
                                      const std::array<GpuSurfKey, GpuSurfaceAudit::kMaxKeys>& keys,

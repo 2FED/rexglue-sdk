@@ -314,3 +314,18 @@ TEST_CASE("l107 census: the MCLA_XFER line", "[l107]") {
   REQUIRE(Contains(line, "msaa.draw.c0m2p48b0>c0m4p48b0:1:300:0.800:ow0:rt0/0:res0:su0"));
   REQUIRE_FALSE(Contains(line, "fmt.draw"));
 }
+
+TEST_CASE("l107 census: resolve half-pixel fill counters", "[l107]") {
+  XferCensus c;
+  c.RecordResolveFill(true, false);
+  c.RecordResolveFill(false, true);
+  c.RecordResolveFill(false, false);
+  REQUIRE(c.totals().resolves == 3);
+  REQUIRE(c.totals().resolves_filled == 1);
+  REQUIRE(c.totals().resolves_fill_suppressed == 1);
+  XferVerifyCounters v;
+  XferLineOptions o;
+  REQUIRE(Contains(FormatXferLine("minute", 1, c, v, o), " res_fill=n:3,filled:1,suppressed:1 "));
+  c.Reset();
+  REQUIRE(c.totals().resolves == 0);
+}

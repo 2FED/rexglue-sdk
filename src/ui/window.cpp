@@ -58,6 +58,12 @@ REXCVAR_DEFINE_DOUBLE(video_mode_refresh_rate, 60.0, "Display",
     .range(24.0, 240.0)
     .lifecycle(rex::cvar::Lifecycle::kRequiresRestart);
 
+REXCVAR_DEFINE_BOOL(video_mode_force_hidef, false, "Display",
+                    "M11 l107: report the guest video mode as HiDef (VdQueryVideoMode is_hi_def, "
+                    "VdQueryVideoFlags bit 1) whatever its size; the reported width and height "
+                    "are unchanged. Without it a mode below 1280x720 (such as 960x540) is SD")
+    .lifecycle(rex::cvar::Lifecycle::kInitOnly);
+
 namespace rex {
 namespace ui {
 
