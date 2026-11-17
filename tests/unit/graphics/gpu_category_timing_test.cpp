@@ -376,7 +376,9 @@ TEST_CASE("l105 start-up lines: MCLA_OUTPUT and MCLA_GPUCAPS", "[l105]") {
           "MCLA_OUTPUT v=1 adapter=AMD_Radeon(TM)_860M vendor=0x1002 output=DISPLAY1 "
           "same_adapter=0 refresh_hz=60 desktop=3840x2160 "
           "render_adapter=NVIDIA_GeForce_RTX_5060_Laptop_GPU render_vendor=0x10DE "
-          "containing_same=na adapters=3 swapchain=3840x2160");
+          "containing_same=na adapters=3 swapchain=3840x2160 event=create");
+  o.event = "resize";
+  REQUIRE(Contains(FormatGpuOutputLine(o), "swapchain=3840x2160 event=resize"));
   GpuOutputInfo unknown;
   REQUIRE(Contains(FormatGpuOutputLine(unknown),
                    "adapter=unknown vendor=0x0000 output=unknown "

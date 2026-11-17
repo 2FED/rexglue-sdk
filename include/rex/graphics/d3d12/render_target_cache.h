@@ -30,6 +30,7 @@
 #include <rex/graphics/pipeline/render_target/cache.h>
 #include <rex/graphics/trace_writer.h>
 #include <rex/graphics/util/draw.h>
+#include <rex/graphics/util/transfer_census.h>
 #include <rex/graphics/xenos.h>
 #include <rex/memory.h>
 #include <rex/ui/d3d12/d3d12_cpu_descriptor_pool.h>
@@ -72,6 +73,21 @@ class D3D12RenderTargetCache final : public RenderTargetCache {
   void InvalidateCommandListRenderTargets() {
     are_current_command_list_render_targets_valid_ = false;
   }
+
+  // M11 l107 (MCLA_XFER, d3d12_stencil_transfer_uniform; transfer_census.h).
+  // Before the render-target update of a guest draw: whether it is a
+  // rectangle list (the census trigger; the scissor is read only when a
+  // transfer happens).
+  void SetXferDrawPrimitive(bool rectangle_list) { xfer_draw_rectangle_list_ = rectangle_list; }
+  // After the render-target update of a guest draw (also when the l101 memo
+  // skipped it): the bound render targets this draw may write (write
+  // sequences of the census) and the stencil bits it may write (uniform
+  // stencil tracking). stencil_write_mask: front | back write masks.
+  void OnDrawRenderTargetWrites(reg::RB_DEPTHCONTROL normalized_depth_control,
+                                uint32_t normalized_color_mask, uint8_t stencil_write_mask);
+  // The MCLA_XFER v=1 line of a perf-split window; resets the window.
+  std::string TakeXferWindowLine(std::string_view reason, uint64_t seq, uint64_t frames,
+                                 double color_ms_pf, double depth_ms_pf);
 
   bool msaa_2x_supported() const { return msaa_2x_supported_; }
 
@@ -286,7 +302,20 @@ class D3D12RenderTargetCache final : public RenderTargetCache {
     uint32_t temporary_sort_index() const { return temporary_sort_index_; }
     void SetTemporarySortIndex(uint32_t index) { temporary_sort_index_ = index; }
 
+    // M11 l107: the uniform stencil state (depth only), the census write
+    // sequence (the cache's sequence number of the last possible write: a
+    // draw with writes while bound, a transfer into it, a resolve clear) and
+    // the write sequence at its last resolve dump.
+    StencilUniformState& stencil_uniform() { return stencil_uniform_; }
+    uint64_t write_seq() const { return write_seq_; }
+    void SetWriteSeq(uint64_t seq) { write_seq_ = seq; }
+    bool DumpedSinceWrite() const { return dumped_seq_ == write_seq_; }
+    void MarkDumped() { dumped_seq_ = write_seq_; }
+
    private:
+    StencilUniformState stencil_uniform_;
+    uint64_t write_seq_ = 0;
+    uint64_t dumped_seq_ = UINT64_MAX;
     Microsoft::WRL::ComPtr<ID3D12Resource> resource_;
     uint64_t tracked_bytes_ = 0;
     ui::d3d12::D3D12CpuDescriptorPool::Descriptor descriptor_draw_;
@@ -468,6 +497,13 @@ class D3D12RenderTargetCache final : public RenderTargetCache {
   struct TransferInvocation {
     Transfer transfer;
     TransferShaderKey shader_key;
+    // M11 l107 (d3d12_stencil_transfer_uniform): the stencil bits whose
+    // per-bit passes run (0xFF normally); a verify invocation draws only
+    // occlusion-counted checks of the bits in stencil_pass_mask against
+    // stencil_verify_value (d3d12_stencil_transfer_uniform_verify).
+    uint8_t stencil_pass_mask = 0xFF;
+    bool stencil_verify = false;
+    uint8_t stencil_verify_value = 0;
     TransferInvocation(const Transfer& transfer, const TransferShaderKey& shader_key)
         : transfer(transfer), shader_key(shader_key) {}
     bool operator<(const TransferInvocation& other_invocation) const {
@@ -478,6 +514,12 @@ class D3D12RenderTargetCache final : public RenderTargetCache {
       // switches.
       if (shader_key != other_invocation.shader_key) {
         return shader_key < other_invocation.shader_key;
+      }
+      if (stencil_verify != other_invocation.stencil_verify) {
+        return !stencil_verify;
+      }
+      if (stencil_pass_mask != other_invocation.stencil_pass_mask) {
+        return stencil_pass_mask > other_invocation.stencil_pass_mask;
       }
       // Host depth render targets are changed rarely if they exist, won't save
       // many binding changes, ignore them for simplicity (their existence is
@@ -496,7 +538,9 @@ class D3D12RenderTargetCache final : public RenderTargetCache {
     }
     bool CanBeMergedIntoOneDraw(const TransferInvocation& other_invocation) const {
       return shader_key == other_invocation.shader_key &&
-             transfer.AreSourcesSame(other_invocation.transfer);
+             transfer.AreSourcesSame(other_invocation.transfer) && !stencil_verify &&
+             !other_invocation.stencil_verify &&
+             stencil_pass_mask == other_invocation.stencil_pass_mask;
     }
   };
 
@@ -790,9 +834,65 @@ class D3D12RenderTargetCache final : public RenderTargetCache {
   std::unordered_map<TransferShaderKey, std::array<ID3D12PipelineState*, 8>,
                      TransferShaderKey::Hasher>
       transfer_stencil_bit_pipelines_;
+  // M11 l107: the stencil-bit pipelines with stencil disabled (no writes),
+  // for the occlusion-counted verify; created only with the verify latched.
+  std::unordered_map<TransferShaderKey, ID3D12PipelineState*, TransferShaderKey::Hasher>
+      transfer_stencil_verify_pipelines_;
 
   // Temporary storage for PerformTransfersAndResolveClears.
   std::vector<TransferInvocation> current_transfer_invocations_;
+  // M11 l107: the stencil plan of each transfer of the current destination.
+  std::vector<StencilTransferPlan> current_stencil_plans_;
+  // The plans as they would be with d3d12_stencil_transfer_uniform on (what
+  // the verify checks).
+  std::vector<StencilTransferPlan> current_stencil_candidate_plans_;
+
+  // M11 l107 census and uniform stencil (transfer_census.h).
+  // Returns the source rectangles (in the source render target) of a tile
+  // range, splitting it at the source base for EDRAM addressing wrapping.
+  uint32_t GetXferSourceRects(const Transfer& transfer, XferRect* rects_out) const;
+  static XferRtDesc XferDescOf(RenderTargetKey key) {
+    XferRtDesc d;
+    d.base_tiles = key.base_tiles;
+    d.pitch_tiles_at_32bpp = key.pitch_tiles_at_32bpp;
+    d.msaa_log2 = uint32_t(key.msaa_samples);
+    d.is_depth = key.is_depth;
+    d.format = key.resource_format;
+    return d;
+  }
+  uint64_t NextWriteSeq() { return ++xfer_write_seq_; }
+  void StencilVerifyCollect();
+  bool xfer_draw_rectangle_list_ = false;
+  // Trigger and overwrite candidates of the draw being updated (bit 0 depth,
+  // 1 + i colour i); kResolveClear outside Update.
+  XferTrigger xfer_draw_trigger_ = XferTrigger::kResolveClear;
+  uint32_t xfer_draw_overwrite_bits_ = 0;
+  bool xfer_in_update_ = false;
+  uint64_t xfer_write_seq_ = 0;
+  // Bumped by an EDRAM snapshot restore: drops every uniform stencil state.
+  uint64_t stencil_uniform_epoch_ = 1;
+  XferCensus xfer_census_;
+  XferRoundTripTracker xfer_round_trips_;
+  XferVerifyCounters xfer_verify_;
+  // d3d12_stencil_transfer_uniform_verify (latched at initialization).
+  bool stencil_verify_enabled_ = false;
+  static constexpr uint32_t kStencilVerifyCapacity = 1024;
+  static constexpr uint32_t kStencilVerifyLogLimit = 16;
+  Microsoft::WRL::ComPtr<ID3D12QueryHeap> stencil_verify_heap_;
+  Microsoft::WRL::ComPtr<ID3D12Resource> stencil_verify_readback_;
+  const uint64_t* stencil_verify_mapping_ = nullptr;
+  struct StencilVerifyPending {
+    uint64_t submission;
+    uint32_t slot;
+    uint32_t bit;
+    uint64_t expected;
+    uint32_t source_key;
+    uint32_t dest_key;
+    uint8_t value;
+  };
+  std::deque<StencilVerifyPending> stencil_verify_pending_;
+  uint32_t stencil_verify_next_slot_ = 0;
+  uint32_t stencil_verify_logged_ = 0;
 
   // Temporary storage for DumpRenderTargets.
   std::vector<ResolveCopyDumpRectangle> dump_rectangles_;

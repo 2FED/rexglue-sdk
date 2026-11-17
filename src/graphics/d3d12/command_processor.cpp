@@ -4712,6 +4712,26 @@ void D3D12CommandProcessor::PerfSplitEmit(const std::string& reason) {
                                 gpu_surf_audit_.last_keys(), gpu_surf_audit_.last_key_count()));
     gpu_surf_previous_ = gpu_surf_audit_.counters();
     gpu_surf_audit_.ResetWindowMaxima();
+    // M11 l107: the ownership-transfer census of the same window, with the
+    // transfer categories' GPU ms per measured frame when they were timed.
+    if (render_target_cache_) {
+      double xfer_color_ms = -1.0;
+      double xfer_depth_ms = -1.0;
+      const uint64_t xfer_sampled =
+          gpu_cat_times_.sampled_frames - gpu_cat_times_previous_xfer_.sampled_frames;
+      if (xfer_sampled && gpu_cat_frequency_) {
+        auto cat_ms = [&](GpuCat cat) {
+          const size_t c = size_t(cat);
+          return double(gpu_cat_times_.ticks[c] - gpu_cat_times_previous_xfer_.ticks[c]) * 1000.0 /
+                 double(gpu_cat_frequency_) / double(xfer_sampled);
+        };
+        xfer_color_ms = cat_ms(GpuCat::kTransferColor);
+        xfer_depth_ms = cat_ms(GpuCat::kTransferDepth) + cat_ms(GpuCat::kTransferStencilBit);
+      }
+      gpu_cat_times_previous_xfer_ = gpu_cat_times_;
+      REXGPU_INFO("{}", render_target_cache_->TakeXferWindowLine(reason, window.seq, options.frames,
+                                                                 xfer_color_ms, xfer_depth_ms));
+    }
   }
   rex::perf::PublishPerfSplitSnapshot(window);
   perf_split_previous_ = current;
@@ -5356,11 +5376,20 @@ bool D3D12CommandProcessor::IssueDraw(xenos::PrimitiveType primitive_type, uint3
   uint32_t normalized_color_mask =
       pixel_shader ? draw_util::GetNormalizedColorMask(regs, pixel_shader->writes_color_targets())
                    : 0;
+  // M11 l107 (MCLA_XFER): the census trigger of transfers this draw needs.
+  render_target_cache_->SetXferDrawPrimitive(primitive_type ==
+                                             xenos::PrimitiveType::kRectangleList);
   // M11 l101: d3d12_rt_update_memo may skip a no-op Update.
   if (!UpdateRenderTargetsMemo(is_rasterization_done, normalized_depth_control,
                                normalized_color_mask, *vertex_shader)) {
     return false;
   }
+  // M11 l107: what this draw may write in the bound render targets (also
+  // after a memo hit: the stencil write masks are not memo inputs).
+  render_target_cache_->OnDrawRenderTargetWrites(
+      normalized_depth_control, normalized_color_mask,
+      uint8_t(regs.Get<reg::RB_STENCILREFMASK>(XE_GPU_REG_RB_STENCILREFMASK).stencilwritemask |
+              regs.Get<reg::RB_STENCILREFMASK>(XE_GPU_REG_RB_STENCILREFMASK_BF).stencilwritemask));
   perf_chain.Mark(rex::perf::PerfPhase::kRenderTargets);
 
   // Create the pipeline (for this, need the actually used render target formats

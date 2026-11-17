@@ -623,6 +623,8 @@ struct GpuOutputInfo {
   uint32_t adapters = 0;         // adapters enumerated
   uint32_t swap_width = 0;
   uint32_t swap_height = 0;
+  // M11 l107: create (a new swap chain) or resize (ResizeBuffers).
+  std::string event = "create";
 };
 
 inline std::string FormatGpuOutputLine(const GpuOutputInfo& i) {
@@ -630,10 +632,10 @@ inline std::string FormatGpuOutputLine(const GpuOutputInfo& i) {
   return fmt::format(
       "MCLA_OUTPUT v=1 adapter={} vendor=0x{:04X} output={} same_adapter={} refresh_hz={} "
       "desktop={}x{} render_adapter={} render_vendor=0x{:04X} containing_same={} adapters={} "
-      "swapchain={}x{}",
+      "swapchain={}x{} event={}",
       GpuLineToken(i.adapter), i.vendor, GpuLineToken(i.output), tri(i.same_adapter), i.refresh_hz,
       i.desktop_width, i.desktop_height, GpuLineToken(i.render_adapter), i.render_vendor,
-      tri(i.containing_same), i.adapters, i.swap_width, i.swap_height);
+      tri(i.containing_same), i.adapters, i.swap_width, i.swap_height, GpuLineToken(i.event));
 }
 
 struct GpuCapsMsaa {

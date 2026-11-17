@@ -784,6 +784,8 @@ class D3D12CommandProcessor : public CommandProcessor {
   Microsoft::WRL::ComPtr<ID3D12Resource> gpu_cat_readback_;
   uint64_t* gpu_cat_mapping_ = nullptr;
   uint64_t gpu_cat_frequency_ = 0;
+  // M11 l107: the category times at the previous MCLA_XFER line.
+  GpuCatTimes gpu_cat_times_previous_xfer_;
   bool gpu_cat_init_failed_ = false;
   bool gpu_cat_enabled_ = false;
   int32_t gpu_cat_config_logged_ = -1;

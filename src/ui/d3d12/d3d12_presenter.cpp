@@ -82,9 +82,17 @@ std::string MclaWideToUtf8(const wchar_t* text) {
 
 // M11 l105: MCLA_OUTPUT v=1 (gpu_category_timing.h): the adapter that owns
 // the monitor the window is on, against the adapter that renders.
+// M11 l107: also after every swap-chain resize (a window resize or a
+// fullscreen transition), event=resize, with the monitor the window is on
+// at that moment.
+constexpr uint32_t kMclaOutputResizeLines = 32;
+uint32_t mcla_output_resize_lines = 0;  // UI thread only
+
 void LogMclaOutput(IDXGIFactory2* factory, ID3D12Device* device, HWND hwnd,
-                   IDXGISwapChain1* swap_chain, uint32_t swap_width, uint32_t swap_height) {
+                   IDXGISwapChain1* swap_chain, uint32_t swap_width, uint32_t swap_height,
+                   const char* event) {
   rex::graphics::GpuOutputInfo info;
+  info.event = event;
   info.swap_width = swap_width;
   info.swap_height = swap_height;
   const LUID render_luid = device->GetAdapterLuid();
@@ -483,6 +491,19 @@ D3D12Presenter::ConnectOrReconnectPaintingToSurfaceFromUIThread(Surface& new_sur
       if (swap_chain_resized) {
         paint_context_.swap_chain_width = new_swap_chain_width;
         paint_context_.swap_chain_height = new_swap_chain_height;
+#if WINAPI_FAMILY_PARTITION(WINAPI_PARTITION_DESKTOP | WINAPI_PARTITION_GAMES)
+        // M11 l107: the output again after the resize (once per change; at
+        // most kMclaOutputResizeLines per session, so a dragged window edge
+        // cannot flood the log).
+        if (new_surface.GetType() == Surface::kTypeIndex_Win32Hwnd &&
+            mcla_output_resize_lines < kMclaOutputResizeLines) {
+          ++mcla_output_resize_lines;
+          LogMclaOutput(provider_.GetDXGIFactory(), provider_.GetDevice(),
+                        static_cast<const Win32HwndSurface&>(new_surface).hwnd(),
+                        paint_context_.swap_chain.Get(), uint32_t(new_swap_chain_width),
+                        uint32_t(new_swap_chain_height), "resize");
+        }
+#endif
       }
     }
     if (!swap_chain_resized) {
@@ -539,7 +560,7 @@ D3D12Presenter::ConnectOrReconnectPaintingToSurfaceFromUIThread(Surface& new_sur
         dxgi_factory->MakeWindowAssociation(surface_hwnd, DXGI_MWA_NO_ALT_ENTER);
         // M11 l105: which adapter owns the output (once per new swap chain).
         LogMclaOutput(dxgi_factory, provider_.GetDevice(), surface_hwnd, swap_chain_1.Get(),
-                      uint32_t(new_swap_chain_width), uint32_t(new_swap_chain_height));
+                      uint32_t(new_swap_chain_width), uint32_t(new_swap_chain_height), "create");
       } break;
 #endif
       default:
