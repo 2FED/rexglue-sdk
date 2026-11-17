@@ -31,6 +31,7 @@
 #include <rex/graphics/trace_writer.h>
 #include <rex/graphics/util/draw.h>
 #include <rex/graphics/util/transfer_census.h>
+#include <rex/graphics/util/transfer_elision.h>
 #include <rex/graphics/xenos.h>
 #include <rex/memory.h>
 #include <rex/ui/d3d12/d3d12_cpu_descriptor_pool.h>
@@ -78,7 +79,30 @@ class D3D12RenderTargetCache final : public RenderTargetCache {
   // Before the render-target update of a guest draw: whether it is a
   // rectangle list (the census trigger; the scissor is read only when a
   // transfer happens).
-  void SetXferDrawPrimitive(bool rectangle_list) { xfer_draw_rectangle_list_ = rectangle_list; }
+  // M11 l108: also starts the transfer-elision state of the draw.
+  void SetXferDrawPrimitive(bool rectangle_list) {
+    xfer_draw_rectangle_list_ = rectangle_list;
+    elide_desc_ = ElideDescriptor();
+    elide_evaluated_ = false;
+    elide_applied_ = false;
+    elide_query_open_ = false;
+  }
+  // M11 l108 (d3d12_transfer_elide_full_overwrite, transfer_elision.h).
+  // Whether the elision or its verify is on (the proof is evaluated only
+  // then).
+  bool ElideActive() const;
+  // A rectangle-list draw whose render-target update the l101 memo skipped.
+  void NoteElideMemoHit();
+  // The draw after the update was not issued: performs the transfers the
+  // elision left out (all of the update's transfers again; idempotent).
+  void RestoreElidedTransfers();
+  // Around the draw command: the verify's occlusion query of a draw with a
+  // proof (guest_query_active: a guest occlusion query is open, not nested).
+  void ElideVerifyBeginDraw(bool guest_query_active);
+  void ElideVerifyEndDraw();
+  // The MCLA_XFER_ELIDE v=1 line of a perf-split window (empty while the
+  // elision and its verify are off); resets the window.
+  std::string TakeElideWindowLine(std::string_view reason, uint64_t seq, uint64_t frames);
   // After the render-target update of a guest draw (also when the l101 memo
   // skipped it): the bound render targets this draw may write (write
   // sequences of the census) and the stencil bits it may write (uniform
@@ -893,6 +917,34 @@ class D3D12RenderTargetCache final : public RenderTargetCache {
   std::deque<StencilVerifyPending> stencil_verify_pending_;
   uint32_t stencil_verify_next_slot_ = 0;
   uint32_t stencil_verify_logged_ = 0;
+
+  // M11 l108 transfer elision (transfer_elision.h). The proof of the draw
+  // being updated (planes 0 when nothing is proven or not evaluated).
+  void ElideVerifyCollect();
+  ElideDescriptor elide_desc_;
+  bool elide_evaluated_ = false;  // the proof ran for this draw (it needs transfers)
+  bool elide_applied_ = false;    // transfers of this draw were cut
+  bool elide_restoring_ = false;  // RestoreElidedTransfers is running
+  bool elide_query_open_ = false;
+  uint32_t elide_query_slot_ = 0;
+  ElideCounters elide_counters_;
+  // d3d12_transfer_elide_full_overwrite_verify (latched at initialization).
+  bool elide_verify_enabled_ = false;
+  static constexpr uint32_t kElideVerifyCapacity = 1024;
+  static constexpr uint32_t kElideVerifyLogLimit = 16;
+  Microsoft::WRL::ComPtr<ID3D12QueryHeap> elide_verify_heap_;
+  Microsoft::WRL::ComPtr<ID3D12Resource> elide_verify_readback_;
+  const uint64_t* elide_verify_mapping_ = nullptr;
+  struct ElideVerifyPending {
+    uint64_t submission;
+    uint32_t slot;
+    uint64_t expected;
+    uint32_t planes;
+    ElideRect rect;
+  };
+  std::deque<ElideVerifyPending> elide_verify_pending_;
+  uint32_t elide_verify_next_slot_ = 0;
+  uint32_t elide_verify_logged_ = 0;
 
   // Temporary storage for DumpRenderTargets.
   std::vector<ResolveCopyDumpRectangle> dump_rectangles_;

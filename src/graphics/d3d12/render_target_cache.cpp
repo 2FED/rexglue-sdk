@@ -63,6 +63,22 @@ REXCVAR_DEFINE_BOOL(d3d12_stencil_transfer_uniform_verify, false, "GPU/D3D12",
                     "uniform assumption (MCLA_XFER verify=, MCLA_XFER_VERIFY lines on a mismatch). "
                     "Measurement only: as costly as the skipped passes. Read at start-up")
     .lifecycle(rex::cvar::Lifecycle::kInitOnly);
+REXCVAR_DEFINE_BOOL(
+    d3d12_transfer_elide_full_overwrite, false, "GPU/D3D12",
+    "M11 l108: leave out the part of a draw-triggered ownership transfer that the "
+    "same draw provably overwrites in every sample (a single screen rectangle "
+    "covering the scissor, no kill / alpha test / alpha to coverage, depth and "
+    "stencil tests ALWAYS; per plane: colour mask and no blending, z write, "
+    "stencil REPLACE / ZERO with mask 0xFF; see transfer_elision.h). Ownership "
+    "changes as before. Read at every draw that needs transfers; ignored while "
+    "d3d12_transfer_elide_full_overwrite_verify is on. Counters in MCLA_XFER_ELIDE");
+REXCVAR_DEFINE_BOOL(d3d12_transfer_elide_full_overwrite_verify, false, "GPU/D3D12",
+                    "M11 l108: audit of d3d12_transfer_elide_full_overwrite: every transfer is "
+                    "performed, MCLA_XFER_ELIDE counts what the elision would leave out, and an "
+                    "occlusion query around each draw with a proof checks that it writes every "
+                    "sample of the proven rectangle (check=bad must stay 0; MCLA_XFER_ELIDE_VERIFY "
+                    "lines on a mismatch). Read at start-up")
+    .lifecycle(rex::cvar::Lifecycle::kInitOnly);
 
 namespace rex::graphics::d3d12 {
 
@@ -420,6 +436,33 @@ bool D3D12RenderTargetCache::Initialize() {
       stencil_verify_readback_.Reset();
       stencil_verify_heap_.Reset();
       REXGPU_ERROR("D3D12RenderTargetCache: failed to create the stencil verify queries");
+    }
+  }
+
+  // M11 l108: the occlusion queries of d3d12_transfer_elide_full_overwrite_verify.
+  elide_verify_enabled_ = false;
+  if (REXCVAR_GET(d3d12_transfer_elide_full_overwrite_verify) &&
+      path_ == Path::kHostRenderTargets) {
+    D3D12_QUERY_HEAP_DESC elide_heap_desc = {};
+    elide_heap_desc.Type = D3D12_QUERY_HEAP_TYPE_OCCLUSION;
+    elide_heap_desc.Count = kElideVerifyCapacity;
+    D3D12_RESOURCE_DESC elide_buffer_desc;
+    ui::d3d12::util::FillBufferResourceDesc(
+        elide_buffer_desc, sizeof(uint64_t) * kElideVerifyCapacity, D3D12_RESOURCE_FLAG_NONE);
+    void* elide_mapping = nullptr;
+    D3D12_RANGE elide_read_range = {0, sizeof(uint64_t) * kElideVerifyCapacity};
+    if (SUCCEEDED(device->CreateQueryHeap(&elide_heap_desc, IID_PPV_ARGS(&elide_verify_heap_))) &&
+        SUCCEEDED(device->CreateCommittedResource(
+            &ui::d3d12::util::kHeapPropertiesReadback, provider.GetHeapFlagCreateNotZeroed(),
+            &elide_buffer_desc, D3D12_RESOURCE_STATE_COPY_DEST, nullptr,
+            IID_PPV_ARGS(&elide_verify_readback_))) &&
+        SUCCEEDED(elide_verify_readback_->Map(0, &elide_read_range, &elide_mapping))) {
+      elide_verify_mapping_ = reinterpret_cast<const uint64_t*>(elide_mapping);
+      elide_verify_enabled_ = true;
+    } else {
+      elide_verify_readback_.Reset();
+      elide_verify_heap_.Reset();
+      REXGPU_ERROR("D3D12RenderTargetCache: failed to create the transfer elision verify queries");
     }
   }
 
@@ -1100,6 +1143,15 @@ void D3D12RenderTargetCache::Shutdown(bool from_destructor) {
   stencil_verify_readback_.Reset();
   stencil_verify_heap_.Reset();
   stencil_verify_enabled_ = false;
+  // M11 l108: the transfer elision verify queries.
+  elide_verify_pending_.clear();
+  if (elide_verify_readback_ && elide_verify_mapping_) {
+    elide_verify_readback_->Unmap(0, nullptr);
+  }
+  elide_verify_mapping_ = nullptr;
+  elide_verify_readback_.Reset();
+  elide_verify_heap_.Reset();
+  elide_verify_enabled_ = false;
 
   for (const auto& transfer_pipeline_array_pair : transfer_stencil_bit_pipelines_) {
     for (ID3D12PipelineState* transfer_pipeline : transfer_pipeline_array_pair.second) {
@@ -1156,6 +1208,112 @@ void D3D12RenderTargetCache::CompletedSubmissionUpdated() {
     transfer_vertex_buffer_pool_->Reclaim(command_processor_.GetCompletedSubmission());
   }
   StencilVerifyCollect();
+  ElideVerifyCollect();
+}
+
+bool D3D12RenderTargetCache::ElideActive() const {
+  return elide_verify_enabled_ || REXCVAR_GET(d3d12_transfer_elide_full_overwrite);
+}
+
+void D3D12RenderTargetCache::NoteElideMemoHit() {
+  if (xfer_draw_rectangle_list_ && GetPath() == Path::kHostRenderTargets && ElideActive()) {
+    ++elide_counters_.refusals[size_t(ElideRefusal::kMemo)];
+  }
+}
+
+void D3D12RenderTargetCache::RestoreElidedTransfers() {
+  // M11 l108: the draw whose transfers were cut was not issued (pipeline still
+  // being created, a failure after the update): perform all of its transfers
+  // now, as the update would have. Nothing has drawn since the update, so the
+  // sources still hold the data, and repeating the parts already copied gives
+  // the same values (with a host depth copy as well: the stored host depth
+  // either matched the EDRAM depth, then it is kept again, or it was replaced
+  // by the EDRAM depth, which matches it).
+  if (!elide_applied_ || GetPath() != Path::kHostRenderTargets) {
+    return;
+  }
+  elide_applied_ = false;
+  ++elide_counters_.restored;
+  elide_restoring_ = true;
+  PerformTransfersAndResolveClears(1 + xenos::kMaxColorRenderTargets,
+                                   last_update_accumulated_render_targets(),
+                                   last_update_transfers());
+  elide_restoring_ = false;
+}
+
+void D3D12RenderTargetCache::ElideVerifyBeginDraw(bool guest_query_active) {
+  elide_query_open_ = false;
+  if (!elide_verify_enabled_ || !elide_evaluated_ || !elide_desc_.planes) {
+    return;
+  }
+  if (guest_query_active || !elide_verify_heap_ ||
+      elide_verify_pending_.size() >= kElideVerifyCapacity) {
+    ++elide_counters_.lost;
+    return;
+  }
+  elide_query_slot_ = elide_verify_next_slot_;
+  elide_verify_next_slot_ = (elide_verify_next_slot_ + 1) % kElideVerifyCapacity;
+  command_processor_.GetDeferredCommandList().D3DBeginQuery(
+      elide_verify_heap_.Get(), D3D12_QUERY_TYPE_OCCLUSION, elide_query_slot_);
+  elide_query_open_ = true;
+}
+
+void D3D12RenderTargetCache::ElideVerifyEndDraw() {
+  if (!elide_query_open_) {
+    return;
+  }
+  elide_query_open_ = false;
+  DeferredCommandList& command_list = command_processor_.GetDeferredCommandList();
+  command_list.D3DEndQuery(elide_verify_heap_.Get(), D3D12_QUERY_TYPE_OCCLUSION, elide_query_slot_);
+  command_list.D3DResolveQueryData(elide_verify_heap_.Get(), D3D12_QUERY_TYPE_OCCLUSION,
+                                   elide_query_slot_, 1, elide_verify_readback_.Get(),
+                                   uint64_t(elide_query_slot_) * sizeof(uint64_t));
+  ElideVerifyPending pending;
+  pending.submission = command_processor_.GetCurrentSubmission();
+  pending.slot = elide_query_slot_;
+  pending.expected = elide_desc_.samples;
+  pending.planes = elide_desc_.planes;
+  pending.rect = elide_desc_.rect;
+  elide_verify_pending_.push_back(pending);
+}
+
+void D3D12RenderTargetCache::ElideVerifyCollect() {
+  // M11 l108: the draw must have written every sample of its proven rectangle.
+  const uint64_t completed = command_processor_.GetCompletedSubmission();
+  while (!elide_verify_pending_.empty() && elide_verify_pending_.front().submission <= completed) {
+    const ElideVerifyPending p = elide_verify_pending_.front();
+    elide_verify_pending_.pop_front();
+    if (!elide_verify_mapping_) {
+      continue;
+    }
+    const uint64_t got = elide_verify_mapping_[p.slot];
+    ++elide_counters_.checks;
+    if (got == p.expected) {
+      ++elide_counters_.ok;
+      continue;
+    }
+    ++elide_counters_.bad;
+    if (elide_verify_logged_ < kElideVerifyLogLimit) {
+      ++elide_verify_logged_;
+      REXGPU_WARN(
+          "MCLA_XFER_ELIDE_VERIFY v=1 result=bad expected={} got={} planes=0x{:X} "
+          "rect={},{},{}x{}",
+          p.expected, got, p.planes, p.rect.x, p.rect.y, p.rect.width, p.rect.height);
+    }
+  }
+}
+
+std::string D3D12RenderTargetCache::TakeElideWindowLine(std::string_view reason, uint64_t seq,
+                                                        uint64_t frames) {
+  if (!ElideActive()) {
+    elide_counters_ = ElideCounters();
+    return std::string();
+  }
+  std::string line =
+      FormatElideLine(reason, seq, frames, REXCVAR_GET(d3d12_transfer_elide_full_overwrite),
+                      elide_verify_enabled_, elide_counters_);
+  elide_counters_ = ElideCounters();
+  return line;
 }
 
 void D3D12RenderTargetCache::StencilVerifyCollect() {
@@ -1305,6 +1463,14 @@ bool D3D12RenderTargetCache::Update(bool is_rasterization_done,
               blend.alpha_comb_fcn == xenos::BlendOp::kAdd) {
             xfer_draw_overwrite_bits_ |= uint32_t(1) << (1 + i);
           }
+        }
+        // M11 l108 (d3d12_transfer_elide_full_overwrite): the full-overwrite
+        // proof of this draw, only for rectangle lists that need transfers.
+        if (xfer_draw_rectangle_list_ && ElideActive()) {
+          elide_desc_ = command_processor_.ProveFullOverwriteForCurrentDraw(
+              normalized_depth_control, normalized_color_mask);
+          elide_evaluated_ = true;
+          ElideCountDescriptor(elide_counters_, elide_desc_);
         }
       }
       xfer_in_update_ = true;
@@ -4796,9 +4962,11 @@ void D3D12RenderTargetCache::PerformTransfersAndResolveClears(
           }
           current_stencil_plans_.push_back(plan);
           current_stencil_candidate_plans_.push_back(candidate_plan);
-          xfer_census_.Record(record);
-          xfer_round_trips_.Add(source_rt_key.key, dest_rt_key.key, transfer.start_tiles,
-                                transfer.end_tiles, source_d3d12_rt.write_seq(), dest_seq_after);
+          if (!elide_restoring_) {
+            xfer_census_.Record(record);
+            xfer_round_trips_.Add(source_rt_key.key, dest_rt_key.key, transfer.start_tiles,
+                                  transfer.end_tiles, source_d3d12_rt.write_seq(), dest_seq_after);
+          }
         }
         dest_d3d12_rt.SetWriteSeq(dest_seq_after);
         if (dest_rt_key.is_depth) {
@@ -4810,6 +4978,90 @@ void D3D12RenderTargetCache::PerformTransfersAndResolveClears(
       // Gather shader keys and sort to reduce pipeline state and binding
       // switches. Also gather stencil rectangles to clear if needed.
       bool need_stencil_bit_draws = dest_rt_key.is_depth && !use_stencil_reference_output_;
+
+      // M11 l108 (d3d12_transfer_elide_full_overwrite): the rectangle the
+      // triggering draw overwrites in every sample is cut out of the transfers
+      // of the covered planes (the colour or depth copy: cut_main; the stencil
+      // clear and bit passes: cut_stencil). The verify only counts.
+      Transfer::Rectangle elide_rect;
+      const Transfer::Rectangle* cut_main = resolve_clear_rectangle;
+      const Transfer::Rectangle* cut_stencil = resolve_clear_rectangle;
+      if (xfer_in_update_ && elide_evaluated_ && !elide_restoring_) {
+        const ElideCuts cuts = ElideCutsForDest(elide_desc_.planes, dest_rt_key.is_depth,
+                                                i ? i - 1 : 0, use_stencil_reference_output_);
+        elide_rect.x_pixels = elide_desc_.rect.x;
+        elide_rect.y_pixels = elide_desc_.rect.y;
+        elide_rect.width_pixels = elide_desc_.rect.width;
+        elide_rect.height_pixels = elide_desc_.rect.height;
+        const uint64_t elide_sample_factor =
+            uint64_t(draw_resolution_scale_x()) * draw_resolution_scale_y() *
+            ((dest_rt_key.msaa_samples == xenos::MsaaSamples::k2X && !msaa_2x_supported_)
+                 ? 2
+                 : (uint64_t(1) << uint32_t(dest_rt_key.msaa_samples)));
+        auto rect_pixels = [&](const Transfer& transfer, const Transfer::Rectangle* cutout) {
+          Transfer::Rectangle rects[Transfer::kMaxRectanglesWithCutout];
+          const uint32_t count =
+              transfer.GetRectangles(dest_rt_key.base_tiles, dest_pitch_tiles,
+                                     dest_rt_key.msaa_samples, dest_is_64bpp, rects, cutout);
+          uint64_t pixels = 0;
+          for (uint32_t k = 0; k < count; ++k) {
+            pixels += uint64_t(rects[k].width_pixels) * rects[k].height_pixels;
+          }
+          return pixels;
+        };
+        bool elide_any_cut = false;
+        for (size_t k = 0; k < current_transfers.size(); ++k) {
+          const Transfer& transfer = current_transfers[k];
+          const uint64_t full = rect_pixels(transfer, nullptr);
+          ++elide_counters_.xfers;
+          elide_counters_.samples += full * elide_sample_factor;
+          if (!cuts.main && !cuts.stencil) {
+            continue;
+          }
+          const uint64_t left_main = cuts.main ? rect_pixels(transfer, &elide_rect) : full;
+          const uint64_t left_stencil =
+              (need_stencil_bit_draws && cuts.stencil) ? rect_pixels(transfer, &elide_rect) : full;
+          const uint64_t cut_main_pixels = full - left_main;
+          const uint64_t cut_stencil_pixels = need_stencil_bit_draws ? full - left_stencil : 0;
+          if (cut_main_pixels || cut_stencil_pixels) {
+            elide_any_cut = true;
+            ++elide_counters_.xfers_cut;
+          }
+          const bool whole = left_main == 0 && (!need_stencil_bit_draws || left_stencil == 0);
+          if (whole) {
+            ++elide_counters_.xfers_whole;
+          }
+          if (!dest_rt_key.is_depth) {
+            elide_counters_.cut_color += cut_main_pixels * elide_sample_factor;
+          } else {
+            elide_counters_.cut_depth += cut_main_pixels * elide_sample_factor;
+            elide_counters_.cut_stencil +=
+                (need_stencil_bit_draws ? cut_stencil_pixels : cut_main_pixels) *
+                elide_sample_factor;
+            if (need_stencil_bit_draws && cuts.stencil && !left_stencil &&
+                k < current_stencil_plans_.size()) {
+              elide_counters_.stencil_passes +=
+                  uint32_t(std::popcount(current_stencil_plans_[k].pass_mask));
+            }
+          }
+        }
+        if (elide_any_cut && !elide_verify_enabled_ &&
+            REXCVAR_GET(d3d12_transfer_elide_full_overwrite)) {
+          if (cuts.main) {
+            cut_main = &elide_rect;
+          }
+          if (cuts.stencil) {
+            cut_stencil = &elide_rect;
+          }
+          elide_applied_ = true;
+        }
+      }
+      auto invocation_cutout = [&](const TransferInvocation& invocation) {
+        return (invocation.shader_key.mode == TransferMode::kDepthToStencilBit ||
+                invocation.shader_key.mode == TransferMode::kColorToStencilBit)
+                   ? cut_stencil
+                   : cut_main;
+      };
       current_transfer_invocations_.clear();
       current_transfer_invocations_.reserve(current_transfers.size()
                                             << uint32_t(need_stencil_bit_draws));
@@ -4860,9 +5112,14 @@ void D3D12RenderTargetCache::PerformTransfersAndResolveClears(
             new_transfer_shader_key.mode = source_rt_key.is_depth
                                                ? TransferMode::kDepthToStencilBit
                                                : TransferMode::kColorToStencilBit;
-            stencil_clear_rectangle_count += transfer.GetRectangles(
+            // M11 l108: nothing left of the stencil after the cut.
+            const uint32_t stencil_rectangles = transfer.GetRectangles(
                 dest_rt_key.base_tiles, dest_pitch_tiles, dest_rt_key.msaa_samples, dest_is_64bpp,
-                nullptr, resolve_clear_rectangle);
+                nullptr, cut_stencil);
+            if (!stencil_rectangles) {
+              continue;
+            }
+            stencil_clear_rectangle_count += stencil_rectangles;
           } else {
             if (dest_rt_key.is_depth) {
               if (host_depth_source_d3d12_rt) {
@@ -4904,6 +5161,12 @@ void D3D12RenderTargetCache::PerformTransfersAndResolveClears(
             bit_invocation.stencil_pass_mask = plan.pass_mask;
             continue;
           }
+          // M11 l108: nothing left of the colour / depth copy after the cut.
+          if (cut_main != resolve_clear_rectangle &&
+              !transfer.GetRectangles(dest_rt_key.base_tiles, dest_pitch_tiles,
+                                      dest_rt_key.msaa_samples, dest_is_64bpp, nullptr, cut_main)) {
+            continue;
+          }
           current_transfer_invocations_.emplace_back(transfer, new_transfer_shader_key);
         }
       }
@@ -4931,7 +5194,7 @@ void D3D12RenderTargetCache::PerformTransfersAndResolveClears(
           if (current_stencil_plans_[k].clear_value == stencil_clear_value) {
             stencil_clear_value_rectangle_count += current_transfers[k].GetRectangles(
                 dest_rt_key.base_tiles, dest_pitch_tiles, dest_rt_key.msaa_samples, dest_is_64bpp,
-                nullptr, resolve_clear_rectangle);
+                nullptr, cut_stencil);
           }
         }
         if (!stencil_clear_value_rectangle_count) {
@@ -4950,7 +5213,7 @@ void D3D12RenderTargetCache::PerformTransfersAndResolveClears(
           Transfer::Rectangle transfer_stencil_clear_rectangles[Transfer::kMaxRectanglesWithCutout];
           uint32_t transfer_stencil_clear_rectangle_count = transfer.GetRectangles(
               dest_rt_key.base_tiles, dest_pitch_tiles, dest_rt_key.msaa_samples, dest_is_64bpp,
-              transfer_stencil_clear_rectangles, resolve_clear_rectangle);
+              transfer_stencil_clear_rectangles, cut_stencil);
           for (uint32_t j = 0; j < transfer_stencil_clear_rectangle_count; ++j) {
             const Transfer::Rectangle& stencil_clear_rectangle =
                 transfer_stencil_clear_rectangles[j];
@@ -5001,7 +5264,7 @@ void D3D12RenderTargetCache::PerformTransfersAndResolveClears(
         auto it_merged_first = it, it_merged_last = it;
         uint32_t transfer_rectangle_count = transfer_invocation_first.transfer.GetRectangles(
             dest_rt_key.base_tiles, dest_pitch_tiles, dest_rt_key.msaa_samples, dest_is_64bpp,
-            nullptr, resolve_clear_rectangle);
+            nullptr, invocation_cutout(transfer_invocation_first));
         for (auto it_merge = std::next(it_merged_first);
              it_merge != current_transfer_invocations_.cend(); ++it_merge) {
           if (!transfer_invocation_first.CanBeMergedIntoOneDraw(*it_merge)) {
@@ -5009,7 +5272,7 @@ void D3D12RenderTargetCache::PerformTransfersAndResolveClears(
           }
           transfer_rectangle_count += it_merge->transfer.GetRectangles(
               dest_rt_key.base_tiles, dest_pitch_tiles, dest_rt_key.msaa_samples, dest_is_64bpp,
-              nullptr, resolve_clear_rectangle);
+              nullptr, invocation_cutout(*it_merge));
           it_merged_last = it_merge;
         }
         assert_not_zero(transfer_rectangle_count);
@@ -5084,7 +5347,7 @@ void D3D12RenderTargetCache::PerformTransfersAndResolveClears(
           Transfer::Rectangle transfer_invocation_rectangles[Transfer::kMaxRectanglesWithCutout];
           uint32_t transfer_invocation_rectangle_count = it_merged->transfer.GetRectangles(
               dest_rt_key.base_tiles, dest_pitch_tiles, dest_rt_key.msaa_samples, dest_is_64bpp,
-              transfer_invocation_rectangles, resolve_clear_rectangle);
+              transfer_invocation_rectangles, invocation_cutout(*it_merged));
           assert_not_zero(transfer_invocation_rectangle_count);
           for (uint32_t j = 0; j < transfer_invocation_rectangle_count; ++j) {
             const Transfer::Rectangle& transfer_rectangle = transfer_invocation_rectangles[j];
@@ -5297,7 +5560,7 @@ void D3D12RenderTargetCache::PerformTransfersAndResolveClears(
           Transfer::Rectangle verify_rectangles[Transfer::kMaxRectanglesWithCutout];
           uint32_t verify_rectangle_count = it->transfer.GetRectangles(
               dest_rt_key.base_tiles, dest_pitch_tiles, dest_rt_key.msaa_samples, dest_is_64bpp,
-              verify_rectangles, resolve_clear_rectangle);
+              verify_rectangles, cut_stencil);
           uint64_t verify_pixels = 0;
           for (uint32_t k = 0; k < verify_rectangle_count; ++k) {
             verify_pixels +=

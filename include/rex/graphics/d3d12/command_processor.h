@@ -58,6 +58,8 @@
 #include <rex/graphics/util/vram_census.h>
 #include <rex/perf/frame_hitch.h>
 #include <rex/graphics/util/submission_stats.h>
+#include <rex/graphics/util/transfer_elision.h>
+#include <rex/graphics/pipeline/shader/interpreter.h>
 #include <rex/graphics/xenos.h>
 #include <rex/memory/read_watch.h>
 #include <rex/perf/perf_split.h>
@@ -96,6 +98,12 @@ class D3D12CommandProcessor : public CommandProcessor {
 
   // Returns the deferred drawing command list for the currently open
   // submission.
+  // M11 l108 (d3d12_transfer_elide_full_overwrite, transfer_elision.h): the
+  // full-overwrite proof of the guest draw being issued; called by the
+  // render-target cache from Update when the draw needs transfers.
+  ElideDescriptor ProveFullOverwriteForCurrentDraw(reg::RB_DEPTHCONTROL normalized_depth_control,
+                                                   uint32_t normalized_color_mask);
+
   DeferredCommandList& GetDeferredCommandList() {
     assert_true(submission_open_);
     return deferred_command_list_;
@@ -1332,6 +1340,19 @@ class D3D12CommandProcessor : public CommandProcessor {
     uint32_t size = UINT32_MAX;
   };
   std::array<VertexBufferState, 96> vertex_buffer_states_{};
+
+  // M11 l108: the inputs of ProveFullOverwriteForCurrentDraw, set by IssueDraw
+  // before the render-target update.
+  struct ElideDrawInputs {
+    const Shader* vertex_shader = nullptr;
+    const Shader* pixel_shader = nullptr;
+    xenos::PrimitiveType primitive_type = xenos::PrimitiveType::kNone;
+    uint32_t index_count = 0;
+    bool indexed = false;
+    bool major_mode_explicit = false;
+    bool memexport = false;
+  } elide_draw_;
+  std::unique_ptr<ShaderInterpreter> elide_interpreter_;
   uint64_t vertex_buffers_in_sync_[2] = {};
 
   std::atomic<bool> pix_capture_requested_ = false;

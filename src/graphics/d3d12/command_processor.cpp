@@ -2523,6 +2523,8 @@ bool D3D12CommandProcessor::UpdateRenderTargetsMemo(bool is_rasterization_done,
   const bool hit = rt_update_memo_.Decide(in, RtUpdateContextNow(), rt_memo_counters_);
   if (hit && !options.verify) {
     // Update would be a no-op (cp_l101_levers.h, section 2).
+    // M11 l108: no transfers, so nothing to elide (MCLA_XFER_ELIDE memo=).
+    render_target_cache_->NoteElideMemoHit();
     return true;
   }
   RtUpdateState before;
@@ -4733,6 +4735,12 @@ void D3D12CommandProcessor::PerfSplitEmit(const std::string& reason) {
       gpu_cat_times_previous_xfer_ = gpu_cat_times_;
       REXGPU_INFO("{}", render_target_cache_->TakeXferWindowLine(reason, window.seq, options.frames,
                                                                  xfer_color_ms, xfer_depth_ms));
+      // M11 l108: MCLA_XFER_ELIDE while the elision or its verify is on.
+      const std::string elide_line =
+          render_target_cache_->TakeElideWindowLine(reason, window.seq, options.frames);
+      if (!elide_line.empty()) {
+        REXGPU_INFO("{}", elide_line);
+      }
     }
   }
   rex::perf::PublishPerfSplitSnapshot(window);
@@ -5248,6 +5256,163 @@ void D3D12CommandProcessor::ObserveAlwaysPipelineWait() {
       stats.max_ms, stats.timeouts, stats.failed, stats.budget_skips);
 }
 
+namespace {
+// M11 l108: the position and vertex-kill exports of one interpreted vertex.
+class ElidePositionExportSink : public ShaderInterpreter::ExportSink {
+ public:
+  void Export(ucode::ExportRegister export_register, const float* value,
+              uint32_t value_mask) override {
+    if (export_register == ucode::ExportRegister::kVSPosition) {
+      for (uint32_t i = 0; i < 4; ++i) {
+        if (value_mask & (uint32_t(1) << i)) {
+          position_[i] = value[i];
+          position_mask_ |= uint32_t(1) << i;
+        }
+      }
+    } else if (export_register == ucode::ExportRegister::kVSPointSizeEdgeFlagKillVertex) {
+      if (value_mask & 0b0100) {
+        // As DrawExtentEstimator: any bit but the sign kills the vertex.
+        killed_ = (rex::memory::Reinterpret<uint32_t>(value[2]) & ~(UINT32_C(1) << 31)) != 0;
+      }
+    }
+  }
+  void Reset() {
+    position_mask_ = 0;
+    killed_ = false;
+  }
+  ElideVertex Take() const {
+    ElideVertex v;
+    v.position = position_mask_ == 0b1111;
+    v.killed = killed_;
+    v.x = position_[0];
+    v.y = position_[1];
+    v.z = position_[2];
+    v.w = position_[3];
+    return v;
+  }
+
+ private:
+  float position_[4] = {};
+  uint32_t position_mask_ = 0;
+  bool killed_ = false;
+};
+}  // namespace
+
+ElideDescriptor D3D12CommandProcessor::ProveFullOverwriteForCurrentDraw(
+    reg::RB_DEPTHCONTROL normalized_depth_control, uint32_t normalized_color_mask) {
+  // M11 l108: gathers the state of transfer_elision.h ProveFullOverwrite;
+  // the vertex shader runs on the CPU only when the rest can still pass.
+  const RegisterFile& regs = *register_file_;
+  ElideDrawState s;
+  const auto vgt_draw_initiator = regs.Get<reg::VGT_DRAW_INITIATOR>();
+  s.rectangle_list = elide_draw_.primitive_type == xenos::PrimitiveType::kRectangleList &&
+                     elide_draw_.vertex_shader != nullptr;
+  s.auto_index =
+      !elide_draw_.indexed && vgt_draw_initiator.source_select == xenos::SourceSelect::kAutoIndex;
+  s.vertex_count = elide_draw_.index_count;
+  s.tessellated =
+      elide_draw_.major_mode_explicit && regs.Get<reg::VGT_OUTPUT_PATH_CNTL>().path_select ==
+                                             xenos::VGTOutputPath::kTessellationEnable;
+  s.memexport = elide_draw_.memexport;
+  const auto pa_cl_vte_cntl = regs.Get<reg::PA_CL_VTE_CNTL>();
+  s.xy_divided = pa_cl_vte_cntl.vtx_xy_fmt != 0;
+  s.z_divided = pa_cl_vte_cntl.vtx_z_fmt != 0;
+  s.w_not_reciprocal = pa_cl_vte_cntl.vtx_w0_fmt != 0;
+  const auto pa_cl_clip_cntl = regs.Get<reg::PA_CL_CLIP_CNTL>();
+  s.clip_disable = pa_cl_clip_cntl.clip_disable != 0;
+  s.user_clip_planes = pa_cl_clip_cntl.ucp_ena;
+  const uint32_t draw_resolution_scale_x = texture_cache_->draw_resolution_scale_x();
+  const uint32_t draw_resolution_scale_y = texture_cache_->draw_resolution_scale_y();
+  s.scale_x = draw_resolution_scale_x;
+  s.scale_y = draw_resolution_scale_y;
+  // The host viewport exactly as IssueDraw computes it.
+  const bool host_render_targets_used =
+      render_target_cache_->GetPath() == RenderTargetCache::Path::kHostRenderTargets;
+  const bool convert_z_to_float24 =
+      host_render_targets_used && render_target_cache_->depth_float24_convert_in_pixel_shader();
+  const Shader* pixel_shader = elide_draw_.pixel_shader;
+  const bool ps_writes_depth = pixel_shader && pixel_shader->writes_depth();
+  draw_util::ViewportInfo viewport_info;
+  draw_util::GetHostViewportInfo(regs, draw_resolution_scale_x, draw_resolution_scale_y, true,
+                                 D3D12_VIEWPORT_BOUNDS_MAX, D3D12_VIEWPORT_BOUNDS_MAX, false,
+                                 normalized_depth_control, convert_z_to_float24,
+                                 host_render_targets_used, ps_writes_depth, viewport_info);
+  for (uint32_t i = 0; i < 3; ++i) {
+    s.ndc_scale[i] = viewport_info.ndc_scale[i];
+    s.ndc_offset[i] = viewport_info.ndc_offset[i];
+  }
+  s.viewport_x = viewport_info.xy_offset[0];
+  s.viewport_y = viewport_info.xy_offset[1];
+  s.viewport_width = viewport_info.xy_extent[0];
+  s.viewport_height = viewport_info.xy_extent[1];
+  draw_util::Scissor scissor;
+  draw_util::GetScissor(regs, scissor);
+  s.scissor_x = scissor.offset[0];
+  s.scissor_y = scissor.offset[1];
+  s.scissor_width = scissor.extent[0];
+  s.scissor_height = scissor.extent[1];
+  const xenos::MsaaSamples msaa_samples = regs.Get<reg::RB_SURFACE_INFO>().msaa_samples;
+  s.msaa_log2 = uint32_t(msaa_samples);
+  s.msaa_2x_emulated =
+      msaa_samples == xenos::MsaaSamples::k2X && !render_target_cache_->msaa_2x_supported();
+  const auto rb_colorcontrol = regs.Get<reg::RB_COLORCONTROL>();
+  s.ps_kills = pixel_shader && pixel_shader->kills_pixels();
+  s.alpha_test = pixel_shader && rb_colorcontrol.alpha_test_enable &&
+                 rb_colorcontrol.alpha_func != xenos::CompareFunction::kAlways;
+  s.alpha_to_coverage = rb_colorcontrol.alpha_to_mask_enable != 0;
+  s.z_enable = normalized_depth_control.z_enable != 0;
+  s.z_write = normalized_depth_control.z_write_enable != 0;
+  s.zfunc = uint32_t(normalized_depth_control.zfunc);
+  s.stencil_enable = normalized_depth_control.stencil_enable != 0;
+  s.stencil_backface = normalized_depth_control.backface_enable != 0;
+  s.stencil_func = uint32_t(normalized_depth_control.stencilfunc);
+  s.stencil_zpass = uint32_t(normalized_depth_control.stencilzpass);
+  s.stencil_func_bf = uint32_t(normalized_depth_control.stencilfunc_bf);
+  s.stencil_zpass_bf = uint32_t(normalized_depth_control.stencilzpass_bf);
+  s.stencil_write_mask =
+      regs.Get<reg::RB_STENCILREFMASK>(XE_GPU_REG_RB_STENCILREFMASK).stencilwritemask;
+  s.stencil_write_mask_bf =
+      regs.Get<reg::RB_STENCILREFMASK>(XE_GPU_REG_RB_STENCILREFMASK_BF).stencilwritemask;
+  s.color_mask = normalized_color_mask;
+  for (uint32_t i = 0; i < xenos::kMaxColorRenderTargets; ++i) {
+    const auto blend = regs.Get<reg::RB_BLENDCONTROL>(reg::RB_BLENDCONTROL::rt_register_indices[i]);
+    ElideBlend& b = s.blend[i];
+    b.color_src = uint32_t(blend.color_srcblend);
+    b.color_dest = uint32_t(blend.color_destblend);
+    b.color_op = uint32_t(blend.color_comb_fcn);
+    b.alpha_src = uint32_t(blend.alpha_srcblend);
+    b.alpha_dest = uint32_t(blend.alpha_destblend);
+    b.alpha_op = uint32_t(blend.alpha_comb_fcn);
+  }
+  // Interpret the 3 vertices only if everything else can still pass.
+  s.vs_interpretable =
+      s.rectangle_list && ShaderInterpreter::CanInterpretShader(*elide_draw_.vertex_shader);
+  ElideDrawState s_without_vertices = s;
+  s_without_vertices.vs_interpretable = false;
+  if (s.vs_interpretable &&
+      ProveFullOverwrite(s_without_vertices).refusal == ElideRefusal::kVertexShader) {
+    if (!elide_interpreter_) {
+      elide_interpreter_ = std::make_unique<ShaderInterpreter>(*register_file_, *memory_);
+    }
+    const uint32_t index_offset = regs.Get<reg::VGT_INDX_OFFSET>().indx_offset;
+    const uint32_t min_index = regs.Get<reg::VGT_MIN_VTX_INDX>().min_indx;
+    const uint32_t max_index = regs.Get<reg::VGT_MAX_VTX_INDX>().max_indx;
+    ElidePositionExportSink sink;
+    elide_interpreter_->SetShader(*elide_draw_.vertex_shader);
+    elide_interpreter_->SetExportSink(&sink);
+    for (uint32_t i = 0; i < 3; ++i) {
+      const uint32_t vertex_index =
+          std::min(max_index, std::max(min_index, (i + index_offset) & 0xFFFFFF));
+      sink.Reset();
+      elide_interpreter_->temp_registers()[0] = float(vertex_index);
+      elide_interpreter_->Execute();
+      s.vertices[i] = sink.Take();
+    }
+    elide_interpreter_->SetExportSink(nullptr);
+  }
+  return ProveFullOverwrite(s);
+}
+
 bool D3D12CommandProcessor::IssueDraw(xenos::PrimitiveType primitive_type, uint32_t index_count,
                                       IndexBufferInfo* index_buffer_info,
                                       bool major_mode_explicit) {
@@ -5381,11 +5546,31 @@ bool D3D12CommandProcessor::IssueDraw(xenos::PrimitiveType primitive_type, uint3
   // M11 l107 (MCLA_XFER): the census trigger of transfers this draw needs.
   render_target_cache_->SetXferDrawPrimitive(primitive_type ==
                                              xenos::PrimitiveType::kRectangleList);
+  // M11 l108: the inputs of the full-overwrite proof (evaluated by the
+  // render-target cache only when this draw needs transfers).
+  elide_draw_.vertex_shader = vertex_shader;
+  elide_draw_.pixel_shader = pixel_shader;
+  elide_draw_.primitive_type = primitive_type;
+  elide_draw_.index_count = index_count;
+  elide_draw_.indexed = index_buffer_info != nullptr;
+  elide_draw_.major_mode_explicit = major_mode_explicit;
+  elide_draw_.memexport = memexport_used;
   // M11 l101: d3d12_rt_update_memo may skip a no-op Update.
   if (!UpdateRenderTargetsMemo(is_rasterization_done, normalized_depth_control,
                                normalized_color_mask, *vertex_shader)) {
     return false;
   }
+  // M11 l108: transfers the elision left out are performed after all if this
+  // draw is not issued (pipeline still being created, a later failure).
+  struct ElideDrawGuard {
+    D3D12RenderTargetCache& render_target_cache;
+    bool issued = false;
+    ~ElideDrawGuard() {
+      if (!issued) {
+        render_target_cache.RestoreElidedTransfers();
+      }
+    }
+  } elide_draw_guard{*render_target_cache_};
   // M11 l107: what this draw may write in the bound render targets (also
   // after a memo hit: the stencil write masks are not memo inputs).
   render_target_cache_->OnDrawRenderTargetWrites(
@@ -5761,8 +5946,12 @@ bool D3D12CommandProcessor::IssueDraw(xenos::PrimitiveType primitive_type, uint3
     SubmitBarriers();
     PROFILE_DRAW_CALL();
     PROFILE_VERTICES(primitive_processing_result.host_draw_vertex_count);
+    // M11 l108: the elision verify's occlusion query around the draw.
+    render_target_cache_->ElideVerifyBeginDraw(active_occlusion_query_.valid);
     deferred_command_list_.D3DDrawInstanced(primitive_processing_result.host_draw_vertex_count, 1,
                                             0, 0);
+    render_target_cache_->ElideVerifyEndDraw();
+    elide_draw_guard.issued = true;
   } else {
     D3D12_INDEX_BUFFER_VIEW index_buffer_view;
     index_buffer_view.SizeInBytes = primitive_processing_result.host_draw_vertex_count;
@@ -5820,8 +6009,11 @@ bool D3D12CommandProcessor::IssueDraw(xenos::PrimitiveType primitive_type, uint3
     SubmitBarriers();
     PROFILE_DRAW_CALL();
     PROFILE_VERTICES(primitive_processing_result.host_draw_vertex_count);
+    render_target_cache_->ElideVerifyBeginDraw(active_occlusion_query_.valid);
     deferred_command_list_.D3DDrawIndexedInstanced(
         primitive_processing_result.host_draw_vertex_count, 1, 0, 0, 0);
+    render_target_cache_->ElideVerifyEndDraw();
+    elide_draw_guard.issued = true;
     if (scratch_index_buffer != nullptr) {
       ReleaseScratchGPUBuffer(scratch_index_buffer, D3D12_RESOURCE_STATE_INDEX_BUFFER);
     }
