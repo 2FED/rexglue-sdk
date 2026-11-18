@@ -545,6 +545,27 @@ class RenderTargetCache {
     assert_true(GetPath() == Path::kHostRenderTargets);
     return last_update_transfers_;
   }
+  // M11 l110 (d3d12_draw_extent_from_rect, draw_extent_rect.h): an upper
+  // bound for the height (guest pixel rows of the render targets) the next
+  // Update may claim, from the draw's interpreted rectangle. With apply false
+  // Update only computes the bounded lengths (the verify). Consumed (reset) by
+  // the next Update.
+  void SetNextUpdateExtentBound(uint32_t rows, bool apply) {
+    next_extent_bound_rows_ = rows;
+    next_extent_bound_apply_ = apply;
+  }
+  // The last Update: the height from the draw extent estimate before the
+  // bound, the bounded height (equal without a bound), and per render target
+  // (bit index: 0 depth, 1 + i colour i) the claimed length in tiles and the
+  // length the bound gives (0 for render targets not used).
+  uint32_t last_update_height_estimated() const { return last_update_height_estimated_; }
+  uint32_t last_update_height_bounded() const { return last_update_height_bounded_; }
+  uint32_t last_update_rt_length_tiles(uint32_t bit_index) const {
+    return last_update_rt_length_tiles_[bit_index];
+  }
+  uint32_t last_update_rt_length_bounded_tiles(uint32_t bit_index) const {
+    return last_update_rt_length_bounded_tiles_[bit_index];
+  }
 
   HostDepthStoreRenderTargetConstant GetHostDepthStoreRenderTargetConstant(
       uint32_t pitch_tiles, bool msaa_2x_supported) const {
@@ -613,6 +634,13 @@ class RenderTargetCache {
   uint32_t draw_resolution_scale_y_;
 
   DrawExtentEstimator draw_extent_estimator_;
+  // M11 l110: see SetNextUpdateExtentBound.
+  uint32_t next_extent_bound_rows_ = UINT32_MAX;
+  bool next_extent_bound_apply_ = false;
+  uint32_t last_update_height_estimated_ = 0;
+  uint32_t last_update_height_bounded_ = 0;
+  uint32_t last_update_rt_length_tiles_[1 + xenos::kMaxColorRenderTargets] = {};
+  uint32_t last_update_rt_length_bounded_tiles_[1 + xenos::kMaxColorRenderTargets] = {};
 
   // For host render targets.
 

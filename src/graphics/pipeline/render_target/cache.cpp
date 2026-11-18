@@ -406,6 +406,17 @@ bool RenderTargetCache::Update(bool is_rasterization_done,
   const RegisterFile& regs = register_file();
   bool interlock_barrier_only = GetPath() == Path::kPixelShaderInterlock;
 
+  // M11 l110 (d3d12_draw_extent_from_rect): the bound is for this Update only.
+  const uint32_t extent_bound_rows = next_extent_bound_rows_;
+  const bool extent_bound_apply = next_extent_bound_apply_ && !interlock_barrier_only;
+  next_extent_bound_rows_ = UINT32_MAX;
+  next_extent_bound_apply_ = false;
+  last_update_height_estimated_ = 0;
+  last_update_height_bounded_ = 0;
+  std::memset(last_update_rt_length_tiles_, 0, sizeof(last_update_rt_length_tiles_));
+  std::memset(last_update_rt_length_bounded_tiles_, 0,
+              sizeof(last_update_rt_length_bounded_tiles_));
+
   auto rb_surface_info = regs.Get<reg::RB_SURFACE_INFO>();
   xenos::MsaaSamples msaa_samples = rb_surface_info.msaa_samples;
   assert_true(msaa_samples <= xenos::MsaaSamples::k4X);
@@ -576,6 +587,15 @@ bool RenderTargetCache::Update(bool is_rasterization_done,
                        ? REXCVAR_GET(execute_unclipped_draw_vs_on_cpu_for_psi_render_backend)
                        : true,
                    vertex_shader));
+  // M11 l110 (d3d12_draw_extent_from_rect): the rectangle of a rectangle-list
+  // draw bounds the rows it can write (draw_extent_rect.h); rows below stay
+  // with their previous owner, as for any draw with a smaller scissor.
+  last_update_height_estimated_ = height_used;
+  const uint32_t height_bounded = std::min(height_used, extent_bound_rows);
+  last_update_height_bounded_ = height_bounded;
+  if (extent_bound_apply) {
+    height_used = height_bounded;
+  }
 
   // Sorted by EDRAM base and then by index in the pipeline - for simplicity,
   // treat render targets placed closer to the end of the EDRAM as truncating
@@ -632,6 +652,10 @@ bool RenderTargetCache::Update(bool is_rasterization_done,
       ((height_used << uint32_t(msaa_samples >= xenos::MsaaSamples::k2X)) +
        (xenos::kEdramTileHeightSamples - 1)) /
       xenos::kEdramTileHeightSamples * pitch_tiles_at_32bpp;
+  const uint32_t length_bounded_tiles_at_32bpp =
+      ((height_bounded << uint32_t(msaa_samples >= xenos::MsaaSamples::k2X)) +
+       (xenos::kEdramTileHeightSamples - 1)) /
+      xenos::kEdramTileHeightSamples * pitch_tiles_at_32bpp;
   for (uint32_t i = 0; i < edram_bases_sorted_count; ++i) {
     const std::pair<uint32_t, uint32_t>& rt_base_index = edram_bases_sorted[i];
     uint32_t rt_base = rt_base_index.first;
@@ -659,6 +683,10 @@ bool RenderTargetCache::Update(bool is_rasterization_done,
                                         ? edram_bases_sorted[i + 1].first
                                         : (xenos::kEdramTileCount + edram_bases_sorted[0].first)) -
                                        rt_base);
+    // M11 l110: the claimed and the bounded lengths (verify counters).
+    last_update_rt_length_tiles_[rt_bit_index] = rt_lengths_tiles[i];
+    last_update_rt_length_bounded_tiles_[rt_bit_index] =
+        std::min(rt_lengths_tiles[i], length_bounded_tiles_at_32bpp << rt_is_64bpp);
   }
 
   if (interlock_barrier_only) {

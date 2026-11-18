@@ -107,6 +107,16 @@ class D3D12CommandProcessor : public CommandProcessor {
                                                    uint32_t normalized_color_mask,
                                                    ElideDiag* diag = nullptr,
                                                    ElideDrawState* state_out = nullptr);
+  // M11 l110 (d3d12_draw_extent_from_rect, draw_extent_rect.h): the proof
+  // state of the guest draw being issued, called by the render-target cache
+  // before the common Update; the 3 vertices are interpreted whenever the
+  // rectangle bound can use them (a clip-disabled rectangle list of 3
+  // auto-indexed vertices, not tessellated, with an interpretable vertex
+  // shader). Returns whether they were; vs_hash_out: the vertex shader's ucode
+  // hash (MCLA_XFER_REFUSE).
+  bool GatherExtentDrawState(reg::RB_DEPTHCONTROL normalized_depth_control,
+                             uint32_t normalized_color_mask, ElideDrawState& state_out,
+                             uint64_t& vs_hash_out);
   // M11 l109 (MCLA_XFER_TRIG, MCLA_XFER_LAZY, transfer_diagnostics.h): the
   // class of the guest draw being issued.
   XferDrawClass DescribeCurrentDrawForXfer(reg::RB_DEPTHCONTROL normalized_depth_control,
@@ -1361,6 +1371,10 @@ class D3D12CommandProcessor : public CommandProcessor {
     bool memexport = false;
   } elide_draw_;
   std::unique_ptr<ShaderInterpreter> elide_interpreter_;
+  // M11 l110: the register part of the proof state, and the 3 vertices.
+  ElideDrawState GatherElideDrawState(reg::RB_DEPTHCONTROL normalized_depth_control,
+                                      uint32_t normalized_color_mask);
+  void InterpretElideVertices(ElideDrawState& s);
   uint64_t vertex_buffers_in_sync_[2] = {};
 
   std::atomic<bool> pix_capture_requested_ = false;

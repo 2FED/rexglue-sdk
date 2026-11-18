@@ -4741,6 +4741,12 @@ void D3D12CommandProcessor::PerfSplitEmit(const std::string& reason) {
       if (!elide_line.empty()) {
         REXGPU_INFO("{}", elide_line);
       }
+      // M11 l110: MCLA_XFER_EXTENT while the draw extent bound or its verify is on.
+      const std::string extent_line =
+          render_target_cache_->TakeExtentWindowLine(reason, window.seq, options.frames);
+      if (!extent_line.empty()) {
+        REXGPU_INFO("{}", extent_line);
+      }
       // M11 l109: MCLA_XFER_REFUSE, MCLA_XFER_TRIG, MCLA_XFER_LAZY while on.
       for (const std::string& line : render_target_cache_->TakeXferDiagnosticLines(
                reason, window.seq, options.frames, xfer_color_ms, xfer_depth_ms)) {
@@ -5303,11 +5309,10 @@ class ElidePositionExportSink : public ShaderInterpreter::ExportSink {
 };
 }  // namespace
 
-ElideDescriptor D3D12CommandProcessor::ProveFullOverwriteForCurrentDraw(
-    reg::RB_DEPTHCONTROL normalized_depth_control, uint32_t normalized_color_mask, ElideDiag* diag,
-    ElideDrawState* state_out) {
-  // M11 l108: gathers the state of transfer_elision.h ProveFullOverwrite;
-  // the vertex shader runs on the CPU only when the rest can still pass.
+ElideDrawState D3D12CommandProcessor::GatherElideDrawState(
+    reg::RB_DEPTHCONTROL normalized_depth_control, uint32_t normalized_color_mask) {
+  // M11 l108: gathers the state of transfer_elision.h ProveFullOverwrite
+  // (M11 l110: without the vertices, see InterpretElideVertices).
   const RegisterFile& regs = *register_file_;
   ElideDrawState s;
   const auto vgt_draw_initiator = regs.Get<reg::VGT_DRAW_INITIATOR>();
@@ -5395,31 +5400,48 @@ ElideDescriptor D3D12CommandProcessor::ProveFullOverwriteForCurrentDraw(
     b.alpha_dest = uint32_t(blend.alpha_destblend);
     b.alpha_op = uint32_t(blend.alpha_comb_fcn);
   }
-  // Interpret the 3 vertices only if everything else can still pass.
   s.vs_interpretable =
       s.rectangle_list && ShaderInterpreter::CanInterpretShader(*elide_draw_.vertex_shader);
+  return s;
+}
+
+void D3D12CommandProcessor::InterpretElideVertices(ElideDrawState& s) {
+  // M11 l108: the 3 auto-indexed vertices of a rectangle list on the CPU.
+  if (!s.vs_interpretable || !elide_draw_.vertex_shader) {
+    return;
+  }
+  const RegisterFile& regs = *register_file_;
+  if (!elide_interpreter_) {
+    elide_interpreter_ = std::make_unique<ShaderInterpreter>(*register_file_, *memory_);
+  }
+  const uint32_t index_offset = regs.Get<reg::VGT_INDX_OFFSET>().indx_offset;
+  const uint32_t min_index = regs.Get<reg::VGT_MIN_VTX_INDX>().min_indx;
+  const uint32_t max_index = regs.Get<reg::VGT_MAX_VTX_INDX>().max_indx;
+  ElidePositionExportSink sink;
+  elide_interpreter_->SetShader(*elide_draw_.vertex_shader);
+  elide_interpreter_->SetExportSink(&sink);
+  for (uint32_t i = 0; i < 3; ++i) {
+    const uint32_t vertex_index =
+        std::min(max_index, std::max(min_index, (i + index_offset) & 0xFFFFFF));
+    sink.Reset();
+    elide_interpreter_->temp_registers()[0] = float(vertex_index);
+    elide_interpreter_->Execute();
+    s.vertices[i] = sink.Take();
+  }
+  elide_interpreter_->SetExportSink(nullptr);
+}
+
+ElideDescriptor D3D12CommandProcessor::ProveFullOverwriteForCurrentDraw(
+    reg::RB_DEPTHCONTROL normalized_depth_control, uint32_t normalized_color_mask, ElideDiag* diag,
+    ElideDrawState* state_out) {
+  // M11 l108: the vertex shader runs on the CPU only when the rest can still
+  // pass.
+  ElideDrawState s = GatherElideDrawState(normalized_depth_control, normalized_color_mask);
   ElideDrawState s_without_vertices = s;
   s_without_vertices.vs_interpretable = false;
   if (s.vs_interpretable &&
       ProveFullOverwrite(s_without_vertices).refusal == ElideRefusal::kVertexShader) {
-    if (!elide_interpreter_) {
-      elide_interpreter_ = std::make_unique<ShaderInterpreter>(*register_file_, *memory_);
-    }
-    const uint32_t index_offset = regs.Get<reg::VGT_INDX_OFFSET>().indx_offset;
-    const uint32_t min_index = regs.Get<reg::VGT_MIN_VTX_INDX>().min_indx;
-    const uint32_t max_index = regs.Get<reg::VGT_MAX_VTX_INDX>().max_indx;
-    ElidePositionExportSink sink;
-    elide_interpreter_->SetShader(*elide_draw_.vertex_shader);
-    elide_interpreter_->SetExportSink(&sink);
-    for (uint32_t i = 0; i < 3; ++i) {
-      const uint32_t vertex_index =
-          std::min(max_index, std::max(min_index, (i + index_offset) & 0xFFFFFF));
-      sink.Reset();
-      elide_interpreter_->temp_registers()[0] = float(vertex_index);
-      elide_interpreter_->Execute();
-      s.vertices[i] = sink.Take();
-    }
-    elide_interpreter_->SetExportSink(nullptr);
+    InterpretElideVertices(s);
   }
   if (diag) {
     diag->vs_hash = elide_draw_.vertex_shader ? elide_draw_.vertex_shader->ucode_data_hash() : 0;
@@ -5428,6 +5450,25 @@ ElideDescriptor D3D12CommandProcessor::ProveFullOverwriteForCurrentDraw(
     *state_out = s;
   }
   return ProveFullOverwrite(s, diag);
+}
+
+bool D3D12CommandProcessor::GatherExtentDrawState(reg::RB_DEPTHCONTROL normalized_depth_control,
+                                                  uint32_t normalized_color_mask,
+                                                  ElideDrawState& state_out,
+                                                  uint64_t& vs_hash_out) {
+  // M11 l110: the vertices are interpreted whenever ComputeRectExtent can use
+  // them; ProveFullOverwrite gives the same result on this state as on the
+  // one ProveFullOverwriteForCurrentDraw gathers (it reads the vertices only
+  // after every other condition passed).
+  state_out = GatherElideDrawState(normalized_depth_control, normalized_color_mask);
+  vs_hash_out = elide_draw_.vertex_shader ? elide_draw_.vertex_shader->ucode_data_hash() : 0;
+  const ElideDrawState& s = state_out;
+  if (!s.rectangle_list || !s.auto_index || s.vertex_count != 3 || s.tessellated ||
+      !s.clip_disable || !s.vs_interpretable) {
+    return false;
+  }
+  InterpretElideVertices(state_out);
+  return true;
 }
 
 XferDrawClass D3D12CommandProcessor::DescribeCurrentDrawForXfer(
@@ -6037,11 +6078,25 @@ bool D3D12CommandProcessor::IssueDraw(xenos::PrimitiveType primitive_type, uint3
     SubmitBarriers();
     PROFILE_DRAW_CALL();
     PROFILE_VERTICES(primitive_processing_result.host_draw_vertex_count);
-    // M11 l108: the elision verify's occlusion query around the draw.
-    render_target_cache_->ElideVerifyBeginDraw(active_occlusion_query_.valid);
-    deferred_command_list_.D3DDrawInstanced(primitive_processing_result.host_draw_vertex_count, 1,
-                                            0, 0);
-    render_target_cache_->ElideVerifyEndDraw();
+    // M11 l108 / l110: the verifies' occlusion queries around the draw (the
+    // draw extent verify issues it in two scissored parts).
+    D3D12_RECT verify_parts[2];
+    const D3D12_RECT verify_scissor = ff_scissor_;
+    const uint32_t verify_part_count = render_target_cache_->DrawVerifyBegin(
+        active_occlusion_query_.valid, verify_scissor, verify_parts);
+    for (uint32_t part = 0; part < verify_part_count; ++part) {
+      if (verify_part_count > 1) {
+        SetScissorRect(verify_parts[part]);
+      }
+      render_target_cache_->DrawVerifyBeginPart(part);
+      deferred_command_list_.D3DDrawInstanced(primitive_processing_result.host_draw_vertex_count, 1,
+                                              0, 0);
+      render_target_cache_->DrawVerifyEndPart(part);
+    }
+    if (verify_part_count > 1) {
+      SetScissorRect(verify_scissor);
+    }
+    render_target_cache_->DrawVerifyEnd();
     elide_draw_guard.issued = true;
   } else {
     D3D12_INDEX_BUFFER_VIEW index_buffer_view;
@@ -6100,10 +6155,23 @@ bool D3D12CommandProcessor::IssueDraw(xenos::PrimitiveType primitive_type, uint3
     SubmitBarriers();
     PROFILE_DRAW_CALL();
     PROFILE_VERTICES(primitive_processing_result.host_draw_vertex_count);
-    render_target_cache_->ElideVerifyBeginDraw(active_occlusion_query_.valid);
-    deferred_command_list_.D3DDrawIndexedInstanced(
-        primitive_processing_result.host_draw_vertex_count, 1, 0, 0, 0);
-    render_target_cache_->ElideVerifyEndDraw();
+    D3D12_RECT verify_parts[2];
+    const D3D12_RECT verify_scissor = ff_scissor_;
+    const uint32_t verify_part_count = render_target_cache_->DrawVerifyBegin(
+        active_occlusion_query_.valid, verify_scissor, verify_parts);
+    for (uint32_t part = 0; part < verify_part_count; ++part) {
+      if (verify_part_count > 1) {
+        SetScissorRect(verify_parts[part]);
+      }
+      render_target_cache_->DrawVerifyBeginPart(part);
+      deferred_command_list_.D3DDrawIndexedInstanced(
+          primitive_processing_result.host_draw_vertex_count, 1, 0, 0, 0);
+      render_target_cache_->DrawVerifyEndPart(part);
+    }
+    if (verify_part_count > 1) {
+      SetScissorRect(verify_scissor);
+    }
+    render_target_cache_->DrawVerifyEnd();
     elide_draw_guard.issued = true;
     if (scratch_index_buffer != nullptr) {
       ReleaseScratchGPUBuffer(scratch_index_buffer, D3D12_RESOURCE_STATE_INDEX_BUFFER);

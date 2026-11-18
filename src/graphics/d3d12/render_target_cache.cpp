@@ -94,6 +94,21 @@ REXCVAR_DEFINE_BOOL(d3d12_stencil_transfer_lazy_verify, false, "GPU/D3D12",
                     "needed: cleared or proven overwritten first; or flushed, and why). "
                     "Diagnostics only. Read at start-up")
     .lifecycle(rex::cvar::Lifecycle::kInitOnly);
+REXCVAR_DEFINE_BOOL(
+    d3d12_draw_extent_from_rect, false, "GPU/D3D12",
+    "M11 l110: bound the EDRAM rows a clip-disabled rectangle-list draw takes ownership of by "
+    "its CPU-interpreted rectangle (3 auto-indexed vertices, interpretable vertex shader; see "
+    "draw_extent_rect.h) instead of the scissor, so the ownership transfers into its render "
+    "targets cover only the rows the rectangle can write; the rows below stay with their "
+    "previous owner. Read at every rectangle-list draw; ignored while "
+    "d3d12_draw_extent_from_rect_verify is on. Counters in MCLA_XFER_EXTENT");
+REXCVAR_DEFINE_BOOL(d3d12_draw_extent_from_rect_verify, false, "GPU/D3D12",
+                    "M11 l110: audit of d3d12_draw_extent_from_rect: ownership and transfers use "
+                    "the old extent, MCLA_XFER_EXTENT counts what the bound would leave out, and "
+                    "each bounded draw is issued in two scissored parts with an occlusion query on "
+                    "the rows below the bound (check=bad must stay 0; MCLA_XFER_EXTENT_VERIFY "
+                    "lines otherwise). Read at start-up")
+    .lifecycle(rex::cvar::Lifecycle::kInitOnly);
 
 namespace rex::graphics::d3d12 {
 
@@ -485,6 +500,32 @@ bool D3D12RenderTargetCache::Initialize() {
       elide_verify_readback_.Reset();
       elide_verify_heap_.Reset();
       REXGPU_ERROR("D3D12RenderTargetCache: failed to create the transfer elision verify queries");
+    }
+  }
+
+  // M11 l110: the occlusion queries of d3d12_draw_extent_from_rect_verify.
+  extent_verify_enabled_ = false;
+  if (REXCVAR_GET(d3d12_draw_extent_from_rect_verify) && path_ == Path::kHostRenderTargets) {
+    D3D12_QUERY_HEAP_DESC extent_heap_desc = {};
+    extent_heap_desc.Type = D3D12_QUERY_HEAP_TYPE_OCCLUSION;
+    extent_heap_desc.Count = kExtentVerifyCapacity;
+    D3D12_RESOURCE_DESC extent_buffer_desc;
+    ui::d3d12::util::FillBufferResourceDesc(
+        extent_buffer_desc, sizeof(uint64_t) * kExtentVerifyCapacity, D3D12_RESOURCE_FLAG_NONE);
+    void* extent_mapping = nullptr;
+    D3D12_RANGE extent_read_range = {0, sizeof(uint64_t) * kExtentVerifyCapacity};
+    if (SUCCEEDED(device->CreateQueryHeap(&extent_heap_desc, IID_PPV_ARGS(&extent_verify_heap_))) &&
+        SUCCEEDED(device->CreateCommittedResource(
+            &ui::d3d12::util::kHeapPropertiesReadback, provider.GetHeapFlagCreateNotZeroed(),
+            &extent_buffer_desc, D3D12_RESOURCE_STATE_COPY_DEST, nullptr,
+            IID_PPV_ARGS(&extent_verify_readback_))) &&
+        SUCCEEDED(extent_verify_readback_->Map(0, &extent_read_range, &extent_mapping))) {
+      extent_verify_mapping_ = reinterpret_cast<const uint64_t*>(extent_mapping);
+      extent_verify_enabled_ = true;
+    } else {
+      extent_verify_readback_.Reset();
+      extent_verify_heap_.Reset();
+      REXGPU_ERROR("D3D12RenderTargetCache: failed to create the draw extent verify queries");
     }
   }
 
@@ -1174,6 +1215,15 @@ void D3D12RenderTargetCache::Shutdown(bool from_destructor) {
   elide_verify_readback_.Reset();
   elide_verify_heap_.Reset();
   elide_verify_enabled_ = false;
+  // M11 l110: the draw extent verify queries.
+  extent_verify_pending_.clear();
+  if (extent_verify_readback_ && extent_verify_mapping_) {
+    extent_verify_readback_->Unmap(0, nullptr);
+  }
+  extent_verify_mapping_ = nullptr;
+  extent_verify_readback_.Reset();
+  extent_verify_heap_.Reset();
+  extent_verify_enabled_ = false;
 
   for (const auto& transfer_pipeline_array_pair : transfer_stencil_bit_pipelines_) {
     for (ID3D12PipelineState* transfer_pipeline : transfer_pipeline_array_pair.second) {
@@ -1230,11 +1280,18 @@ void D3D12RenderTargetCache::CompletedSubmissionUpdated() {
     transfer_vertex_buffer_pool_->Reclaim(command_processor_.GetCompletedSubmission());
   }
   StencilVerifyCollect();
+  // M11 l110: the elision results may include an extent query: before the
+  // extent results are released.
   ElideVerifyCollect();
+  ExtentVerifyCollect();
 }
 
 bool D3D12RenderTargetCache::ElideActive() const {
   return elide_verify_enabled_ || REXCVAR_GET(d3d12_transfer_elide_full_overwrite);
+}
+
+bool D3D12RenderTargetCache::ExtentActive() const {
+  return extent_verify_enabled_ || REXCVAR_GET(d3d12_draw_extent_from_rect);
 }
 
 void D3D12RenderTargetCache::NoteElideMemoHit() {
@@ -1263,41 +1320,143 @@ void D3D12RenderTargetCache::RestoreElidedTransfers() {
   elide_restoring_ = false;
 }
 
-void D3D12RenderTargetCache::ElideVerifyBeginDraw(bool guest_query_active) {
+uint32_t D3D12RenderTargetCache::DrawVerifyBegin(bool guest_query_active, const D3D12_RECT& scissor,
+                                                 D3D12_RECT* parts_out) {
+  // M11 l108: the elision verify's query covers the whole draw (both parts).
   elide_query_open_ = false;
-  if (!elide_verify_enabled_ || !elide_evaluated_ || !elide_desc_.planes) {
-    return;
+  dv_elide_ = false;
+  dv_extent_ = false;
+  if (elide_verify_enabled_ && elide_evaluated_ && elide_desc_.planes) {
+    if (guest_query_active || !elide_verify_heap_ ||
+        elide_verify_pending_.size() >= kElideVerifyCapacity) {
+      ++elide_counters_.lost;
+    } else {
+      dv_elide_ = true;
+    }
   }
-  if (guest_query_active || !elide_verify_heap_ ||
-      elide_verify_pending_.size() >= kElideVerifyCapacity) {
-    ++elide_counters_.lost;
-    return;
+  // M11 l110: a bounded draw is drawn in two parts, the host rows above the
+  // bound and the rows below it (the same samples in total, each written once:
+  // the scissors are disjoint); the second part's query must count 0.
+  if (extent_verify_enabled_ && extent_bounded_) {
+    const uint64_t host_row = std::min<uint64_t>(
+        uint64_t(extent_bound_.guest_rows) * draw_resolution_scale_y(), uint64_t(INT32_MAX));
+    if (scissor.bottom > LONG(host_row) && scissor.right > scissor.left) {
+      if (guest_query_active || !extent_verify_heap_ ||
+          extent_verify_pending_.size() >= kExtentVerifyCapacity) {
+        ++extent_counters_.lost;
+      } else {
+        dv_extent_ = true;
+        dv_host_row_ = LONG(host_row);
+        dv_scissor_ = scissor;
+        parts_out[0] = scissor;
+        parts_out[0].bottom = std::max(scissor.top, std::min(scissor.bottom, dv_host_row_));
+        parts_out[1] = scissor;
+        parts_out[1].top = std::max(scissor.top, dv_host_row_);
+      }
+    }
   }
-  elide_query_slot_ = elide_verify_next_slot_;
-  elide_verify_next_slot_ = (elide_verify_next_slot_ + 1) % kElideVerifyCapacity;
-  command_processor_.GetDeferredCommandList().D3DBeginQuery(
-      elide_verify_heap_.Get(), D3D12_QUERY_TYPE_OCCLUSION, elide_query_slot_);
-  elide_query_open_ = true;
+  return dv_extent_ ? 2 : 1;
 }
 
-void D3D12RenderTargetCache::ElideVerifyEndDraw() {
-  if (!elide_query_open_) {
-    return;
-  }
-  elide_query_open_ = false;
+void D3D12RenderTargetCache::DrawVerifyBeginPart(uint32_t part) {
   DeferredCommandList& command_list = command_processor_.GetDeferredCommandList();
-  command_list.D3DEndQuery(elide_verify_heap_.Get(), D3D12_QUERY_TYPE_OCCLUSION, elide_query_slot_);
-  command_list.D3DResolveQueryData(elide_verify_heap_.Get(), D3D12_QUERY_TYPE_OCCLUSION,
-                                   elide_query_slot_, 1, elide_verify_readback_.Get(),
-                                   uint64_t(elide_query_slot_) * sizeof(uint64_t));
-  ElideVerifyPending pending;
-  pending.submission = command_processor_.GetCurrentSubmission();
-  pending.slot = elide_query_slot_;
-  pending.expected = elide_desc_.samples;
-  pending.expected_max = std::max(elide_desc_.samples, elide_desc_.samples_max);
-  pending.planes = elide_desc_.planes;
-  pending.rect = elide_desc_.rect;
-  elide_verify_pending_.push_back(pending);
+  if (part == 0 && dv_elide_) {
+    elide_query_slot_ = elide_verify_next_slot_;
+    elide_verify_next_slot_ = (elide_verify_next_slot_ + 1) % kElideVerifyCapacity;
+    command_list.D3DBeginQuery(elide_verify_heap_.Get(), D3D12_QUERY_TYPE_OCCLUSION,
+                               elide_query_slot_);
+    elide_query_open_ = true;
+  }
+  if (part == 1 && dv_extent_) {
+    dv_extent_slot_ = extent_verify_next_slot_;
+    extent_verify_next_slot_ = (extent_verify_next_slot_ + 1) % kExtentVerifyCapacity;
+    command_list.D3DBeginQuery(extent_verify_heap_.Get(), D3D12_QUERY_TYPE_OCCLUSION,
+                               dv_extent_slot_);
+  }
+}
+
+void D3D12RenderTargetCache::DrawVerifyEndPart(uint32_t part) {
+  DeferredCommandList& command_list = command_processor_.GetDeferredCommandList();
+  if (part == 0 && elide_query_open_) {
+    elide_query_open_ = false;
+    command_list.D3DEndQuery(elide_verify_heap_.Get(), D3D12_QUERY_TYPE_OCCLUSION,
+                             elide_query_slot_);
+    command_list.D3DResolveQueryData(elide_verify_heap_.Get(), D3D12_QUERY_TYPE_OCCLUSION,
+                                     elide_query_slot_, 1, elide_verify_readback_.Get(),
+                                     uint64_t(elide_query_slot_) * sizeof(uint64_t));
+  }
+  if (part == 1 && dv_extent_) {
+    command_list.D3DEndQuery(extent_verify_heap_.Get(), D3D12_QUERY_TYPE_OCCLUSION,
+                             dv_extent_slot_);
+    command_list.D3DResolveQueryData(extent_verify_heap_.Get(), D3D12_QUERY_TYPE_OCCLUSION,
+                                     dv_extent_slot_, 1, extent_verify_readback_.Get(),
+                                     uint64_t(dv_extent_slot_) * sizeof(uint64_t));
+  }
+}
+
+void D3D12RenderTargetCache::DrawVerifyEnd() {
+  const uint64_t submission = command_processor_.GetCurrentSubmission();
+  if (dv_elide_) {
+    ElideVerifyPending pending;
+    pending.submission = submission;
+    pending.slot = elide_query_slot_;
+    pending.expected = elide_desc_.samples;
+    pending.expected_max = std::max(elide_desc_.samples, elide_desc_.samples_max);
+    pending.planes = elide_desc_.planes;
+    pending.rect = elide_desc_.rect;
+    pending.extent_slot = dv_extent_ ? int32_t(dv_extent_slot_) : -1;
+    elide_verify_pending_.push_back(pending);
+  }
+  if (dv_extent_) {
+    ExtentVerifyPending pending;
+    pending.submission = submission;
+    pending.slot = dv_extent_slot_;
+    pending.guest_rows = extent_bound_.guest_rows;
+    pending.host_row = dv_host_row_;
+    pending.scissor = dv_scissor_;
+    extent_verify_pending_.push_back(pending);
+  }
+  dv_elide_ = false;
+  dv_extent_ = false;
+}
+
+void D3D12RenderTargetCache::ExtentVerifyCollect() {
+  // M11 l110: no sample below the bound.
+  const uint64_t completed = command_processor_.GetCompletedSubmission();
+  while (!extent_verify_pending_.empty() &&
+         extent_verify_pending_.front().submission <= completed) {
+    const ExtentVerifyPending p = extent_verify_pending_.front();
+    extent_verify_pending_.pop_front();
+    if (!extent_verify_mapping_) {
+      continue;
+    }
+    const uint64_t got = extent_verify_mapping_[p.slot];
+    ++extent_counters_.checks;
+    if (!got) {
+      ++extent_counters_.ok;
+      continue;
+    }
+    ++extent_counters_.bad;
+    if (extent_verify_logged_ < kExtentVerifyLogLimit) {
+      ++extent_verify_logged_;
+      REXGPU_WARN(
+          "MCLA_XFER_EXTENT_VERIFY v=1 result=bad got={} rows={} host_row={} scissor={},{},{},{}",
+          got, p.guest_rows, p.host_row, p.scissor.left, p.scissor.top, p.scissor.right,
+          p.scissor.bottom);
+    }
+  }
+}
+
+std::string D3D12RenderTargetCache::TakeExtentWindowLine(std::string_view reason, uint64_t seq,
+                                                         uint64_t frames) {
+  if (!ExtentActive()) {
+    extent_counters_ = ExtentCounters();
+    return std::string();
+  }
+  std::string line = FormatExtentLine(reason, seq, frames, REXCVAR_GET(d3d12_draw_extent_from_rect),
+                                      extent_verify_enabled_, extent_counters_);
+  extent_counters_ = ExtentCounters();
+  return line;
 }
 
 void D3D12RenderTargetCache::ElideVerifyCollect() {
@@ -1309,7 +1468,11 @@ void D3D12RenderTargetCache::ElideVerifyCollect() {
     if (!elide_verify_mapping_) {
       continue;
     }
-    const uint64_t got = elide_verify_mapping_[p.slot];
+    uint64_t got = elide_verify_mapping_[p.slot];
+    // M11 l110: the second part of a draw split by the extent verify.
+    if (p.extent_slot >= 0 && extent_verify_mapping_) {
+      got += extent_verify_mapping_[p.extent_slot];
+    }
     ++elide_counters_.checks;
     // M11 l109: within the snapping range of the edges (equal unless an edge
     // is within the rounding of a half 1/256 step).
@@ -1502,9 +1665,34 @@ void D3D12RenderTargetCache::BeginSubmission() {
 bool D3D12RenderTargetCache::Update(bool is_rasterization_done,
                                     reg::RB_DEPTHCONTROL normalized_depth_control,
                                     uint32_t normalized_color_mask, const Shader& vertex_shader) {
+  // M11 l110 (d3d12_draw_extent_from_rect): the rectangle bound of a
+  // rectangle-list draw, before the common Update claims the rows.
+  if (xfer_draw_rectangle_list_ && GetPath() == Path::kHostRenderTargets && ExtentActive()) {
+    ++extent_counters_.considered;
+    extent_state_valid_ = command_processor_.GatherExtentDrawState(
+        normalized_depth_control, normalized_color_mask, extent_state_, extent_vs_hash_);
+    extent_bound_ = ComputeRectExtent(extent_state_);
+    if (extent_bound_.refusal == ExtentRefusal::kNone) {
+      SetNextUpdateExtentBound(extent_bound_.guest_rows,
+                               !extent_verify_enabled_ && REXCVAR_GET(d3d12_draw_extent_from_rect));
+    } else {
+      ++extent_counters_.refusals[size_t(extent_bound_.refusal)];
+    }
+  }
   if (!RenderTargetCache::Update(is_rasterization_done, normalized_depth_control,
                                  normalized_color_mask, vertex_shader)) {
     return false;
+  }
+  if (extent_bound_.refusal == ExtentRefusal::kNone) {
+    if (last_update_height_bounded() < last_update_height_estimated()) {
+      extent_bounded_ = true;
+      ++extent_counters_.bounded;
+      extent_counters_.rows_before += last_update_height_estimated();
+      extent_counters_.rows_after += last_update_height_bounded();
+    } else {
+      extent_bound_.refusal = ExtentRefusal::kNoGain;
+      ++extent_counters_.refusals[size_t(ExtentRefusal::kNoGain)];
+    }
   }
   switch (GetPath()) {
     case Path::kHostRenderTargets: {
@@ -1551,8 +1739,17 @@ bool D3D12RenderTargetCache::Update(bool is_rasterization_done,
           // M11 l109: with the refusal details (MCLA_XFER_REFUSE).
           ElideDiag elide_diag;
           ElideDrawState elide_state;
-          elide_desc_ = command_processor_.ProveFullOverwriteForCurrentDraw(
-              normalized_depth_control, normalized_color_mask, &elide_diag, &elide_state);
+          if (extent_state_valid_) {
+            // M11 l110: the state gathered for the draw extent bound, with the
+            // vertices interpreted (the same result, without interpreting
+            // them twice).
+            elide_state = extent_state_;
+            elide_diag.vs_hash = extent_vs_hash_;
+            elide_desc_ = ProveFullOverwrite(elide_state, &elide_diag);
+          } else {
+            elide_desc_ = command_processor_.ProveFullOverwriteForCurrentDraw(
+                normalized_depth_control, normalized_color_mask, &elide_diag, &elide_state);
+          }
           elide_evaluated_ = true;
           ElideCountDescriptor(elide_counters_, elide_desc_);
           xfer_refuse_.Record(elide_state, elide_desc_, elide_diag);
@@ -5121,6 +5318,62 @@ void D3D12RenderTargetCache::PerformTransfersAndResolveClears(
       // Gather shader keys and sort to reduce pipeline state and binding
       // switches. Also gather stencil rectangles to clear if needed.
       bool need_stencil_bit_draws = dest_rt_key.is_depth && !use_stencil_reference_output_;
+
+      // M11 l110 (MCLA_XFER_EXTENT): the transfers into the render targets of
+      // a bounded draw, and with the verify (the transfers use the old extent)
+      // the part the bound would leave out.
+      if (xfer_in_update_ && extent_bounded_ && !elide_restoring_) {
+        const uint64_t extent_sample_factor =
+            uint64_t(draw_resolution_scale_x()) * draw_resolution_scale_y() *
+            ((dest_rt_key.msaa_samples == xenos::MsaaSamples::k2X && !msaa_2x_supported_)
+                 ? 2
+                 : (uint64_t(1) << uint32_t(dest_rt_key.msaa_samples)));
+        const uint32_t extent_bounded_length = last_update_rt_length_bounded_tiles(i);
+        for (size_t k = 0; k < current_transfers.size(); ++k) {
+          const Transfer& transfer = current_transfers[k];
+          Transfer::Rectangle extent_rects[Transfer::kMaxRectanglesWithCutout];
+          uint32_t extent_rect_count =
+              transfer.GetRectangles(dest_rt_key.base_tiles, dest_pitch_tiles,
+                                     dest_rt_key.msaa_samples, dest_is_64bpp, extent_rects);
+          uint64_t extent_pixels = 0;
+          for (uint32_t r = 0; r < extent_rect_count; ++r) {
+            extent_pixels += uint64_t(extent_rects[r].width_pixels) * extent_rects[r].height_pixels;
+          }
+          ++extent_counters_.xfers;
+          extent_counters_.samples += extent_pixels * extent_sample_factor;
+          if (!extent_verify_enabled_) {
+            continue;
+          }
+          const ExtentBeyond beyond =
+              ExtentTilesBeyond(transfer.start_tiles, transfer.end_tiles, dest_rt_key.base_tiles,
+                                extent_bounded_length);
+          if (!beyond.tiles) {
+            continue;
+          }
+          extent_rect_count = Transfer::GetRangeRectangles(
+              beyond.start, beyond.start + beyond.tiles, dest_rt_key.base_tiles, dest_pitch_tiles,
+              dest_rt_key.msaa_samples, dest_is_64bpp, extent_rects);
+          uint64_t saved_pixels = 0;
+          for (uint32_t r = 0; r < extent_rect_count; ++r) {
+            saved_pixels += uint64_t(extent_rects[r].width_pixels) * extent_rects[r].height_pixels;
+          }
+          const uint64_t saved = saved_pixels * extent_sample_factor;
+          const bool dropped = beyond.tiles == transfer.end_tiles - transfer.start_tiles;
+          ++(dropped ? extent_counters_.xfers_dropped : extent_counters_.xfers_shrunk);
+          if (!dest_rt_key.is_depth) {
+            extent_counters_.saved_color += saved;
+          } else {
+            extent_counters_.saved_depth += saved;
+            if (need_stencil_bit_draws) {
+              extent_counters_.saved_stencil += saved;
+              if (dropped && k < current_stencil_plans_.size()) {
+                extent_counters_.stencil_passes_dropped +=
+                    uint32_t(std::popcount(current_stencil_plans_[k].pass_mask));
+              }
+            }
+          }
+        }
+      }
 
       // M11 l108 (d3d12_transfer_elide_full_overwrite): the rectangle the
       // triggering draw overwrites in every sample is cut out of the transfers

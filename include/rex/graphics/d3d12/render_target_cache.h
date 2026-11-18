@@ -30,6 +30,7 @@
 #include <rex/graphics/pipeline/render_target/cache.h>
 #include <rex/graphics/trace_writer.h>
 #include <rex/graphics/util/draw.h>
+#include <rex/graphics/util/draw_extent_rect.h>
 #include <rex/graphics/util/transfer_census.h>
 #include <rex/graphics/util/transfer_diagnostics.h>
 #include <rex/graphics/util/transfer_elision.h>
@@ -87,6 +88,10 @@ class D3D12RenderTargetCache final : public RenderTargetCache {
     elide_evaluated_ = false;
     elide_applied_ = false;
     elide_query_open_ = false;
+    // M11 l110 (d3d12_draw_extent_from_rect).
+    extent_state_valid_ = false;
+    extent_bound_ = ExtentBound();
+    extent_bounded_ = false;
   }
   // M11 l108 (d3d12_transfer_elide_full_overwrite, transfer_elision.h).
   // Whether the elision or its verify is on (the proof is evaluated only
@@ -97,10 +102,24 @@ class D3D12RenderTargetCache final : public RenderTargetCache {
   // The draw after the update was not issued: performs the transfers the
   // elision left out (all of the update's transfers again; idempotent).
   void RestoreElidedTransfers();
-  // Around the draw command: the verify's occlusion query of a draw with a
-  // proof (guest_query_active: a guest occlusion query is open, not nested).
-  void ElideVerifyBeginDraw(bool guest_query_active);
-  void ElideVerifyEndDraw();
+  // Around the draw command, the occlusion queries of the verifies (M11 l108
+  // elision, M11 l110 draw extent; guest_query_active: a guest occlusion
+  // query is open, D3D12 queries do not nest). DrawVerifyBegin returns the
+  // number of parts to issue the draw command in: 1, or 2 when the draw
+  // extent verify splits it at the bound (parts_out: the host scissor of each
+  // part; the second holds the rows below the bound, which must receive no
+  // sample). Each part between DrawVerifyBeginPart and DrawVerifyEndPart, then
+  // DrawVerifyEnd.
+  uint32_t DrawVerifyBegin(bool guest_query_active, const D3D12_RECT& scissor,
+                           D3D12_RECT* parts_out);
+  void DrawVerifyBeginPart(uint32_t part);
+  void DrawVerifyEndPart(uint32_t part);
+  void DrawVerifyEnd();
+  // M11 l110 (d3d12_draw_extent_from_rect, draw_extent_rect.h): whether the
+  // bound or its verify is on; the MCLA_XFER_EXTENT v=1 line of a perf-split
+  // window (empty while both are off), resetting the window.
+  bool ExtentActive() const;
+  std::string TakeExtentWindowLine(std::string_view reason, uint64_t seq, uint64_t frames);
   // The MCLA_XFER_ELIDE v=1 line of a perf-split window (empty while the
   // elision and its verify are off); resets the window.
   std::string TakeElideWindowLine(std::string_view reason, uint64_t seq, uint64_t frames);
@@ -953,10 +972,47 @@ class D3D12RenderTargetCache final : public RenderTargetCache {
     uint64_t expected_max;  // M11 l109: the snapping range of the edges
     uint32_t planes;
     ElideRect rect;
+    // M11 l110: the query of the second part when the draw extent verify
+    // split the draw (in extent_verify_heap_), -1 otherwise.
+    int32_t extent_slot = -1;
   };
   std::deque<ElideVerifyPending> elide_verify_pending_;
   uint32_t elide_verify_next_slot_ = 0;
   uint32_t elide_verify_logged_ = 0;
+  // M11 l110 draw extent bound (draw_extent_rect.h). The proof state of the
+  // draw being updated, gathered before the common Update (with the vertices
+  // interpreted: then reused by the elision proof), its bound, and whether the
+  // bound was below the old extent.
+  ElideDrawState extent_state_;
+  uint64_t extent_vs_hash_ = 0;
+  bool extent_state_valid_ = false;
+  ExtentBound extent_bound_;
+  bool extent_bounded_ = false;
+  ExtentCounters extent_counters_;
+  void ExtentVerifyCollect();
+  // d3d12_draw_extent_from_rect_verify (latched at initialization).
+  bool extent_verify_enabled_ = false;
+  static constexpr uint32_t kExtentVerifyCapacity = 1024;
+  static constexpr uint32_t kExtentVerifyLogLimit = 16;
+  Microsoft::WRL::ComPtr<ID3D12QueryHeap> extent_verify_heap_;
+  Microsoft::WRL::ComPtr<ID3D12Resource> extent_verify_readback_;
+  const uint64_t* extent_verify_mapping_ = nullptr;
+  struct ExtentVerifyPending {
+    uint64_t submission;
+    uint32_t slot;
+    uint32_t guest_rows;
+    LONG host_row;
+    D3D12_RECT scissor;
+  };
+  std::deque<ExtentVerifyPending> extent_verify_pending_;
+  uint32_t extent_verify_next_slot_ = 0;
+  uint32_t extent_verify_logged_ = 0;
+  // The draw command being verified (DrawVerifyBegin .. DrawVerifyEnd).
+  bool dv_elide_ = false;   // the elision verify measures this draw (part 0 and 1)
+  bool dv_extent_ = false;  // the extent verify measures part 1
+  uint32_t dv_extent_slot_ = 0;
+  LONG dv_host_row_ = 0;
+  D3D12_RECT dv_scissor_ = {};
   // M11 l109 (transfer_diagnostics.h).
   XferRefuseTable xfer_refuse_;
   bool xfer_profile_enabled_ = false;      // d3d12_transfer_trigger_profile (latched)
