@@ -9,6 +9,8 @@
 
 #include <fmt/format.h>
 
+#include <rex/perf/play_state.h>
+
 namespace rex::graphics {
 
 // l90 (M11 KI-074): d3d12_frame_lead_limit bounds how many earlier guest
@@ -376,6 +378,11 @@ struct FrameLeadLowLatencyStats {
   // time the window goes above the threshold).
   uint64_t guard_rearms = 0;
   uint64_t guard_would_trip = 0;
+  // l116: frame ends kept out of the guard (unfocused, paused, outlier),
+  // the lead-2 frames among the relaxed ones, and session latches (action 4).
+  std::array<uint64_t, rex::perf::kPlaySkipReasons> skipped{};
+  uint64_t skipped_lead2 = 0;
+  uint64_t session_latches = 0;
 };
 
 // l99 (docs/evidence/M11-l99-sdk-hitch-20261113.md): what a guard trip does
@@ -388,6 +395,10 @@ enum class FrameLeadGuardAction : int32_t {
       1,  // adaptive (instead of the configured mode) while the sleep is active, for the session
   kRearm = 2,    // the configured mode until guard_rearm_frames clean frames, then relaxed again
   kObserve = 3,  // observe only: count would-be trips, never change the mode
+  // l116 (KI-087), the SDK default: the configured mode for a cool-down of
+  // counted play time, then relaxed again; quick re-trips double the
+  // cool-down up to a cap, after which the trip latches for the session.
+  kCooldown = 4,
 };
 
 inline FrameLeadGuardAction FrameLeadGuardActionFromCvar(int32_t value) {
@@ -398,9 +409,72 @@ inline FrameLeadGuardAction FrameLeadGuardActionFromCvar(int32_t value) {
       return FrameLeadGuardAction::kRearm;
     case 3:
       return FrameLeadGuardAction::kObserve;
+    case 4:
+      return FrameLeadGuardAction::kCooldown;
     default:
       return FrameLeadGuardAction::kLatch;
   }
+}
+
+// l116 (KI-087, docs/evidence/M11-l116-sdk-guard-and-thin-frames-20261119.md):
+// the cool-down of guard action 4. After a trip the configured strict mode
+// applies until cooldown_s << backoff seconds of counted play (frames that are
+// not skipped, see rex::perf::PlayFrameFilter) have passed; then the window is
+// emptied and the bound is replaced again (kind=guard_rearm). A trip within
+// retrip_s seconds of counted play after a re-arm is a quick re-trip and
+// raises the backoff by one (60, 120, 240, 480 s with the defaults); a later
+// trip starts at backoff 0 again. A quick re-trip that would go above
+// backoff_max latches the configured mode for the session.
+inline constexpr int32_t kFrameLeadGuardCooldownSDefault = 60;
+inline constexpr int32_t kFrameLeadGuardCooldownSMax = 3600;
+inline constexpr int32_t kFrameLeadGuardBackoffMaxDefault = 3;
+inline constexpr int32_t kFrameLeadGuardBackoffMaxMax = 16;
+inline constexpr int32_t kFrameLeadGuardRetripSDefault = 300;
+inline constexpr int32_t kFrameLeadGuardRetripSMax = 86400;
+// The longest cool-down (backoff applied), so the shift cannot overflow.
+inline constexpr uint64_t kFrameLeadGuardCooldownCapS = 86400;
+
+struct FrameLeadGuardCooldown {
+  int32_t cooldown_s = kFrameLeadGuardCooldownSDefault;
+  int32_t backoff_max = kFrameLeadGuardBackoffMaxDefault;
+  int32_t retrip_s = kFrameLeadGuardRetripSDefault;
+};
+
+inline uint64_t FrameLeadGuardCooldownUs(const FrameLeadGuardCooldown& c, uint32_t backoff) {
+  const uint64_t base = uint64_t(std::max<int32_t>(c.cooldown_s, 1));
+  const uint64_t s = backoff >= 32
+                         ? kFrameLeadGuardCooldownCapS
+                         : std::min<uint64_t>(base << backoff, kFrameLeadGuardCooldownCapS);
+  return s * 1000000;
+}
+
+// One frame end as the guard sees it: why the frame is kept out (none: it
+// counts) and its interval (counted play time of the cool-down).
+struct FrameLeadGuardFrame {
+  rex::perf::PlaySkip skip = rex::perf::PlaySkip::kNone;
+  uint64_t interval_us = 0;
+};
+
+// What the guard is doing (MCLA_LEAD_LL lines and the minute fields).
+enum class FrameLeadGuardStateKind : uint8_t {
+  kRelaxed,   // not latched
+  kCooldown,  // action 4, in a cool-down
+  kLatched,   // latched (actions 0-2; action 2 until its clean frames)
+  kSession,   // action 4, latched for the session (backoff cap)
+};
+
+inline const char* FrameLeadGuardStateName(FrameLeadGuardStateKind k) {
+  switch (k) {
+    case FrameLeadGuardStateKind::kRelaxed:
+      return "relaxed";
+    case FrameLeadGuardStateKind::kCooldown:
+      return "cooldown";
+    case FrameLeadGuardStateKind::kLatched:
+      return "latched";
+    case FrameLeadGuardStateKind::kSession:
+      return "session";
+  }
+  return "?";
 }
 
 // Clean frames (frames opened with the low-latency sleep active whose
@@ -457,6 +531,35 @@ struct FrameLeadLowLatencyState {
   uint64_t trips_total = 0;
   uint64_t rearms_total = 0;
   uint64_t would_trip_total = 0;
+  // l116 guard action 4 (kCooldown) and the skipped frames.
+  bool session_latched = false;  // the backoff cap was reached: latched for the session
+  uint32_t backoff = 0;          // of the last trip (cool-down = cooldown_s << backoff)
+  uint64_t cooldown_us = 0;      // the target of the current cool-down (0: none)
+  uint64_t cooldown_played_us = 0;
+  uint64_t since_rearm_us = 0;  // counted play since the last re-arm (or the start)
+  bool rearmed_once = false;    // a re-arm happened: the next trip may be a quick re-trip
+  bool last_trip_quick = false;
+  uint64_t last_cooldown_us = 0;  // the cool-down of the last re-arm
+  std::array<uint64_t, rex::perf::kPlaySkipReasons> skipped_total{};
+  uint64_t skipped_lead2_total = 0;
+
+  FrameLeadGuardStateKind StateKind() const {
+    if (!latched) {
+      return FrameLeadGuardStateKind::kRelaxed;
+    }
+    if (session_latched) {
+      return FrameLeadGuardStateKind::kSession;
+    }
+    return action == FrameLeadGuardAction::kCooldown ? FrameLeadGuardStateKind::kCooldown
+                                                     : FrameLeadGuardStateKind::kLatched;
+  }
+  // Seconds of counted play left in the current cool-down (0 when none).
+  double CooldownLeftS() const {
+    if (StateKind() != FrameLeadGuardStateKind::kCooldown || cooldown_us <= cooldown_played_us) {
+      return 0.0;
+    }
+    return double(cooldown_us - cooldown_played_us) / 1e6;
+  }
 
   FrameLeadLowLatencyDecision OnFrameOpen(
       FrameLeadStrictMode configured, FrameLeadLowLatencyMode low_latency, bool active,
@@ -517,12 +620,60 @@ struct FrameLeadLowLatencyState {
   // - kObserve: never latches; each time the window goes above the threshold
   //   counts one would-be trip (guard_would_trip); the first of the session
   //   returns kWouldTrip.
+  //
+  // l116 (KI-087): `frame` says whether this frame end counts. A skipped frame
+  // (unfocused, paused, outlier) is counted by reason and changes nothing
+  // else: it does not enter the window (the window is frozen, so the last
+  // guard_frames counted frames stay in it), it is not a clean frame of
+  // action 2 and it does not advance a cool-down or the re-trip interval.
+  // - kCooldown: a trip latches the configured mode for a cool-down of
+  //   counted play time (FrameLeadGuardCooldown); its end re-arms (kRearm).
   FrameLeadGuardEvent OnFrameEndEvent(uint64_t frames_in_flight, int32_t guard_frames,
-                                      int32_t guard_lead2, int32_t rearm_frames) {
+                                      int32_t guard_lead2, int32_t rearm_frames,
+                                      const FrameLeadGuardFrame& frame = {},
+                                      const FrameLeadGuardCooldown& cooldown = {}) {
     const bool was_active = open_active;
+    const bool was_relaxed = open_relaxed;
     open_active = false;
+    open_relaxed = false;
+    if (frame.skip != rex::perf::PlaySkip::kNone) {
+      const size_t i = rex::perf::PlaySkipIndex(frame.skip);
+      if (i < rex::perf::kPlaySkipReasons) {
+        ++stats.skipped[i];
+        ++skipped_total[i];
+      }
+      if (was_relaxed && !latched && frames_in_flight >= 2) {
+        ++stats.skipped_lead2;
+        ++skipped_lead2_total;
+      }
+      return FrameLeadGuardEvent::kNone;
+    }
+    const bool cooling = action == FrameLeadGuardAction::kCooldown;
     if (latched) {
-      open_relaxed = false;
+      if (cooling) {
+        if (session_latched) {
+          return FrameLeadGuardEvent::kNone;
+        }
+        if (!cooldown_us) {
+          // Switched to action 4 while latched by another action.
+          cooldown_us = FrameLeadGuardCooldownUs(cooldown, backoff);
+        }
+        cooldown_played_us += frame.interval_us;
+        if (cooldown_played_us < cooldown_us) {
+          return FrameLeadGuardEvent::kNone;
+        }
+        last_cooldown_us = cooldown_us;
+        latched = false;
+        cooldown_us = 0;
+        cooldown_played_us = 0;
+        since_rearm_us = 0;
+        rearmed_once = true;
+        clean_frames = 0;
+        window.Clear();
+        ++stats.guard_rearms;
+        ++rearms_total;
+        return FrameLeadGuardEvent::kRearm;
+      }
       if (action != FrameLeadGuardAction::kRearm || !was_active) {
         return FrameLeadGuardEvent::kNone;
       }
@@ -531,16 +682,17 @@ struct FrameLeadLowLatencyState {
         return FrameLeadGuardEvent::kNone;
       }
       latched = false;
+      session_latched = false;
       clean_frames = 0;
       window.Clear();
       ++stats.guard_rearms;
       ++rearms_total;
       return FrameLeadGuardEvent::kRearm;
     }
-    if (!open_relaxed) {
+    since_rearm_us += frame.interval_us;
+    if (!was_relaxed) {
       return FrameLeadGuardEvent::kNone;
     }
-    open_relaxed = false;
     const uint32_t size = guard_frames > 0 ? uint32_t(guard_frames) : 0;
     const uint32_t ones = window.Push(frames_in_flight >= 2, size);
     stats.window_lead2_max = std::max(stats.window_lead2_max, ones);
@@ -567,6 +719,19 @@ struct FrameLeadLowLatencyState {
     clean_frames = 0;
     ++stats.guard_trips;
     ++trips_total;
+    if (cooling) {
+      last_trip_quick = rearmed_once && cooldown.retrip_s > 0 &&
+                        since_rearm_us < uint64_t(cooldown.retrip_s) * 1000000;
+      backoff = last_trip_quick ? backoff + 1 : 0;
+      cooldown_played_us = 0;
+      if (int64_t(backoff) > int64_t(cooldown.backoff_max)) {
+        session_latched = true;
+        cooldown_us = 0;
+        ++stats.session_latches;
+      } else {
+        cooldown_us = FrameLeadGuardCooldownUs(cooldown, backoff);
+      }
+    }
     return FrameLeadGuardEvent::kTrip;
   }
 };
@@ -657,6 +822,65 @@ inline std::string FormatFrameLeadGuardWouldTripLine(uint64_t frame, uint32_t le
       "guard_frames={} guard_lead2={} (observe only; the mode is unchanged; later ones are "
       "counted in lead_ll_guard_would_trip)",
       frame, lead2, window_frames, guard_frames, guard_lead2);
+}
+
+// l116: the trip line of guard action 4 (after OnFrameEndEvent returned kTrip).
+inline std::string FormatFrameLeadGuardCooldownTripLine(uint64_t frame,
+                                                        const FrameLeadLowLatencyState& s,
+                                                        int32_t guard_frames, int32_t guard_lead2,
+                                                        FrameLeadStrictMode configured,
+                                                        const FrameLeadGuardCooldown& c) {
+  return fmt::format(
+      "MCLA_LEAD_LL v=1 kind=guard_trip frame={} lead2_in_window={} window_filled={} "
+      "guard_frames={} guard_lead2={} strict_now={} guard_action=4 trips={} quick={} backoff={} "
+      "backoff_max={} cooldown_s={:.0f} retrip_s={} skipped={} skipped_lead2={} ({})",
+      frame, s.window.ones(), s.window.filled(), guard_frames, guard_lead2, int32_t(configured),
+      s.trips_total, s.last_trip_quick ? 1 : 0, s.backoff, c.backoff_max,
+      double(s.cooldown_us) / 1e6, c.retrip_s, rex::perf::FormatPlaySkipCounts(s.skipped_total),
+      s.skipped_lead2_total,
+      s.session_latched
+          ? std::string("latched for the session: quick re-trip above the backoff cap")
+          : fmt::format("the configured mode for {:.0f} s of counted play, then relaxed again",
+                        double(s.cooldown_us) / 1e6));
+}
+
+// l116: the re-arm line of guard action 4 (after kRearm).
+inline std::string FormatFrameLeadGuardCooldownRearmLine(uint64_t frame,
+                                                         const FrameLeadLowLatencyState& s) {
+  return fmt::format(
+      "MCLA_LEAD_LL v=1 kind=guard_rearm frame={} guard_action=4 cooldown_s={:.0f} trips={} "
+      "rearms={} backoff={} skipped={} (relaxed again)",
+      frame, double(s.last_cooldown_us) / 1e6, s.trips_total, s.rearms_total, s.backoff,
+      rex::perf::FormatPlaySkipCounts(s.skipped_total));
+}
+
+// l116: a change of the skip span (none / unfocused / paused; outlier frames
+// are only counted). span_* describe the span that ended.
+inline std::string FormatFrameLeadGuardSkipLine(uint64_t frame, rex::perf::PlaySkip from,
+                                                rex::perf::PlaySkip to, uint64_t span_frames,
+                                                uint64_t span_lead2,
+                                                const FrameLeadLowLatencyState& s) {
+  return fmt::format(
+      "MCLA_LEAD_LL v=1 kind=guard_skip frame={} from={} to={} span_frames={} span_lead2={} "
+      "guard_state={} cooldown_left_s={:.0f} skipped={} skipped_lead2={} (skipped frames do not "
+      "enter the guard window and do not advance a cool-down)",
+      frame, rex::perf::PlaySkipName(from), rex::perf::PlaySkipName(to), span_frames, span_lead2,
+      FrameLeadGuardStateName(s.StateKind()), s.CooldownLeftS(),
+      rex::perf::FormatPlaySkipCounts(s.skipped_total), s.skipped_lead2_total);
+}
+
+// l116: appended to the MCLA_READBACK v=1 minute and mark lines after the l99
+// fields (per window: skipped, skipped_lead2; the rest is the current state).
+inline std::string FormatFrameLeadGuardSkipFields(const FrameLeadLowLatencyState& s,
+                                                  const FrameLeadGuardCooldown& c, bool skip_on,
+                                                  uint64_t skip_lines_suppressed) {
+  return fmt::format(
+      " lead_ll_skipped={} lead_ll_skipped_lead2={} lead_ll_guard_skip={} lead_ll_guard_state={} "
+      "lead_ll_guard_backoff={} lead_ll_guard_cooldown_s={} lead_ll_guard_cooldown_left_s={:.0f} "
+      "lead_ll_guard_session_latches={} lead_ll_skip_lines_suppressed={}",
+      rex::perf::FormatPlaySkipCounts(s.stats.skipped), s.stats.skipped_lead2, skip_on ? 1 : 0,
+      FrameLeadGuardStateName(s.StateKind()), s.backoff, c.cooldown_s, s.CooldownLeftS(),
+      s.stats.session_latches, skip_lines_suppressed);
 }
 
 }  // namespace rex::graphics

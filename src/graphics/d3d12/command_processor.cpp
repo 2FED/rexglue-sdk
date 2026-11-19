@@ -360,16 +360,70 @@ REXCVAR_DEFINE_INT32(d3d12_frame_lead_strict_low_latency_guard_lead2,
     .range(0, int32_t(rex::graphics::kFrameLeadLowLatencyGuardFramesMax))
     .lifecycle(rex::cvar::Lifecycle::kHotReload);
 
-REXCVAR_DEFINE_INT32(d3d12_frame_lead_strict_low_latency_guard_action, 0, "GPU/D3D12",
-                     "M11 l99: what a lead-2 guard trip does. 0: latch d3d12_frame_lead_strict "
-                     "for the session (l97). 1: frames opened with the sleep active run adaptive "
-                     "for the session. 2: latch d3d12_frame_lead_strict until "
+REXCVAR_DEFINE_INT32(d3d12_frame_lead_strict_low_latency_guard_action, 4, "GPU/D3D12",
+                     "M11 l99/l116: what a lead-2 guard trip does. 0: latch "
+                     "d3d12_frame_lead_strict for the session (l97-l115 default). 1: frames "
+                     "opened with the sleep active run adaptive for the session. 2: latch "
+                     "d3d12_frame_lead_strict until "
                      "d3d12_frame_lead_strict_low_latency_guard_rearm_frames clean frames (sleep "
                      "active, frame-end lead below 2), then relax again (kind=guard_rearm). 3: "
                      "observe only: count would-be trips (lead_ll_guard_would_trip, one "
-                     "kind=guard_would_trip line), never change the mode")
-    .range(0, 3)
+                     "kind=guard_would_trip line), never change the mode. 4 (l116 default): "
+                     "d3d12_frame_lead_strict for a cool-down of "
+                     "d3d12_frame_lead_strict_low_latency_guard_cooldown_s seconds of counted "
+                     "play, then relax again; quick re-trips double the cool-down up to "
+                     "_guard_backoff_max times, then latch for the session")
+    .range(0, 4)
     .lifecycle(rex::cvar::Lifecycle::kHotReload);
+
+REXCVAR_DEFINE_INT32(d3d12_frame_lead_strict_low_latency_guard_cooldown_s,
+                     rex::graphics::kFrameLeadGuardCooldownSDefault, "GPU/D3D12",
+                     "M11 l116: guard action 4: seconds of counted play (frames not skipped by "
+                     "_guard_skip) in the configured strict mode after a trip before the bound "
+                     "is replaced again; doubled per quick re-trip")
+    .range(1, rex::graphics::kFrameLeadGuardCooldownSMax)
+    .lifecycle(rex::cvar::Lifecycle::kHotReload);
+
+REXCVAR_DEFINE_INT32(d3d12_frame_lead_strict_low_latency_guard_backoff_max,
+                     rex::graphics::kFrameLeadGuardBackoffMaxDefault, "GPU/D3D12",
+                     "M11 l116: guard action 4: the most cool-down doublings; a quick re-trip "
+                     "beyond them latches d3d12_frame_lead_strict for the session (0: the "
+                     "first quick re-trip latches)")
+    .range(0, rex::graphics::kFrameLeadGuardBackoffMaxMax)
+    .lifecycle(rex::cvar::Lifecycle::kHotReload);
+
+REXCVAR_DEFINE_INT32(d3d12_frame_lead_strict_low_latency_guard_retrip_s,
+                     rex::graphics::kFrameLeadGuardRetripSDefault, "GPU/D3D12",
+                     "M11 l116: guard action 4: a trip within this many seconds of counted play "
+                     "after a re-arm is a quick re-trip (backoff + 1); later trips start at the "
+                     "base cool-down again (0: never a quick re-trip)")
+    .range(0, rex::graphics::kFrameLeadGuardRetripSMax)
+    .lifecycle(rex::cvar::Lifecycle::kHotReload);
+
+REXCVAR_DEFINE_BOOL(d3d12_frame_lead_strict_low_latency_guard_skip, true, "GPU/D3D12",
+                    "M11 l116 (KI-087): frame ends while the window is unfocused or the game "
+                    "paused (host signals; plus 120 settle frames after either), and frames "
+                    "whose interval or GPU time is above 3x the play median, do not enter the "
+                    "lead-2 guard window and do not advance a cool-down (lead_ll_skipped=, "
+                    "kind=guard_skip lines). false: every frame counts (l115)")
+    .lifecycle(rex::cvar::Lifecycle::kHotReload);
+
+REXCVAR_DEFINE_BOOL(mcla_black_frame_probe, true, "GPU/D3D12",
+                    "M11 l116 (KI-086): at every swap whose source the read-back path copied "
+                    "into guest memory in that frame, sample 144 texels of it (no GPU "
+                    "read-back) and log MCLA_BLACK v=1 for an isolated black frame")
+    .lifecycle(rex::cvar::Lifecycle::kHotReload);
+
+namespace {
+// l116: the cool-down parameters of guard action 4.
+rex::graphics::FrameLeadGuardCooldown GuardCooldownFromCvars() {
+  rex::graphics::FrameLeadGuardCooldown c;
+  c.cooldown_s = REXCVAR_GET(d3d12_frame_lead_strict_low_latency_guard_cooldown_s);
+  c.backoff_max = REXCVAR_GET(d3d12_frame_lead_strict_low_latency_guard_backoff_max);
+  c.retrip_s = REXCVAR_GET(d3d12_frame_lead_strict_low_latency_guard_retrip_s);
+  return c;
+}
+}  // namespace
 
 REXCVAR_DEFINE_INT32(d3d12_frame_lead_strict_low_latency_guard_rearm_frames,
                      rex::graphics::kFrameLeadLowLatencyGuardRearmFramesDefault, "GPU/D3D12",
@@ -2557,7 +2611,7 @@ void D3D12CommandProcessor::DipFrameEnd(uint64_t interval_us, uint64_t draws,
     dip_accumulator_.Reset();
     return;
   }
-  if (!dip_accumulator_.AddFrame(interval_us, draws)) {
+  if (!dip_accumulator_.AddFrame(interval_us, draws, play_result_.state)) {
     return;
   }
   const rex::perf::DipAccumulator::Second second = dip_accumulator_.Take();
@@ -2941,6 +2995,9 @@ void D3D12CommandProcessor::IssueSwap(uint32_t frontbuffer_ptr, uint32_t frontbu
         fetch.dword_0, fetch.dword_1, fetch.dword_2, fetch.dword_3, fetch.dword_4, fetch.dword_5);
     return;
   }
+  // M11 l116 (KI-086): repeat presents and the black-frame probe.
+  PlaySwap(register_file_->GetTextureFetch(0).base_address << 12, frontbuffer_ptr,
+           frontbuffer_format == xenos::TextureFormat::k_8_8_8_8);
   D3D12_RESOURCE_DESC swap_texture_desc = swap_texture_resource->GetDesc();
   // The swap gamma / FXAA pass samples source texels by pixel index, but swap
   // textures may be allocation-padded. Prefer the active frontbuffer region
@@ -4963,6 +5020,7 @@ void D3D12CommandProcessor::HitchFrameEnd(uint64_t interval_us, bool have_interv
         const rex::perf::HostVideoMemorySample vram = rex::perf::GetHostVideoMemorySample();
         in.vram_known = vram.valid;
         in.vram_over_mb = int64_t(vram.usage_mb) - int64_t(vram.budget_mb);
+        in.play_state = play_result_.state;
         REXGPU_INFO("{}", rex::perf::FormatHitchLine(
                               rex::perf::ComputeHitchFrame(hitch_previous_, current, in),
                               hitch_reporter_.seq()));
@@ -4976,8 +5034,111 @@ void D3D12CommandProcessor::HitchFrameEnd(uint64_t interval_us, bool have_interv
     // M11 l101 MCLA_DIP: the same interval and counters, per second.
     DipFrameEnd(interval_us, draws, current);
   }
+  // M11 l116 (KI-086): thin frames presented during play (GPU busy of the
+  // frame from the resolved timestamps, which lag up to two frames).
+  if (hitch_have_previous_) {
+    rex::perf::ThinInputs thin;
+    thin.state = play_result_.state;
+    thin.settling = play_result_.settling;
+    thin.since_play_frames = play_result_.since_play_frames;
+    thin.frame = frame_current_;
+    thin.draws = draws;
+    thin.have_gpu = submission_timestamp_frequency_ != 0;
+    thin.gpu_us = rex::perf::HitchDelta(hitch_previous_.gpu_busy_us, current.gpu_busy_us);
+    thin.interval_us = have_interval ? interval_us : 0;
+    thin.ui_cap = MclaUiCapActive();
+    const rex::perf::ThinStep step = thin_detector_.OnFrame(thin);
+    if (step.log) {
+      REXGPU_INFO("{}", rex::perf::FormatThinFrameLine(step, thin, thin_detector_.seq()));
+    }
+  }
   hitch_previous_ = current;
   hitch_have_previous_ = true;
+}
+
+// ---------------------------------------------------------------------------
+// M11 l116 (KI-087 / KI-086): play state, guard skip spans, swap probes
+// ---------------------------------------------------------------------------
+
+rex::perf::PlayFrameResult D3D12CommandProcessor::PlayFrameEnd() {
+  const rex::perf::HostPlayState host = rex::perf::GetHostPlayState();
+  rex::perf::PlayFrameInputs in;
+  in.state = rex::perf::PlayStateFrom(host.focused, host.paused);
+  const uint64_t now_ns = rex::perf::CpScopeNowNs();
+  in.have_interval = play_last_end_ns_ != 0 && now_ns > play_last_end_ns_;
+  in.interval_us = in.have_interval ? (now_ns - play_last_end_ns_) / 1000 : 0;
+  play_last_end_ns_ = now_ns;
+  play_frame_interval_us_ = in.interval_us;
+  if (submission_timestamp_frequency_) {
+    in.have_gpu = in.have_interval;
+    in.gpu_us = (perf_gpu_busy_ticks_total_ - play_last_gpu_ticks_) * 1000000 /
+                submission_timestamp_frequency_;
+    play_last_gpu_ticks_ = perf_gpu_busy_ticks_total_;
+  }
+  return play_filter_.Classify(in);
+}
+
+void D3D12CommandProcessor::PlayGuardSkipSpan(rex::perf::PlaySkip skip, uint64_t frames_in_flight) {
+  using rex::perf::PlaySkip;
+  // Outlier frames are counted (lead_ll_skipped=) but are not spans.
+  const PlaySkip span = skip == PlaySkip::kOutlier ? PlaySkip::kNone : skip;
+  if (span != play_span_reason_) {
+    if (play_skip_lines_minute_ < 64) {
+      ++play_skip_lines_minute_;
+      REXGPU_INFO(
+          "{}", FormatFrameLeadGuardSkipLine(frame_current_, play_span_reason_, span,
+                                             play_span_frames_, play_span_lead2_, frame_lead_ll_));
+    } else {
+      ++play_skip_lines_suppressed_;
+    }
+    play_span_reason_ = span;
+    play_span_frames_ = 0;
+    play_span_lead2_ = 0;
+  }
+  ++play_span_frames_;
+  play_span_lead2_ += frames_in_flight >= 2 ? 1 : 0;
+}
+
+void D3D12CommandProcessor::PlaySwap(uint32_t swap_base, uint32_t frontbuffer_ptr,
+                                     bool format_8888) {
+  ++play_swaps_;
+  rex::perf::SwapWriteTracker::Range range;
+  // The swap source is texture fetch constant 0 (RequestSwapTexture); the
+  // packet's front-buffer pointer is logged next to it.
+  const rex::perf::SwapSource source = swap_writes_.OnSwap(swap_base, &range);
+  if (source == rex::perf::SwapSource::kRepeat && play_repeat_lines_ < 8) {
+    ++play_repeat_lines_;
+    REXGPU_INFO(
+        "MCLA_THIN v=1 kind=repeat_present frame={} swap={} swap_base={:08X} frontbuffer={:08X} "
+        "state={} (the swap source was not resolved to since the previous swap; the first 8 of "
+        "the session, the rest is counted in repeat_presents=)",
+        frame_current_, play_swaps_, swap_base, frontbuffer_ptr,
+        rex::perf::PlayStateName(play_result_.state));
+  }
+  if (!REXCVAR_GET(mcla_black_frame_probe)) {
+    return;
+  }
+  // KI-086 (c): only bytes the read-back path already copied into guest
+  // memory in this frame (no new read-back); not while the read watch makes
+  // read-back pages inaccessible.
+  if (source != rex::perf::SwapSource::kWritten || !range.delivered || !format_8888 ||
+      REXCVAR_GET(d3d12_readback_read_watch) || !memory_) {
+    black_detector_.OnUnchecked();
+    return;
+  }
+  const uint8_t* bytes = memory_->TranslatePhysical(range.address);
+  rex::perf::LumaSample sample = rex::perf::SampleLuma(bytes, range.length);
+  if (!sample.valid) {
+    black_detector_.OnUnchecked();
+    return;
+  }
+  sample.swap = play_swaps_;
+  sample.frame = frame_current_;
+  sample.play = play_result_.state == rex::perf::PlayState::kPlay;
+  rex::perf::LumaSample black, before;
+  if (black_detector_.OnSample(sample, &black, &before) && black_detector_.NoteLogged()) {
+    REXGPU_INFO("{}", rex::perf::FormatBlackLine(black, before, sample));
+  }
 }
 
 std::string D3D12CommandProcessor::VramCensusLine(const char* reason) {
@@ -6533,8 +6694,12 @@ bool D3D12CommandProcessor::IssueCopy() {
   if (readback_mode == ReadbackResolveMode::kDisabled) {
     uint32_t written_address, written_length;
     rex::perf::ScopedPerfRegion perf_resolve(perf_split_active_, rex::perf::PerfRegion::kResolve);
-    return render_target_cache_->Resolve(*memory_, *shared_memory_, *texture_cache_,
-                                         written_address, written_length);
+    const bool resolved = render_target_cache_->Resolve(*memory_, *shared_memory_, *texture_cache_,
+                                                        written_address, written_length);
+    if (resolved) {
+      swap_writes_.OnWrite(written_address, written_length);  // l116
+    }
+    return resolved;
   }
   return IssueCopy_ReadbackResolvePath();
 }
@@ -6550,6 +6715,8 @@ bool D3D12CommandProcessor::IssueCopy_ReadbackResolvePath() {
   }
   freeze_copy_address_.store(written_address, std::memory_order_relaxed);
   freeze_copy_length_.store(written_length, std::memory_order_relaxed);
+  // M11 l116 (KI-086): resolve destinations since the previous swap.
+  swap_writes_.OnWrite(written_address, written_length);
 
   if (!written_length) {
     return true;
@@ -7190,6 +7357,8 @@ bool D3D12CommandProcessor::IssueCopy_ReadbackResolvePath() {
         }
         // l92: the key's bytes just reached guest memory.
         ReadWatchDeliver(resolve_key, written_address, written_length);
+        // l116: the black-frame probe may sample them at the next swap.
+        swap_writes_.OnDeliver(written_address, written_length);
       }
     } else {
       diag.reason = "no_destination";
@@ -7846,6 +8015,8 @@ bool D3D12CommandProcessor::EndSubmission(bool is_swap) {
       ObserveAlwaysPipelineWait();
     }
     ++readback_counters_.frames;
+    // l116 (play_state.h): the play state of this frame end.
+    play_result_ = PlayFrameEnd();
     // l78 CP lead gauge: submissions and frames the GPU has not completed
     // when this frame ends (this frame's closing submission included).
     if (submission_fence_) {
@@ -7865,9 +8036,28 @@ bool D3D12CommandProcessor::EndSubmission(bool is_swap) {
       // l99: the guard action decides what a trip does.
       const int32_t rearm_frames =
           REXCVAR_GET(d3d12_frame_lead_strict_low_latency_guard_rearm_frames);
+      // l116 (KI-087): skipped frames (unfocused, paused, outliers) do not
+      // count; guard action 4 cools down instead of latching.
+      const bool guard_skip = REXCVAR_GET(d3d12_frame_lead_strict_low_latency_guard_skip);
+      FrameLeadGuardFrame guard_frame;
+      guard_frame.skip = guard_skip ? play_result_.skip : rex::perf::PlaySkip::kNone;
+      guard_frame.interval_us = play_frame_interval_us_;
+      const FrameLeadGuardCooldown guard_cooldown = GuardCooldownFromCvars();
+      if (guard_skip &&
+          FrameLeadLowLatencyModeFromCvar(REXCVAR_GET(d3d12_frame_lead_strict_low_latency)) !=
+              FrameLeadLowLatencyMode::kOff) {
+        PlayGuardSkipSpan(play_result_.skip, frames_in_flight);
+      }
       switch (frame_lead_ll_.OnFrameEndEvent(frames_in_flight, guard_frames, guard_lead2,
-                                             rearm_frames)) {
+                                             rearm_frames, guard_frame, guard_cooldown)) {
         case FrameLeadGuardEvent::kTrip:
+          if (frame_lead_ll_.action == FrameLeadGuardAction::kCooldown) {
+            REXGPU_INFO("{}", FormatFrameLeadGuardCooldownTripLine(
+                                  frame_current_, frame_lead_ll_, guard_frames, guard_lead2,
+                                  FrameLeadStrictModeFromCvar(REXCVAR_GET(d3d12_frame_lead_strict)),
+                                  guard_cooldown));
+            break;
+          }
           REXGPU_INFO("{}", FormatFrameLeadGuardTripLine(
                                 frame_current_, frame_lead_ll_.window.ones(),
                                 frame_lead_ll_.window.filled(), guard_frames, guard_lead2,
@@ -7875,6 +8065,11 @@ bool D3D12CommandProcessor::EndSubmission(bool is_swap) {
                                 frame_lead_ll_.action, rearm_frames, frame_lead_ll_.trips_total));
           break;
         case FrameLeadGuardEvent::kRearm:
+          if (frame_lead_ll_.action == FrameLeadGuardAction::kCooldown) {
+            REXGPU_INFO("{}",
+                        FormatFrameLeadGuardCooldownRearmLine(frame_current_, frame_lead_ll_));
+            break;
+          }
           REXGPU_INFO("{}", FormatFrameLeadGuardRearmLine(frame_current_, rearm_frames,
                                                           frame_lead_ll_.trips_total,
                                                           frame_lead_ll_.rearms_total));
@@ -7978,6 +8173,13 @@ bool D3D12CommandProcessor::EndSubmission(bool is_swap) {
         // M11 l101: the MCLA_DIP minute line (always).
         REXGPU_INFO(
             "{}", rex::perf::FormatDipMinuteLine(dip_detector_.TakeMinute(), dip_detector_.seq()));
+        // M11 l116 (KI-086): thin frames, repeat presents and the black-frame
+        // probe of the minute (always).
+        REXGPU_INFO("{}", rex::perf::FormatThinMinuteLine(
+                              thin_detector_.TakeMinute(), swap_writes_.TakeCounters(),
+                              black_detector_.TakeMinute(), REXCVAR_GET(mcla_black_frame_probe)));
+        play_skip_lines_minute_ = 0;
+        play_skip_lines_suppressed_ = 0;
         fence_defer_queue_.TakeCounters();
         submission_stats_ = {};
         frame_lead_limit_stats_ = {};
@@ -8482,7 +8684,11 @@ std::string D3D12CommandProcessor::ReadbackCountersReport(const char* kind, cons
                  REXCVAR_GET(d3d12_frame_lead_strict_low_latency_guard_action)),
              REXCVAR_GET(d3d12_frame_lead_strict_low_latency_guard_rearm_frames),
              frame_lead_ll_.trips_total, frame_lead_ll_.rearms_total,
-             frame_lead_ll_.would_trip_total);
+             frame_lead_ll_.would_trip_total) +
+         // l116 (KI-087): skipped frames and the cool-down state (always, appended).
+         FormatFrameLeadGuardSkipFields(frame_lead_ll_, GuardCooldownFromCvars(),
+                                        REXCVAR_GET(d3d12_frame_lead_strict_low_latency_guard_skip),
+                                        play_skip_lines_suppressed_);
 }
 
 bool D3D12CommandProcessor::InitializePerformanceTelemetry() {

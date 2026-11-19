@@ -405,6 +405,10 @@ void GraphicsSystem::DispatchInterruptCallback(uint32_t source, uint32_t cpu) {
   }
 }
 
+bool MclaUiCapActive() {
+  return REXCVAR_GET(mcla_ui_cap_draws_low) > 0 && g_mcla_ui_capped.load(std::memory_order_relaxed);
+}
+
 void MclaReportGuestFrameDraws(uint32_t draw_count) {
   const int32_t low = REXCVAR_GET(mcla_ui_cap_draws_low);
   if (low <= 0) {

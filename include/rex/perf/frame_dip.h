@@ -56,24 +56,31 @@ class DipAccumulator {
  public:
   // Returns true when the frames added so far span at least one second; the
   // caller then takes the second (Take) and the accumulator restarts.
-  bool AddFrame(uint64_t interval_us, uint64_t draws) {
+  // l116: state counts the frames ended while paused or unfocused.
+  bool AddFrame(uint64_t interval_us, uint64_t draws, PlayState state = PlayState::kPlay) {
     elapsed_us_ += interval_us;
     draws_ += draws;
     ++frames_;
+    paused_ += state == PlayState::kPaused ? 1 : 0;
+    unfocused_ += state == PlayState::kUnfocused ? 1 : 0;
     return elapsed_us_ >= kDipSecondUs;
   }
   struct Second {
     uint64_t frames = 0;
     uint64_t elapsed_us = 0;
     uint64_t draws = 0;
+    uint64_t paused = 0;     // l116: frames ended while paused
+    uint64_t unfocused = 0;  // l116: frames ended while unfocused
     double fps() const { return elapsed_us ? double(frames) * 1e6 / double(elapsed_us) : 0.0; }
     double draws_per_frame() const { return frames ? double(draws) / double(frames) : 0.0; }
   };
   Second Take() {
-    Second s{frames_, elapsed_us_, draws_};
+    Second s{frames_, elapsed_us_, draws_, paused_, unfocused_};
     frames_ = 0;
     elapsed_us_ = 0;
     draws_ = 0;
+    paused_ = 0;
+    unfocused_ = 0;
     return s;
   }
   // Drops a partial second (e.g. after a gap without frames).
@@ -83,6 +90,8 @@ class DipAccumulator {
   uint64_t frames_ = 0;
   uint64_t elapsed_us_ = 0;
   uint64_t draws_ = 0;
+  uint64_t paused_ = 0;
+  uint64_t unfocused_ = 0;
 };
 
 // Per-frame averages of one second (milliseconds per frame).
@@ -107,6 +116,8 @@ struct DipSecondStats {
   uint64_t tex_creates = 0;  // in the second
   uint64_t pso_new = 0;      // in the second
   bool split = false;
+  uint64_t paused_frames = 0;     // l116
+  uint64_t unfocused_frames = 0;  // l116
 };
 
 // `totals` is ComputeHitchFrame over the whole second (interval = the
@@ -134,6 +145,8 @@ inline DipSecondStats ComputeDipSecond(const HitchFrame& totals, const DipAccumu
   d.tex_creates = totals.tex_creates;
   d.pso_new = totals.pso_new;
   d.split = totals.split;
+  d.paused_frames = s.paused;
+  d.unfocused_frames = s.unfocused;
   return d;
 }
 
@@ -147,13 +160,30 @@ inline DipSecondStats ComputeDipSecond(const HitchFrame& totals, const DipAccumu
 //            strict lead wait in a CP-bound frame (pure loss);
 //   cp_other cp_work >= 60 % of the frame: CP-bound without more draws;
 //   unknown  none of these.
-enum class DipCause : uint8_t { kGuest, kGpu, kCpDraws, kStrict, kCpOther, kUnknown, kCount };
+// l116 (M11 KI-087): before all of them, a second in which at least half of
+// the frames ended while the game was paused or its window unfocused is
+// labelled with that state (unfocused when its frames are at least as many as
+// the paused ones): the pause limiter and the background say nothing about play.
+enum class DipCause : uint8_t {
+  kGuest,
+  kGpu,
+  kCpDraws,
+  kStrict,
+  kCpOther,
+  kPaused,
+  kUnfocused,
+  kUnknown,
+  kCount
+};
 inline constexpr size_t kDipCauseCount = size_t(DipCause::kCount);
 inline constexpr std::array<const char*, kDipCauseCount> kDipCauseNames = {
-    "guest", "gpu", "cp_draws", "strict", "cp_other", "unknown"};
+    "guest", "gpu", "cp_draws", "strict", "cp_other", "paused", "unfocused", "unknown"};
 
 inline DipCause DipCauseHint(const DipSecondStats& s, double baseline_draws) {
   const double f = s.frame_ms;
+  if (s.frames && (s.paused_frames + s.unfocused_frames) * 2 >= s.frames) {
+    return s.unfocused_frames >= s.paused_frames ? DipCause::kUnfocused : DipCause::kPaused;
+  }
   if (f <= 0.0) {
     return DipCause::kUnknown;
   }
@@ -333,12 +363,13 @@ inline std::string FormatDipSecondLine(const DipStep& step, const DipSecondStats
       "cp_busy_ms={:.2f} cp_work_ms={:.2f} gpu_busy_ms={:.2f} guest_sim_ms={:.2f} "
       "ll_sleep_ms={:.2f} strict_wait_ms={:.2f} fence_wait_ms={:.2f} wrm_ms={:.2f} "
       "upload_ms={:.2f} draw_ms={:.2f} watch_arm_ms={:.2f} present_ms={:.2f} subm={:.1f} "
-      "tex_creates={} pso_new={} split={}",
+      "tex_creates={} pso_new={} split={} paused_frames={} unfocused_frames={}",
       kDipVersion, step.seq, step.second, frame, s.fps, step.median_fps,
       step.median_fps > 0.0 ? s.fps / step.median_fps : 0.0, DipCauseName(step.cause), s.frame_ms,
       s.draws, step.baseline_draws, s.cp_busy_ms, s.cp_work_ms, s.gpu_busy_ms, s.guest_sim_ms,
       s.ll_sleep_ms, s.strict_wait_ms, s.fence_wait_ms, s.wrm_ms, s.upload_ms, s.draw_ms,
-      s.watch_arm_ms, s.present_ms, s.subm, s.tex_creates, s.pso_new, s.split ? 1 : 0);
+      s.watch_arm_ms, s.present_ms, s.subm, s.tex_creates, s.pso_new, s.split ? 1 : 0,
+      s.paused_frames, s.unfocused_frames);
 }
 
 inline std::string FormatDipSummaryLine(const DipSummary& d, uint64_t frame) {

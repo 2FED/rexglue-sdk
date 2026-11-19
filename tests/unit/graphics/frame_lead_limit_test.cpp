@@ -1038,7 +1038,9 @@ TEST_CASE("Frame lead guard action: cvar mapping and effective mode",
   CHECK(FrameLeadGuardActionFromCvar(1) == FrameLeadGuardAction::kAdaptive);
   CHECK(FrameLeadGuardActionFromCvar(2) == FrameLeadGuardAction::kRearm);
   CHECK(FrameLeadGuardActionFromCvar(3) == FrameLeadGuardAction::kObserve);
-  CHECK(FrameLeadGuardActionFromCvar(4) == FrameLeadGuardAction::kLatch);
+  // l116: 4 is the cool-down action; other values stay the latch.
+  CHECK(FrameLeadGuardActionFromCvar(4) == FrameLeadGuardAction::kCooldown);
+  CHECK(FrameLeadGuardActionFromCvar(5) == FrameLeadGuardAction::kLatch);
   CHECK(FrameLeadGuardActionFromCvar(-1) == FrameLeadGuardAction::kLatch);
   const FrameLeadStrictMode configs[] = {FrameLeadStrictMode::kOff, FrameLeadStrictMode::kStrict,
                                          FrameLeadStrictMode::kAdaptive};
@@ -1047,7 +1049,7 @@ TEST_CASE("Frame lead guard action: cvar mapping and effective mode",
                                            FrameLeadLowLatencyMode::kAdaptive};
   const FrameLeadGuardAction actions[] = {
       FrameLeadGuardAction::kLatch, FrameLeadGuardAction::kAdaptive, FrameLeadGuardAction::kRearm,
-      FrameLeadGuardAction::kObserve};
+      FrameLeadGuardAction::kObserve, FrameLeadGuardAction::kCooldown};
   for (const auto configured : configs) {
     for (const auto mode : modes) {
       for (const bool active : {false, true}) {
@@ -1248,4 +1250,333 @@ TEST_CASE("Frame lead guard action 3 against the l98 soak shape",
     }
   }
   CHECK(trip_frame == 2400);  // the 81st lead-2 frame (frames 0, 30, ..., 2400)
+}
+
+// ---------------------------------------------------------------------------
+// l116 (KI-087): skipped frames and guard action 4 (cool-down, re-arm,
+// exponential back-off, session latch at the cap).
+
+namespace {
+
+using rex::graphics::FormatFrameLeadGuardCooldownRearmLine;
+using rex::graphics::FormatFrameLeadGuardCooldownTripLine;
+using rex::graphics::FormatFrameLeadGuardSkipFields;
+using rex::graphics::FormatFrameLeadGuardSkipLine;
+using rex::graphics::FrameLeadGuardCooldown;
+using rex::graphics::FrameLeadGuardCooldownUs;
+using rex::graphics::FrameLeadGuardFrame;
+using rex::graphics::FrameLeadGuardStateKind;
+using rex::perf::PlaySkip;
+
+// One table row: open (sleep active), end with `gauge`, skip reason and the
+// frame interval; the expected event, guard state and effective mode.
+struct CoolStep {
+  int repeat;
+  uint64_t gauge;
+  PlaySkip skip;
+  FrameLeadGuardEvent event;  // of the last repetition
+  FrameLeadGuardStateKind kind;
+  FrameLeadStrictMode effective;  // of the last repetition
+};
+
+struct CoolRun {
+  FrameLeadLowLatencyState state;
+  FrameLeadGuardAction action = FrameLeadGuardAction::kCooldown;
+  int32_t guard_frames = 30;
+  int32_t guard_lead2 = 2;                   // the 3rd lead-2 frame in the window trips
+  FrameLeadGuardCooldown cooldown{1, 2, 3};  // 1 s, backoff_max 2, retrip 3 s
+  uint64_t interval_us = 100000;             // 10 frames per counted second
+
+  std::pair<FrameLeadGuardEvent, FrameLeadStrictMode> Frame(uint64_t gauge, PlaySkip skip,
+                                                            bool active = true) {
+    const FrameLeadLowLatencyDecision d = state.OnFrameOpen(
+        FrameLeadStrictMode::kStrict, FrameLeadLowLatencyMode::kStrictOff, active, action);
+    FrameLeadGuardFrame f;
+    f.skip = skip;
+    f.interval_us = interval_us;
+    const FrameLeadGuardEvent e =
+        state.OnFrameEndEvent(gauge, guard_frames, guard_lead2, 5400, f, cooldown);
+    return {e, d.effective};
+  }
+
+  void Run(std::initializer_list<CoolStep> steps) {
+    int row = 0;
+    for (const CoolStep& s : steps) {
+      INFO("row " << row);
+      std::pair<FrameLeadGuardEvent, FrameLeadStrictMode> r{};
+      for (int i = 0; i < s.repeat; ++i) {
+        r = Frame(s.gauge, s.skip);
+        if (i + 1 < s.repeat) {
+          REQUIRE(r.first == FrameLeadGuardEvent::kNone);
+        }
+      }
+      CHECK(r.first == s.event);
+      CHECK(state.StateKind() == s.kind);
+      CHECK(r.second == s.effective);
+      ++row;
+    }
+  }
+};
+
+constexpr auto kNone = FrameLeadGuardEvent::kNone;
+constexpr auto kTrip = FrameLeadGuardEvent::kTrip;
+constexpr auto kRearm = FrameLeadGuardEvent::kRearm;
+constexpr auto kRelaxed = FrameLeadGuardStateKind::kRelaxed;
+constexpr auto kCooling = FrameLeadGuardStateKind::kCooldown;
+constexpr auto kSession = FrameLeadGuardStateKind::kSession;
+constexpr auto kOffMode = FrameLeadStrictMode::kOff;
+constexpr auto kStrictMode = FrameLeadStrictMode::kStrict;
+
+}  // namespace
+
+TEST_CASE("Frame lead guard l116: cool-down length and the back-off",
+          "[graphics][frame_lead_limit][l116]") {
+  FrameLeadGuardCooldown c;
+  CHECK(c.cooldown_s == 60);
+  CHECK(c.backoff_max == 3);
+  CHECK(c.retrip_s == 300);
+  CHECK(FrameLeadGuardCooldownUs(c, 0) == 60000000ull);
+  CHECK(FrameLeadGuardCooldownUs(c, 1) == 120000000ull);
+  CHECK(FrameLeadGuardCooldownUs(c, 2) == 240000000ull);
+  CHECK(FrameLeadGuardCooldownUs(c, 3) == 480000000ull);
+  // Capped at one day, also for absurd shifts.
+  CHECK(FrameLeadGuardCooldownUs(c, 20) == 86400000000ull);
+  CHECK(FrameLeadGuardCooldownUs(c, 40) == 86400000000ull);
+  c.cooldown_s = 0;  // the cvar range starts at 1; 0 acts as 1
+  CHECK(FrameLeadGuardCooldownUs(c, 0) == 1000000ull);
+}
+
+TEST_CASE("Frame lead guard l116: trip, cool-down, re-arm", "[graphics][frame_lead_limit][l116]") {
+  CoolRun run;
+  run.Run({
+      {5, 1, PlaySkip::kNone, kNone, kRelaxed, kOffMode},
+      {2, 2, PlaySkip::kNone, kNone, kRelaxed, kOffMode},      // 2 lead-2 frames: not over
+      {1, 2, PlaySkip::kNone, kTrip, kCooling, kOffMode},      // the 3rd trips (opened relaxed)
+      {9, 1, PlaySkip::kNone, kNone, kCooling, kStrictMode},   // 0.9 s of the 1 s
+      {1, 1, PlaySkip::kNone, kRearm, kRelaxed, kStrictMode},  // 1.0 s: relaxed again
+      {1, 1, PlaySkip::kNone, kNone, kRelaxed, kOffMode},
+  });
+  CHECK(run.state.trips_total == 1);
+  CHECK(run.state.rearms_total == 1);
+  CHECK(run.state.backoff == 0);
+  CHECK(run.state.window.ones() == 0);  // emptied at the re-arm
+  CHECK(run.state.last_cooldown_us == 1000000);
+  // Lead-2 frames during the cool-down do not count anywhere.
+  CoolRun run2;
+  run2.Run({
+      {3, 2, PlaySkip::kNone, kTrip, kCooling, kOffMode},
+      {9, 2, PlaySkip::kNone, kNone, kCooling, kStrictMode},
+      {1, 2, PlaySkip::kNone, kRearm, kRelaxed, kStrictMode},
+  });
+  CHECK(run2.state.window.ones() == 0);
+}
+
+TEST_CASE("Frame lead guard l116: a pause during the cool-down does not advance it",
+          "[graphics][frame_lead_limit][l116]") {
+  CoolRun run;
+  run.Run({
+      {3, 2, PlaySkip::kNone, kTrip, kCooling, kOffMode},
+      {5, 1, PlaySkip::kNone, kNone, kCooling, kStrictMode},      // 0.5 s
+      {500, 2, PlaySkip::kPaused, kNone, kCooling, kStrictMode},  // 50 s paused: no progress
+      {300, 2, PlaySkip::kUnfocused, kNone, kCooling, kStrictMode},
+      {40, 1, PlaySkip::kOutlier, kNone, kCooling, kStrictMode},
+      {4, 1, PlaySkip::kNone, kNone, kCooling, kStrictMode},  // 0.9 s
+      {1, 1, PlaySkip::kNone, kRearm, kRelaxed, kStrictMode},
+  });
+  CHECK(run.state.skipped_total[0] == 300);  // unfocused
+  CHECK(run.state.skipped_total[1] == 500);  // paused
+  CHECK(run.state.skipped_total[2] == 40);   // outlier
+  // Not relaxed while cooling down: no lead-2 frame was kept out of a window.
+  CHECK(run.state.skipped_lead2_total == 0);
+  CHECK(run.state.stats.skipped[1] == 500);
+}
+
+TEST_CASE("Frame lead guard l116: quick re-trips back off, then latch for the session",
+          "[graphics][frame_lead_limit][l116]") {
+  CoolRun run;  // cool-down 1 s, backoff_max 2, retrip 3 s
+  run.Run({
+      {3, 2, PlaySkip::kNone, kTrip, kCooling, kOffMode},  // trip 1: backoff 0 (1 s)
+      {10, 1, PlaySkip::kNone, kRearm, kRelaxed, kStrictMode},
+      {3, 2, PlaySkip::kNone, kTrip, kCooling, kOffMode},  // 0.3 s after: quick, backoff 1 (2 s)
+  });
+  CHECK(run.state.backoff == 1);
+  CHECK(run.state.last_trip_quick);
+  CHECK(run.state.cooldown_us == 2000000);
+  run.Run({
+      {19, 1, PlaySkip::kNone, kNone, kCooling, kStrictMode},
+      {1, 1, PlaySkip::kNone, kRearm, kRelaxed, kStrictMode},
+      // A pause after the re-arm does not count towards the re-trip interval.
+      {1000, 2, PlaySkip::kPaused, kNone, kRelaxed, kOffMode},
+      {3, 2, PlaySkip::kNone, kTrip, kCooling, kOffMode},  // quick: backoff 2 (4 s)
+  });
+  CHECK(run.state.backoff == 2);
+  CHECK(run.state.cooldown_us == 4000000);
+  CHECK(run.state.skipped_lead2_total == 1000);  // relaxed lead-2 frames kept out
+  run.Run({
+      {40, 1, PlaySkip::kNone, kRearm, kRelaxed, kStrictMode},
+      {3, 2, PlaySkip::kNone, kTrip, kSession, kOffMode},  // quick, backoff 3 > 2: session
+  });
+  CHECK(run.state.session_latched);
+  CHECK(run.state.trips_total == 4);
+  CHECK(run.state.rearms_total == 3);
+  CHECK(run.state.stats.session_latches == 1);
+  run.Run({
+      {20000, 1, PlaySkip::kNone, kNone, kSession, kStrictMode},  // never re-armed
+  });
+  CHECK(run.state.CooldownLeftS() == 0.0);
+}
+
+TEST_CASE("Frame lead guard l116: a trip long after the re-arm starts at the base cool-down",
+          "[graphics][frame_lead_limit][l116]") {
+  CoolRun run;
+  run.Run({
+      {3, 2, PlaySkip::kNone, kTrip, kCooling, kOffMode},
+      {10, 1, PlaySkip::kNone, kRearm, kRelaxed, kStrictMode},
+      {3, 2, PlaySkip::kNone, kTrip, kCooling, kOffMode},
+  });
+  REQUIRE(run.state.backoff == 1);
+  run.Run({
+      {20, 1, PlaySkip::kNone, kRearm, kRelaxed, kStrictMode},
+      {30, 1, PlaySkip::kNone, kNone, kRelaxed, kOffMode},  // 3.0 s of counted play: not quick
+      {3, 2, PlaySkip::kNone, kTrip, kCooling, kOffMode},
+  });
+  CHECK_FALSE(run.state.last_trip_quick);
+  CHECK(run.state.backoff == 0);
+  CHECK(run.state.cooldown_us == 1000000);
+  // retrip_s 0: never quick.
+  CoolRun never;
+  never.cooldown.retrip_s = 0;
+  never.Run({
+      {3, 2, PlaySkip::kNone, kTrip, kCooling, kOffMode},
+      {10, 1, PlaySkip::kNone, kRearm, kRelaxed, kStrictMode},
+      {3, 2, PlaySkip::kNone, kTrip, kCooling, kOffMode},
+  });
+  CHECK(never.state.backoff == 0);
+  // backoff_max 0: the first quick re-trip latches for the session.
+  CoolRun strict;
+  strict.cooldown.backoff_max = 0;
+  strict.Run({
+      {3, 2, PlaySkip::kNone, kTrip, kCooling, kOffMode},
+      {10, 1, PlaySkip::kNone, kRearm, kRelaxed, kStrictMode},
+      {3, 2, PlaySkip::kNone, kTrip, kSession, kOffMode},
+  });
+}
+
+TEST_CASE("Frame lead guard l116: skipped frames freeze the window",
+          "[graphics][frame_lead_limit][l116]") {
+  for (const PlaySkip skip : {PlaySkip::kUnfocused, PlaySkip::kPaused, PlaySkip::kOutlier}) {
+    INFO("skip " << rex::perf::PlaySkipName(skip));
+    CoolRun run;
+    run.Run({
+        {2, 2, PlaySkip::kNone, kNone, kRelaxed, kOffMode},  // 2 lead-2 frames in the window
+        {500, 2, skip, kNone, kRelaxed, kOffMode},           // 500 skipped lead-2 frames
+    });
+    CHECK(run.state.window.ones() == 2);  // frozen: the skipped frames never entered it
+    CHECK(run.state.window.filled() == 2);
+    CHECK(run.state.skipped_lead2_total == 500);
+    CHECK(run.state.skipped_total[rex::perf::PlaySkipIndex(skip)] == 500);
+    run.Run({{1, 2, PlaySkip::kNone, kTrip, kCooling, kOffMode}});  // the 3rd counted lead-2
+  }
+  // A frame that opened with the sleep inactive (not relaxed) is counted as
+  // skipped but not as a skipped lead-2 frame.
+  CoolRun inactive;
+  inactive.Frame(2, PlaySkip::kPaused, false);
+  CHECK(inactive.state.skipped_total[1] == 1);
+  CHECK(inactive.state.skipped_lead2_total == 0);
+}
+
+TEST_CASE("Frame lead guard l116: the l115 background squeeze no longer trips",
+          "[graphics][frame_lead_limit][l116]") {
+  // Session 29865940: a clean play window, then 14 minutes paused and
+  // unfocused during which 74 frames of one minute ran at lead 2 (81 in the
+  // window with the play frames before): the l97 guard latched.
+  auto replay = [](FrameLeadGuardAction action, bool skip_on) {
+    CoolRun run;
+    run.action = action;
+    run.guard_frames = kFrameLeadLowLatencyGuardFramesDefault;
+    run.guard_lead2 = kFrameLeadLowLatencyGuardLead2Default;
+    run.cooldown = {};
+    run.interval_us = 15000;
+    uint64_t trips = 0;
+    for (int f = 0; f < 2600; ++f) {  // play: 7 lead-2 frames
+      trips += run.Frame(f % 370 == 0 ? 2 : 1, PlaySkip::kNone).first == kTrip ? 1 : 0;
+    }
+    for (int f = 0; f < 2700; ++f) {  // unfocused pause: 74 lead-2 frames
+      const PlaySkip skip = skip_on ? PlaySkip::kUnfocused : PlaySkip::kNone;
+      trips += run.Frame(f < 74 ? 2 : 1, skip).first == kTrip ? 1 : 0;
+    }
+    for (int f = 0; f < 20000; ++f) {  // play again: 1 lead-2 frame in 400
+      trips += run.Frame(f % 400 == 0 ? 2 : 1, PlaySkip::kNone).first == kTrip ? 1 : 0;
+    }
+    return std::make_pair(trips, run.state.StateKind());
+  };
+  const auto with_skip = replay(FrameLeadGuardAction::kCooldown, true);
+  CHECK(with_skip.first == 0);
+  CHECK(with_skip.second == kRelaxed);
+  // Without the skip the l97 latch (action 0) trips once and holds.
+  const auto l115 = replay(FrameLeadGuardAction::kLatch, false);
+  CHECK(l115.first == 1);
+  CHECK(l115.second == FrameLeadGuardStateKind::kLatched);
+  // Without the skip, action 4 trips but re-arms after 60 s of play.
+  const auto cool = replay(FrameLeadGuardAction::kCooldown, false);
+  CHECK(cool.first == 1);
+  CHECK(cool.second == kRelaxed);
+}
+
+TEST_CASE("Frame lead guard l116: action 0 keeps the session latch",
+          "[graphics][frame_lead_limit][l116]") {
+  CoolRun run;
+  run.action = FrameLeadGuardAction::kLatch;
+  run.Run({
+      {3, 2, PlaySkip::kNone, kTrip, FrameLeadGuardStateKind::kLatched, kOffMode},
+      {20000, 1, PlaySkip::kNone, kNone, FrameLeadGuardStateKind::kLatched, kStrictMode},
+  });
+  CHECK(run.state.rearms_total == 0);
+  // Switching to action 4 while latched starts a cool-down at the current backoff.
+  run.action = FrameLeadGuardAction::kCooldown;
+  run.Run({
+      {9, 1, PlaySkip::kNone, kNone, kCooling, kStrictMode},
+      {1, 1, PlaySkip::kNone, kRearm, kRelaxed, kStrictMode},
+  });
+}
+
+TEST_CASE("Frame lead guard l116: lines and fields", "[graphics][frame_lead_limit][l116]") {
+  CoolRun run;
+  run.cooldown = {};
+  run.Run({{3, 2, PlaySkip::kNone, kTrip, kCooling, kOffMode}});
+  run.Frame(2, PlaySkip::kPaused);
+  const std::string trip = FormatFrameLeadGuardCooldownTripLine(
+      77, run.state, 30, 2, FrameLeadStrictMode::kStrict, run.cooldown);
+  CHECK(trip ==
+        "MCLA_LEAD_LL v=1 kind=guard_trip frame=77 lead2_in_window=3 window_filled=3 "
+        "guard_frames=30 guard_lead2=2 strict_now=1 guard_action=4 trips=1 quick=0 backoff=0 "
+        "backoff_max=3 cooldown_s=60 retrip_s=300 skipped=unfocused:0,paused:1,outlier:0 "
+        "skipped_lead2=0 (the configured mode for 60 s of counted play, then relaxed again)");
+  run.state.session_latched = true;
+  CHECK(FormatFrameLeadGuardCooldownTripLine(77, run.state, 30, 2, FrameLeadStrictMode::kStrict,
+                                             run.cooldown)
+            .find("(latched for the session: quick re-trip above the backoff cap)") !=
+        std::string::npos);
+  run.state.session_latched = false;
+  run.state.last_cooldown_us = 120000000;
+  run.state.rearms_total = 2;
+  CHECK(FormatFrameLeadGuardCooldownRearmLine(90, run.state) ==
+        "MCLA_LEAD_LL v=1 kind=guard_rearm frame=90 guard_action=4 cooldown_s=120 trips=1 "
+        "rearms=2 backoff=0 skipped=unfocused:0,paused:1,outlier:0 (relaxed again)");
+  CHECK(
+      FormatFrameLeadGuardSkipLine(91, PlaySkip::kNone, PlaySkip::kUnfocused, 500, 3, run.state) ==
+      "MCLA_LEAD_LL v=1 kind=guard_skip frame=91 from=none to=unfocused span_frames=500 "
+      "span_lead2=3 guard_state=cooldown cooldown_left_s=60 "
+      "skipped=unfocused:0,paused:1,outlier:0 skipped_lead2=0 (skipped frames do not enter "
+      "the guard window and do not advance a cool-down)");
+  CHECK(FormatFrameLeadGuardSkipFields(run.state, run.cooldown, true, 4) ==
+        " lead_ll_skipped=unfocused:0,paused:1,outlier:0 lead_ll_skipped_lead2=0 "
+        "lead_ll_guard_skip=1 lead_ll_guard_state=cooldown lead_ll_guard_backoff=0 "
+        "lead_ll_guard_cooldown_s=60 lead_ll_guard_cooldown_left_s=60 "
+        "lead_ll_guard_session_latches=0 lead_ll_skip_lines_suppressed=4");
+  // The state names.
+  CHECK(std::string(rex::graphics::FrameLeadGuardStateName(kRelaxed)) == "relaxed");
+  CHECK(std::string(rex::graphics::FrameLeadGuardStateName(kSession)) == "session");
+  CHECK(std::string(rex::graphics::FrameLeadGuardStateName(FrameLeadGuardStateKind::kLatched)) ==
+        "latched");
 }

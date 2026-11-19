@@ -49,6 +49,8 @@ class CommandProcessor;
 // Reports the number of draws in the guest frame that just ended (command
 // processor thread). Light frames (UI screens) keep the stock vblank rate.
 void MclaReportGuestFrameDraws(uint32_t draw_count);
+// l116: the UI cap (stock vblank rate) is on (mcla_ui_cap_draws_low > 0).
+bool MclaUiCapActive();
 
 class GraphicsSystem : public system::IGraphicsSystem {
  public:

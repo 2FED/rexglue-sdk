@@ -17,6 +17,7 @@
 #include <string>
 
 #include <rex/perf/frame_hitch.h>
+#include <rex/perf/play_state.h>
 
 #include <rex/thread.h>
 
@@ -60,6 +61,12 @@ std::atomic<uint64_t> g_vram_budget_mb{0};
 std::atomic<uint64_t> g_vram_usage_mb{0};
 std::atomic<uint64_t> g_vram_nonlocal_mb{0};
 std::atomic<uint64_t> g_vram_sample_ms{0};
+
+// l116: the host's play state (window focus, the game's own pause).
+std::atomic<bool> g_play_focused{true};
+std::atomic<bool> g_play_paused{false};
+std::atomic<bool> g_play_focus_reported{false};
+std::atomic<bool> g_play_paused_reported{false};
 
 uint64_t SteadyMs() {
   return uint64_t(std::chrono::duration_cast<std::chrono::milliseconds>(
@@ -255,6 +262,25 @@ HostVideoMemorySample GetHostVideoMemorySample() {
   return s;
 }
 
+void SetHostWindowFocused(bool focused) {
+  g_play_focused.store(focused, std::memory_order_relaxed);
+  g_play_focus_reported.store(true, std::memory_order_relaxed);
+}
+
+void SetHostGamePaused(bool paused) {
+  g_play_paused.store(paused, std::memory_order_relaxed);
+  g_play_paused_reported.store(true, std::memory_order_relaxed);
+}
+
+HostPlayState GetHostPlayState() {
+  HostPlayState s;
+  s.focused = g_play_focused.load(std::memory_order_relaxed);
+  s.paused = g_play_paused.load(std::memory_order_relaxed);
+  s.focus_reported = g_play_focus_reported.load(std::memory_order_relaxed);
+  s.paused_reported = g_play_paused_reported.load(std::memory_order_relaxed);
+  return s;
+}
+
 bool HasInvariantTsc() {
 #if REX_PERF_SPLIT_HAS_TSC
 #if defined(_WIN32)
@@ -322,4 +348,16 @@ extern "C" int rex_hitch_last(uint64_t* seq, uint64_t* logged_seq, uint64_t* fra
 
 extern "C" void rex_vram_host_sample(uint64_t budget_mb, uint64_t usage_mb, uint64_t nonlocal_mb) {
   rex::perf::SetHostVideoMemorySample(budget_mb, usage_mb, nonlocal_mb);
+}
+
+extern "C" uint32_t rex_play_abi_version(void) {
+  return 1;
+}
+
+extern "C" void rex_play_window_focus(int focused) {
+  rex::perf::SetHostWindowFocused(focused != 0);
+}
+
+extern "C" void rex_play_game_paused(int paused) {
+  rex::perf::SetHostGamePaused(paused != 0);
 }

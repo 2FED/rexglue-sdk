@@ -192,3 +192,56 @@ TEST_CASE("Dip: second stats and the line", "[perf][frame_dip][l101]") {
           "MCLA_DIP v=1 kind=minute dips=0 seconds=0 logged=0 suppressed=0 min_fps=0.0 total=0 "
           "open_ratio=0.80 baseline_s=30 lines_max=30");
 }
+
+TEST_CASE("Dip: paused and unfocused seconds are labelled", "[perf][frame_dip][l116]") {
+  using rex::perf::PlayState;
+  // The accumulator counts the frames by play state.
+  DipAccumulator a;
+  for (int i = 0; i < 30; ++i) {
+    a.AddFrame(20000, 100, PlayState::kPaused);
+  }
+  for (int i = 0; i < 20; ++i) {
+    a.AddFrame(20000, 100, i < 5 ? PlayState::kUnfocused : PlayState::kPlay);
+  }
+  const DipAccumulator::Second sec = a.Take();
+  CHECK(sec.frames == 50);
+  CHECK(sec.paused == 30);
+  CHECK(sec.unfocused == 5);
+  CHECK(a.Take().paused == 0);
+  rex::perf::HitchFrame totals;
+  totals.ms = 1000.0;
+  totals.guest_sim_ms = 900.0;  // would be guest
+  DipSecondStats s = rex::perf::ComputeDipSecond(totals, sec);
+  CHECK(s.paused_frames == 30);
+  CHECK(s.unfocused_frames == 5);
+  CHECK(DipCauseHint(s, 100.0) == DipCause::kPaused);
+  s.unfocused_frames = 30;
+  CHECK(DipCauseHint(s, 100.0) == DipCause::kUnfocused);  // ties go to unfocused
+  s.paused_frames = 0;
+  s.unfocused_frames = 25;  // exactly half
+  CHECK(DipCauseHint(s, 100.0) == DipCause::kUnfocused);
+  s.unfocused_frames = 24;  // below half: the play rules
+  CHECK(DipCauseHint(s, 100.0) == DipCause::kGuest);
+  CHECK(std::string(rex::perf::DipCauseName(DipCause::kPaused)) == "paused");
+  CHECK(std::string(rex::perf::DipCauseName(DipCause::kUnfocused)) == "unfocused");
+  CHECK(std::string(rex::perf::DipCauseName(DipCause::kUnknown)) == "unknown");
+  DipStep step;
+  step.cause = DipCause::kPaused;
+  s.unfocused_frames = 5;
+  s.paused_frames = 30;
+  const std::string line = rex::perf::FormatDipSecondLine(step, s, 1);
+  CHECK(line.find(" cause_hint=paused ") != std::string::npos);
+  CHECK(line.find(" paused_frames=30 unfocused_frames=5") != std::string::npos);
+  // A dip summary of paused seconds names the state.
+  DipDetector d;
+  for (int i = 0; i < 20; ++i) {
+    d.OnSecond(Second(60.0));
+  }
+  DipSecondStats p = Second(30.0);
+  p.paused_frames = p.frames;
+  CHECK(d.OnSecond(p).cause == DipCause::kPaused);
+  CHECK(d.OnSecond(p).cause == DipCause::kPaused);
+  const DipStep close = d.OnSecond(Second(60.0));
+  CHECK(close.kind == DipStep::Kind::kClose);
+  CHECK(close.summary.cause == DipCause::kPaused);
+}

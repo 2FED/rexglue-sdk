@@ -36,6 +36,7 @@ add_executable(unit_tests
     core/perf_split_test.cpp
     core/frame_hitch_test.cpp
     core/frame_dip_test.cpp
+    core/play_state_test.cpp
     core/log_async_test.cpp
     core/graphics_performance_diagnostic_test.cpp
     graphics/primitive_processor_cache_test.cpp

@@ -36,6 +36,8 @@
 
 #include <fmt/format.h>
 
+#include <rex/perf/play_state.h>
+
 namespace rex::perf {
 
 inline constexpr uint32_t kHitchVersion = 1;
@@ -150,6 +152,9 @@ struct HitchFrame {
   bool vram_known = false;
   int64_t vram_over_mb = 0;  // host usage - host budget (negative: under)
   bool split = false;        // d3d12_perf_split on (the region fields are 0 when off)
+  // l116: the host's play state at this frame end (paused / unfocused frames
+  // say nothing about play: cause_hint names the state instead).
+  PlayState play_state = PlayState::kPlay;
 };
 
 constexpr uint64_t HitchDelta(uint64_t before, uint64_t after) {
@@ -167,6 +172,7 @@ struct HitchFrameInputs {
   bool split = false;
   bool vram_known = false;
   int64_t vram_over_mb = 0;
+  PlayState play_state = PlayState::kPlay;  // l116
 };
 
 inline HitchFrame ComputeHitchFrame(const HitchCounters& p, const HitchCounters& c,
@@ -214,6 +220,7 @@ inline HitchFrame ComputeHitchFrame(const HitchCounters& p, const HitchCounters&
   f.split = in.split;
   f.vram_known = in.vram_known;
   f.vram_over_mb = in.vram_over_mb;
+  f.play_state = in.play_state;
   return f;
 }
 
@@ -283,6 +290,14 @@ inline const char* HitchCauseName(HitchCause cause) {
   return cause < HitchCause::kCount ? kHitchCauseNames[size_t(cause)] : "?";
 }
 
+// l116 (M11 KI-087): the cause_hint of the line. A frame ended while the game
+// was paused or its window unfocused is labelled with that state instead of a
+// cause (the l115 15:38 cluster: a video-memory squeeze during an unfocused
+// pause read as guest); the computed cause stays in raw_cause.
+inline const char* HitchLineCauseName(const HitchFrame& f, HitchCause cause) {
+  return f.play_state != PlayState::kPlay ? PlayStateName(f.play_state) : HitchCauseName(cause);
+}
+
 // The event line. tod_hour and the other game-state fields come from the
 // host's companion MCLA_HITCH_HOST line (same seq).
 inline std::string FormatHitchLine(const HitchFrame& f, uint64_t seq) {
@@ -294,14 +309,14 @@ inline std::string FormatHitchLine(const HitchFrame& f, uint64_t seq) {
       "upload_ms={:.2f} upload_mb={:.2f} watch_arm_ms={:.2f} draw_ms={:.2f} present_ms={:.2f} "
       "gpu_busy_ms={:.2f} tex_creates={} tex_create_ms={:.2f} tex_evicts={} tex_loads={} "
       "pso_new={} pso_wait_ms={:.2f} shader_new={} im_loads={} draws={} subm={} lead={} "
-      "vram_over_mb={} cause_ms={:.2f} split={} seq={}",
-      kHitchVersion, f.frame, f.ms, f.median_ms, HitchCauseName(cause.cause), f.guest_sim_ms,
+      "vram_over_mb={} cause_ms={:.2f} split={} seq={} state={} raw_cause={}",
+      kHitchVersion, f.frame, f.ms, f.median_ms, HitchLineCauseName(f, cause.cause), f.guest_sim_ms,
       f.cp_busy_ms, f.cp_wait_ms, f.strict_wait_ms, f.ll_sleep_ms, f.fence_wait_ms, f.wrm_ms,
       f.rbsync_ms, f.stream_finish_ms, f.upload_ms, f.upload_mb, f.watch_arm_ms, f.draw_ms,
       f.present_ms, f.gpu_busy_ms, f.tex_creates, f.tex_create_ms, f.tex_evicts, f.tex_loads,
       f.pso_new, f.pso_wait_ms, f.shader_new, f.im_loads, f.draws, f.subm, f.lead,
       f.vram_known ? fmt::format("{}", f.vram_over_mb) : std::string("na"), cause.ms,
-      f.split ? 1 : 0, seq);
+      f.split ? 1 : 0, seq, PlayStateName(f.play_state), HitchCauseName(cause.cause));
 }
 
 // Minute counters of the reporter.

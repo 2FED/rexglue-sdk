@@ -977,6 +977,29 @@ class D3D12CommandProcessor : public CommandProcessor {
   // interval (valid when have_interval), draws the frame's draws.
   void HitchFrameEnd(uint64_t interval_us, bool have_interval, uint64_t draws);
   rex::perf::HitchCounters HitchCollectCounters();
+  // l116 (M11 KI-087 / KI-086, play_state.h): the play state of every frame
+  // end (the host's focus and pause signals, outliers against the play
+  // baselines), computed before the lead-2 guard and used by the guard, the
+  // MCLA_HITCH / MCLA_DIP cause and the thin-frame probe; the guard's skip
+  // span (kind=guard_skip lines); the repeat-present and black-frame probes.
+  rex::perf::PlayFrameResult PlayFrameEnd();
+  void PlayGuardSkipSpan(rex::perf::PlaySkip skip, uint64_t frames_in_flight);
+  void PlaySwap(uint32_t swap_base, uint32_t frontbuffer_ptr, bool format_8888);
+  rex::perf::PlayFrameFilter play_filter_;
+  rex::perf::PlayFrameResult play_result_;
+  uint64_t play_last_end_ns_ = 0;
+  uint64_t play_frame_interval_us_ = 0;
+  uint64_t play_last_gpu_ticks_ = 0;
+  rex::perf::PlaySkip play_span_reason_ = rex::perf::PlaySkip::kNone;
+  uint64_t play_span_frames_ = 0;
+  uint64_t play_span_lead2_ = 0;
+  uint32_t play_skip_lines_minute_ = 0;
+  uint64_t play_skip_lines_suppressed_ = 0;
+  rex::perf::ThinFrameDetector thin_detector_;
+  rex::perf::SwapWriteTracker swap_writes_;
+  rex::perf::BlackFrameDetector black_detector_;
+  uint64_t play_swaps_ = 0;
+  uint32_t play_repeat_lines_ = 0;
   // l99 MCLA_VRAM_SDK (vram_census.h), once per minute.
   std::string VramCensusLine(const char* reason);
 

@@ -357,3 +357,36 @@ TEST_CASE("VRAM census line", "[graphics][vram_census][l99]") {
   CHECK(rex::graphics::VramMb(kMb / 2 - 1) == 0);
   CHECK(rex::graphics::VramMb(kMb / 2) == 1);
 }
+
+TEST_CASE("Hitch: paused and unfocused frames are labelled, not attributed",
+          "[perf][frame_hitch][l116]") {
+  using rex::perf::HitchFrameInputs;
+  using rex::perf::PlayState;
+  // The l115 15:38 cluster: guest_sim 150 ms while the window was unfocused.
+  HitchFrame f;
+  f.frame = 9;
+  f.ms = 200.0;
+  f.guest_sim_ms = 150.0;
+  CHECK(FieldValue(FormatHitchLine(f, 1), "cause_hint") == "guest");
+  CHECK(FieldValue(FormatHitchLine(f, 1), "state") == "play");
+  CHECK(FieldValue(FormatHitchLine(f, 1), "raw_cause") == "guest");
+  f.play_state = PlayState::kUnfocused;
+  std::string line = FormatHitchLine(f, 2);
+  CHECK(FieldValue(line, "cause_hint") == "unfocused");
+  CHECK(FieldValue(line, "state") == "unfocused");
+  CHECK(FieldValue(line, "raw_cause") == "guest");
+  CHECK(FieldValue(line, "cause_ms") == "150.00");
+  f.play_state = PlayState::kPaused;
+  line = FormatHitchLine(f, 3);
+  CHECK(FieldValue(line, "cause_hint") == "paused");
+  CHECK(FieldValue(line, "raw_cause") == "guest");
+  // The appended fields come after seq.
+  CHECK(line.find(" state=") > line.find(" seq="));
+  CHECK(line.find(" raw_cause=") > line.find(" state="));
+  // ComputeHitchFrame carries the input state.
+  HitchCounters p, c;
+  HitchFrameInputs in;
+  in.interval_us = 50000;
+  in.play_state = PlayState::kUnfocused;
+  CHECK(ComputeHitchFrame(p, c, in).play_state == PlayState::kUnfocused);
+}
