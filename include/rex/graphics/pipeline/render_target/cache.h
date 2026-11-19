@@ -550,10 +550,13 @@ class RenderTargetCache {
   // bound for the height (guest pixel rows of the render targets) the next
   // Update may claim, from the draw's interpreted rectangle. With apply false
   // Update only computes the bounded lengths (the verify). Consumed (reset) by
-  // the next Update.
-  void SetNextUpdateExtentBound(uint32_t rows, bool apply) {
+  // the next Update. M11 l113: deferred (with apply): the tiles the bound
+  // leaves with another owner are owed to the bounded render target
+  // (d3d12_draw_extent_deferred_claims, extent_below_audit.h).
+  void SetNextUpdateExtentBound(uint32_t rows, bool apply, bool deferred = false) {
     next_extent_bound_rows_ = rows;
     next_extent_bound_apply_ = apply;
+    next_extent_bound_deferred_ = apply && deferred;
   }
   // The last Update: the height from the draw extent estimate before the
   // bound, the bounded height (equal without a bound), and per render target
@@ -571,10 +574,29 @@ class RenderTargetCache {
   // leaves (or, with the verify, would leave) with another owner, and the
   // later claims and resolves that read them. A resolve copy reports its EDRAM
   // tile span (ResolveInfo::GetCopyEdramTileSpan) once per resolve.
-  void AuditResolveRead(uint32_t base, uint32_t row_length, uint32_t rows, uint32_t pitch) {
-    below_audit_.OnResolve(base, row_length, rows, pitch);
-  }
+  // M11 l113 (KI-084): the deferred claims of the ranges the resolve reads are
+  // completed first; their transfers are queued in deferred_claim_transfers(),
+  // which the implementation must perform before the resolve reads the EDRAM.
+  void AuditResolveRead(uint32_t base, uint32_t row_length, uint32_t rows, uint32_t pitch);
   ExtentBelowAudit& below_audit() { return below_audit_; }
+  // M11 l113 (F2): the resolve the next resolve-class reads belong to.
+  void SetBelowResolveDetail(const BelowResolveDetail& detail) {
+    below_audit_.SetResolveDetail(detail);
+  }
+  void ClearBelowResolveDetail() { below_audit_.ClearResolveDetail(); }
+  // M11 l113: every deferred claim completed (before a full EDRAM dump).
+  void CompleteAllDeferredClaims();
+  // M11 l113: the transfers of completed deferred claims, per bounded render
+  // target, in completion order. The implementation performs and clears them
+  // before anything reads those render targets: before the transfers of an
+  // Update, before a resolve copy, before a resolve clear's transfers.
+  struct DeferredClaimTransfers {
+    RenderTarget* render_target;
+    std::vector<Transfer> transfers;
+  };
+  std::vector<DeferredClaimTransfers>& deferred_claim_transfers() {
+    return deferred_claim_transfers_;
+  }
 
   HostDepthStoreRenderTargetConstant GetHostDepthStoreRenderTargetConstant(
       uint32_t pitch_tiles, bool msaa_2x_supported) const {
@@ -646,6 +668,7 @@ class RenderTargetCache {
   // M11 l110: see SetNextUpdateExtentBound.
   uint32_t next_extent_bound_rows_ = UINT32_MAX;
   bool next_extent_bound_apply_ = false;
+  bool next_extent_bound_deferred_ = false;
   uint32_t last_update_height_estimated_ = 0;
   uint32_t last_update_height_bounded_ = 0;
   uint32_t last_update_rt_length_tiles_[1 + xenos::kMaxColorRenderTargets] = {};
@@ -660,6 +683,10 @@ class RenderTargetCache {
     uint32_t owner;
   };
   std::vector<BelowPending> below_pending_;
+  // M11 l113: see deferred_claim_transfers(). below_completing_: the claims of
+  // a completion are not reads of the ranges.
+  std::vector<DeferredClaimTransfers> deferred_claim_transfers_;
+  bool below_completing_ = false;
 
   // For host render targets.
 
@@ -757,6 +784,9 @@ class RenderTargetCache {
   // M11 l112: below_pending_ for the tiles a bounded Update leaves.
   void GatherBelowPending(RenderTargetKey clearer, uint32_t start_tiles_base_relative,
                           uint32_t length_tiles);
+  // M11 l113: completes deferred claims: each range is claimed by its clearer
+  // (the transfers from its current owner queued in deferred_claim_transfers_).
+  void PerformBelowCompletions(std::vector<BelowCompletion>& completions);
 
   // If failed to create, may contain nullptr to prevent attempting to create a
   // render target twice.

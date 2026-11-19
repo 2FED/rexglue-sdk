@@ -343,8 +343,10 @@ void RenderTargetCache::InitializeCommon() {
 
 void RenderTargetCache::DestroyAllRenderTargets(bool shutting_down) {
   BumpUpdateEpoch();
-  // M11 l112: no owners left.
+  // M11 l112: no owners left. l113: nothing owed, nothing to perform (the
+  // render targets are destroyed).
   below_audit_.Reset();
+  deferred_claim_transfers_.clear();
   ownership_ranges_.clear();
   if (!shutting_down) {
     ownership_ranges_.emplace(std::piecewise_construct, std::forward_as_tuple(uint32_t(0)),
@@ -379,6 +381,27 @@ void RenderTargetCache::ClearCache() {
       }
       if (!ownership_range.host_depth_render_target_float24.IsEmpty()) {
         used_render_targets.emplace(ownership_range.host_depth_render_target_float24);
+      }
+    }
+    // M11 l113: the clearers owed a deferred claim own those tiles under the
+    // unbounded semantics; the render targets of queued completion transfers
+    // are still to be read and written.
+    below_audit_.ForEachRealClearer([&](uint32_t clearer) {
+      RenderTargetKey key;
+      key.key = clearer;
+      used_render_targets.emplace(key);
+    });
+    for (const DeferredClaimTransfers& pending : deferred_claim_transfers_) {
+      if (pending.render_target) {
+        used_render_targets.emplace(pending.render_target->key());
+      }
+      for (const Transfer& transfer : pending.transfers) {
+        if (transfer.source) {
+          used_render_targets.emplace(transfer.source->key());
+        }
+        if (transfer.host_depth_source) {
+          used_render_targets.emplace(transfer.host_depth_source->key());
+        }
       }
     }
     if (render_targets_.size() != used_render_targets.size()) {
@@ -418,8 +441,11 @@ bool RenderTargetCache::Update(bool is_rasterization_done,
   // M11 l110 (d3d12_draw_extent_from_rect): the bound is for this Update only.
   const uint32_t extent_bound_rows = next_extent_bound_rows_;
   const bool extent_bound_apply = next_extent_bound_apply_ && !interlock_barrier_only;
+  // M11 l113: the ranges this bound leaves are owed to their clearer.
+  const bool extent_bound_deferred = extent_bound_apply && next_extent_bound_deferred_;
   next_extent_bound_rows_ = UINT32_MAX;
   next_extent_bound_apply_ = false;
+  next_extent_bound_deferred_ = false;
   last_update_height_estimated_ = 0;
   last_update_height_bounded_ = 0;
   std::memset(last_update_rt_length_tiles_, 0, sizeof(last_update_rt_length_tiles_));
@@ -754,11 +780,19 @@ bool RenderTargetCache::Update(bool is_rasterization_done,
                     interlock_barrier_only ? nullptr : &last_update_transfers_[rt_bit_index]);
   }
   // M11 l112: after this Update's own claims (with the verify they cover the
-  // ranges themselves).
-  for (const BelowPending& pending : below_pending_) {
-    below_audit_.Leave(pending.start, pending.length, pending.clearer, pending.owner);
+  // ranges themselves). l113: with the bound applied and deferred claims on,
+  // the ranges are owed to the clearer (real); a newer leave over a real range
+  // of another clearer, or the capacity, may complete older ones first.
+  if (!below_pending_.empty()) {
+    const bool below_real = extent_bound_deferred;
+    std::vector<BelowCompletion> completions;
+    for (const BelowPending& pending : below_pending_) {
+      below_audit_.Leave(pending.start, pending.length, pending.clearer, pending.owner, below_real,
+                         &completions);
+    }
+    below_pending_.clear();
+    PerformBelowCompletions(completions);
   }
-  below_pending_.clear();
 
   if (interlock_barrier_only) {
     // No copying transfers or render target bindings - only needed the barrier.
@@ -1229,6 +1263,11 @@ RenderTargetCache::PrepareFullEdram1280xRenderTargetForSnapshotRestoration(
   // Change ownership, but don't transfer the contents - they will be replaced
   // anyway.
   BumpUpdateEpoch();
+  // M11 l113: every tile is overwritten by the snapshot: no deferred claim is
+  // owed, and queued completion transfers must not overwrite the restored
+  // data.
+  below_audit_.Restore();
+  deferred_claim_transfers_.clear();
   ownership_ranges_.clear();
   ownership_ranges_.emplace(std::piecewise_construct, std::forward_as_tuple(uint32_t(0)),
                             std::forward_as_tuple(xenos::kEdramTileCount, render_target_key,
@@ -1384,6 +1423,64 @@ void RenderTargetCache::GatherBelowPending(RenderTargetKey clearer,
   }
 }
 
+void RenderTargetCache::AuditResolveRead(uint32_t base, uint32_t row_length, uint32_t rows,
+                                         uint32_t pitch) {
+  // M11 l112 / l113 (KI-084): a resolve copy reading tiles a bounded draw
+  // left; real ranges are completed before the copy.
+  std::vector<BelowCompletion> completions;
+  below_audit_.OnResolve(base, row_length, rows, pitch, &completions);
+  PerformBelowCompletions(completions);
+}
+
+void RenderTargetCache::CompleteAllDeferredClaims() {
+  std::vector<BelowCompletion> completions;
+  below_audit_.CompleteAll(&completions);
+  PerformBelowCompletions(completions);
+}
+
+void RenderTargetCache::PerformBelowCompletions(std::vector<BelowCompletion>& completions) {
+  // M11 l113 (KI-084): what the unbounded Update did at the bounded draw: the
+  // clearer claims the range, with the transfer from the owner now (which is
+  // the owner left then: every later claim of those tiles ended the range).
+  // The claims are not reads of other ranges (below_completing_).
+  if (completions.empty()) {
+    return;
+  }
+  for (const BelowCompletion& completion : completions) {
+    if (completion.end <= completion.start) {
+      continue;
+    }
+    RenderTargetKey clearer;
+    clearer.key = completion.clearer;
+    auto it_rt = render_targets_.find(clearer);
+    if (it_rt == render_targets_.end() || !it_rt->second) {
+      below_audit_.NoteMissing(completion.end - completion.start);
+      continue;
+    }
+    DeferredClaimTransfers* pending = nullptr;
+    for (DeferredClaimTransfers& existing : deferred_claim_transfers_) {
+      if (existing.render_target == it_rt->second) {
+        pending = &existing;
+        break;
+      }
+    }
+    if (!pending) {
+      deferred_claim_transfers_.push_back(DeferredClaimTransfers{it_rt->second, {}});
+      pending = &deferred_claim_transfers_.back();
+    }
+    const size_t transfers_before = pending->transfers.size();
+    const uint32_t start_tiles_base_relative =
+        (completion.start - clearer.base_tiles) & (xenos::kEdramTileCount - 1);
+    const bool completing_before = below_completing_;
+    below_completing_ = true;
+    ChangeOwnership(clearer, start_tiles_base_relative, completion.end - completion.start,
+                    &pending->transfers);
+    below_completing_ = completing_before;
+    below_audit_.NoteDeferredXfers(pending->transfers.size() - transfers_before);
+  }
+  completions.clear();
+}
+
 void RenderTargetCache::ChangeOwnership(RenderTargetKey dest, uint32_t start_tiles_base_relative,
                                         uint32_t length_tiles,
                                         std::vector<Transfer>* transfers_append_out,
@@ -1396,8 +1493,14 @@ void RenderTargetCache::ChangeOwnership(RenderTargetKey dest, uint32_t start_til
     return;
   }
   // M11 l112 (KI-084): a claim of tiles a bounded draw left with another owner.
-  below_audit_.OnClaim(dest.key, dest.base_tiles + start_tiles_base_relative, length_tiles,
-                       below_claim_resolve_clear_);
+  // l113: a lossy chain through the clearer is completed first (the claim then
+  // takes the tiles from the clearer, as without the bound).
+  if (!below_completing_ && !below_audit_.empty()) {
+    std::vector<BelowCompletion> completions;
+    below_audit_.OnClaim(dest.key, dest.base_tiles + start_tiles_base_relative, length_tiles,
+                         below_claim_resolve_clear_, &completions);
+    PerformBelowCompletions(completions);
+  }
   // M11 l101: conservative, also when the range is already owned.
   BumpUpdateEpoch();
   uint32_t dest_pitch_tiles = dest.GetPitchTiles();

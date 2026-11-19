@@ -5198,6 +5198,25 @@ void D3D12CommandProcessor::FreezeWatchdogReport(uint64_t episode, uint64_t stal
                         freeze_cp_stack_high_.load(std::memory_order_relaxed));
     REXGPU_WARN("MCLA_CP_FREEZE v=1 kind=stack episode={} {}", episode, stack);
   }
+  // M11 l113 (KI-085): the GPU side. The fence and the device removed reason
+  // are free-threaded. behind = signalled submissions the GPU has not
+  // completed: > 0 with the CP waiting (cp_state ring_idle / fence) means the
+  // GPU, not the CP, is stalled; removed = the device removed reason (S_OK
+  // while the device is alive).
+  if (submission_fence_) {
+    const uint64_t signaled = freeze_submission_signaled_.load(std::memory_order_relaxed);
+    const uint64_t completed = submission_fence_->GetCompletedValue();
+    HRESULT removed = S_OK;
+    if (ID3D12Device* device = GetD3D12Provider().GetDevice()) {
+      removed = device->GetDeviceRemovedReason();
+    }
+    REXGPU_WARN(
+        "MCLA_CP_FREEZE v=1 kind=gpu episode={} signaled={} completed={} behind={} "
+        "removed=0x{:08X}",
+        episode, signaled, completed == UINT64_MAX ? 0 : completed,
+        (completed != UINT64_MAX && signaled > completed) ? signaled - completed : 0,
+        uint32_t(removed));
+  }
 }
 
 void D3D12CommandProcessor::PerfSplitShutdown() {
@@ -7806,6 +7825,8 @@ bool D3D12CommandProcessor::EndSubmission(bool is_swap) {
     }
 
     direct_queue->Signal(submission_fence_, submission_current_++);
+    // M11 l113 (KI-085): published for the freeze watchdog.
+    freeze_submission_signaled_.store(submission_current_ - 1, std::memory_order_relaxed);
     submission_stats_.NoteEnd(is_swap ? SubmissionEndReason::kFrameEnd : submission_end_reason_);
     // M11-007c: submissions below this one were executed.
     readback_pending_.SetNextSubmission(submission_current_);

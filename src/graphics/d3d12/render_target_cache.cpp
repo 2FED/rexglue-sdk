@@ -109,6 +109,22 @@ REXCVAR_DEFINE_BOOL(d3d12_draw_extent_from_rect_verify, false, "GPU/D3D12",
                     "the rows below the bound (check=bad must stay 0; MCLA_XFER_EXTENT_VERIFY "
                     "lines otherwise). Read at start-up")
     .lifecycle(rex::cvar::Lifecycle::kInitOnly);
+REXCVAR_DEFINE_BOOL(
+    d3d12_draw_extent_deferred_claims, true, "GPU/D3D12",
+    "M11 l113 (KI-084): with d3d12_draw_extent_from_rect, the EDRAM tiles a bounded draw leaves "
+    "with another owner are owed to the bounded render target: before a resolve reads them, and "
+    "before a later claim whose data would differ (a format or MSAA change on both hops), the "
+    "transfer the unbounded draw did is completed (extent_below_audit.h). false = the l111 bound "
+    "(for an A/B only). Read at every bounded draw. Counters in MCLA_XFER_EXTENT deferred=");
+REXCVAR_DEFINE_INT32(
+    d3d12_verify_query_every, 1, "GPU/D3D12",
+    "M11 l113 (KI-085): the draw extent and transfer elision verifies measure every Nth candidate "
+    "draw (1 = all). Read every frame. Counters in MCLA_XFER_EXTENT / MCLA_XFER_ELIDE vq=");
+REXCVAR_DEFINE_INT32(
+    d3d12_verify_query_frame_budget, 64, "GPU/D3D12",
+    "M11 l113 (KI-085): at most this many occlusion queries per frame for each of the draw "
+    "extent and transfer elision verifies (0 = unlimited); further candidates are skipped and "
+    "counted. Read every frame");
 
 namespace rex::graphics::d3d12 {
 
@@ -1326,12 +1342,21 @@ uint32_t D3D12RenderTargetCache::DrawVerifyBegin(bool guest_query_active, const 
   elide_query_open_ = false;
   dv_elide_ = false;
   dv_extent_ = false;
+  // M11 l113 (KI-085): every Nth candidate, a per-frame budget, and never a
+  // slot still in flight (verify_query_budget.h); skips are counted (vq=).
+  const uint64_t verify_frame = command_processor_.GetCurrentFrame();
+  if ((elide_verify_enabled_ && elide_evaluated_ && elide_desc_.planes) ||
+      (extent_verify_enabled_ && extent_bounded_)) {
+    ConfigureVerifyQueryBudgets();
+  }
   if (elide_verify_enabled_ && elide_evaluated_ && elide_desc_.planes) {
-    if (guest_query_active || !elide_verify_heap_ ||
-        elide_verify_pending_.size() >= kElideVerifyCapacity) {
+    if (guest_query_active || !elide_verify_heap_) {
       ++elide_counters_.lost;
-    } else {
+    } else if (elide_query_budget_.Request(verify_frame, elide_verify_pending_.size(),
+                                           kElideVerifyCapacity)) {
       dv_elide_ = true;
+    } else if (elide_verify_pending_.size() >= kElideVerifyCapacity) {
+      ++elide_counters_.lost;
     }
   }
   // M11 l110: a bounded draw is drawn in two parts, the host rows above the
@@ -1341,9 +1366,13 @@ uint32_t D3D12RenderTargetCache::DrawVerifyBegin(bool guest_query_active, const 
     const uint64_t host_row = std::min<uint64_t>(
         uint64_t(extent_bound_.guest_rows) * draw_resolution_scale_y(), uint64_t(INT32_MAX));
     if (scissor.bottom > LONG(host_row) && scissor.right > scissor.left) {
-      if (guest_query_active || !extent_verify_heap_ ||
-          extent_verify_pending_.size() >= kExtentVerifyCapacity) {
+      if (guest_query_active || !extent_verify_heap_) {
         ++extent_counters_.lost;
+      } else if (!extent_query_budget_.Request(verify_frame, extent_verify_pending_.size(),
+                                               kExtentVerifyCapacity)) {
+        if (extent_verify_pending_.size() >= kExtentVerifyCapacity) {
+          ++extent_counters_.lost;
+        }
       } else {
         dv_extent_ = true;
         dv_host_row_ = LONG(host_row);
@@ -1459,6 +1488,15 @@ std::string D3D12RenderTargetCache::TakeExtentWindowLine(std::string_view reason
   // M11 l112 (KI-084): the below audit's window counters.
   below_window_ = below_audit().TakeWindow();
   line += FormatBelowFields(below_window_, below_audit().size());
+  // M11 l113: the deferred claims (on: the bound is applied with them), and
+  // the verify query admission.
+  line += FormatDeferredFields(below_window_, !extent_verify_enabled_ &&
+                                                  REXCVAR_GET(d3d12_draw_extent_from_rect) &&
+                                                  REXCVAR_GET(d3d12_draw_extent_deferred_claims));
+  if (extent_verify_enabled_) {
+    line +=
+        FormatVerifyQueryFields("vq", extent_query_budget_, extent_query_budget_.TakeCounters());
+  }
   return line;
 }
 
@@ -1472,10 +1510,84 @@ std::vector<std::string> D3D12RenderTargetCache::TakeBelowLines(std::string_view
   lines.push_back(fmt::format("MCLA_XFER_BELOW v=1 reason={} seq={} sigs={} overflow={} top={}",
                               reason, seq, below_window_.sigs.size(), below_window_.sig_overflow,
                               FormatBelowTop(below_window_, 12)));
+  // M11 l113 (F2): the resolve and resolve-clear reads, not competing with
+  // the claims, and their first events with the resolve they belong to.
+  lines.push_back(fmt::format(
+      "MCLA_XFER_BELOW v=1 reason={} seq={} kind=resolve sigs={} overflow={} resolve_top={}",
+      reason, seq, below_window_.resolve_sigs.size(), below_window_.resolve_sig_overflow,
+      FormatBelowResolveTop(below_window_, 16)));
   for (const BelowReadEvent& event : below_audit().TakeEvents()) {
     lines.push_back(FormatBelowEvent(event));
   }
+  for (const BelowReadEvent& event : below_audit().TakeResolveEvents()) {
+    lines.push_back(FormatBelowResolveEvent(event));
+  }
   return lines;
+}
+
+BelowResolveDetail D3D12RenderTargetCache::MakeBelowResolveDetail(
+    const draw_util::ResolveInfo& resolve_info, bool copy) const {
+  // M11 l113 (F2): the surface a resolve reads (copy) or clears, as a render
+  // target key, and where it goes.
+  BelowResolveDetail detail;
+  const bool depth = copy ? resolve_info.IsCopyingDepth() : resolve_info.IsClearingDepth();
+  const draw_util::ResolveEdramInfo& info =
+      depth ? resolve_info.depth_edram_info : resolve_info.color_edram_info;
+  uint32_t pitch = info.pitch_tiles;
+  uint32_t format = info.format;
+  if (!depth) {
+    if (info.format_is_64bpp) {
+      pitch >>= 1;
+    }
+    xenos::ColorRenderTargetFormat color_format = xenos::ColorRenderTargetFormat(format);
+    if (color_format == xenos::ColorRenderTargetFormat::k_8_8_8_8_GAMMA &&
+        !IsGammaFormatHostStorageSeparate()) {
+      color_format = xenos::ColorRenderTargetFormat::k_8_8_8_8;
+    } else {
+      color_format = xenos::GetStorageColorFormat(color_format);
+    }
+    format = uint32_t(color_format);
+  }
+  detail.valid = true;
+  detail.source =
+      MakeBelowKey(depth ? resolve_info.depth_original_base : resolve_info.color_original_base,
+                   pitch, uint32_t(info.msaa_samples), depth, format);
+  detail.address = resolve_info.copy_dest_base;
+  detail.length = copy ? resolve_info.copy_dest_extent_length : 0;
+  detail.x = uint32_t(resolve_info.coordinate_info.edram_offset_x_div_8) << 3;
+  detail.y = uint32_t(resolve_info.coordinate_info.edram_offset_y_div_8) << 3;
+  detail.width = uint32_t(resolve_info.coordinate_info.width_div_8) << 3;
+  detail.height = resolve_info.height_div_8 << 3;
+  detail.dest_format = uint32_t(resolve_info.copy_dest_info.copy_dest_format);
+  return detail;
+}
+
+void D3D12RenderTargetCache::FlushDeferredClaimTransfers() {
+  // M11 l113 (KI-084): A -> K for every completed deferred claim, one call per
+  // clearer (a depth clearer may need its own host depth store).
+  std::vector<DeferredClaimTransfers>& queued = deferred_claim_transfers();
+  if (queued.empty() || GetPath() != Path::kHostRenderTargets) {
+    return;
+  }
+  std::vector<DeferredClaimTransfers> flushing;
+  flushing.swap(queued);
+  const bool in_update = xfer_in_update_;
+  xfer_in_update_ = false;
+  for (const DeferredClaimTransfers& pending : flushing) {
+    if (!pending.render_target || pending.transfers.empty()) {
+      continue;
+    }
+    RenderTarget* render_targets[1] = {pending.render_target};
+    PerformTransfersAndResolveClears(1, render_targets, &pending.transfers);
+  }
+  xfer_in_update_ = in_update;
+}
+
+void D3D12RenderTargetCache::ConfigureVerifyQueryBudgets() {
+  const uint32_t every = uint32_t(std::max(1, REXCVAR_GET(d3d12_verify_query_every)));
+  const uint32_t budget = uint32_t(std::max(0, REXCVAR_GET(d3d12_verify_query_frame_budget)));
+  extent_query_budget_.Configure(every, budget);
+  elide_query_budget_.Configure(every, budget);
 }
 
 void D3D12RenderTargetCache::ElideVerifyCollect() {
@@ -1571,6 +1683,10 @@ std::string D3D12RenderTargetCache::TakeElideWindowLine(std::string_view reason,
       FormatElideLine(reason, seq, frames, REXCVAR_GET(d3d12_transfer_elide_full_overwrite),
                       elide_verify_enabled_, elide_counters_);
   elide_counters_ = ElideCounters();
+  // M11 l113 (KI-085): the verify query admission.
+  if (elide_verify_enabled_) {
+    line += FormatVerifyQueryFields("vq", elide_query_budget_, elide_query_budget_.TakeCounters());
+  }
   return line;
 }
 
@@ -1693,7 +1809,8 @@ bool D3D12RenderTargetCache::Update(bool is_rasterization_done,
     extent_bound_ = ComputeRectExtent(extent_state_);
     if (extent_bound_.refusal == ExtentRefusal::kNone) {
       SetNextUpdateExtentBound(extent_bound_.guest_rows,
-                               !extent_verify_enabled_ && REXCVAR_GET(d3d12_draw_extent_from_rect));
+                               !extent_verify_enabled_ && REXCVAR_GET(d3d12_draw_extent_from_rect),
+                               REXCVAR_GET(d3d12_draw_extent_deferred_claims));
     } else {
       ++extent_counters_.refusals[size_t(extent_bound_.refusal)];
     }
@@ -1715,6 +1832,9 @@ bool D3D12RenderTargetCache::Update(bool is_rasterization_done,
   }
   switch (GetPath()) {
     case Path::kHostRenderTargets: {
+      // M11 l113 (KI-084): the deferred claims this Update completed (A -> K)
+      // before its own transfers (which may read K).
+      FlushDeferredClaimTransfers();
       RenderTarget* const* depth_and_color_render_targets =
           last_update_accumulated_render_targets();
       // M11 l107 (MCLA_XFER): the trigger and the overwrite candidates of
@@ -1981,11 +2101,15 @@ bool D3D12RenderTargetCache::Resolve(const memory::Memory& memory, D3D12SharedMe
       bool direct_resolved = false;
       if (GetPath() == Path::kHostRenderTargets) {
         // M11 l112 (KI-084): a resolve reading rows a bounded draw left
-        // (direct or dumped: the same tile span).
+        // (direct or dumped: the same tile span). l113: the deferred claims of
+        // those rows are completed and their transfers performed first.
         if (!below_audit().empty()) {
           uint32_t audit_base, audit_row_length, audit_rows, audit_pitch;
           resolve_info.GetCopyEdramTileSpan(audit_base, audit_row_length, audit_rows, audit_pitch);
+          SetBelowResolveDetail(MakeBelowResolveDetail(resolve_info, true));
           AuditResolveRead(audit_base, audit_row_length, audit_rows, audit_pitch);
+          ClearBelowResolveDetail();
+          FlushDeferredClaimTransfers();
         }
         if (REXCVAR_GET(direct_host_resolve)) {
           if (render_audit_enabled_) {
@@ -2169,9 +2293,20 @@ bool D3D12RenderTargetCache::Resolve(const memory::Memory& memory, D3D12SharedMe
         RenderTarget* clear_render_targets[2];
         // If PrepareHostRenderTargetsResolveClear returns false, may be just an
         // empty region (success) or an error - don't care.
-        if (PrepareHostRenderTargetsResolveClear(resolve_info, clear_rectangle,
-                                                 clear_render_targets[0], clear_transfers_[0],
-                                                 clear_render_targets[1], clear_transfers_[1])) {
+        // M11 l113 (KI-084): the resolve clear's claims may complete deferred
+        // claims (performed before the clear's own transfers).
+        const bool below_clear_audit = !below_audit().empty();
+        if (below_clear_audit) {
+          SetBelowResolveDetail(MakeBelowResolveDetail(resolve_info, false));
+        }
+        const bool clear_prepared = PrepareHostRenderTargetsResolveClear(
+            resolve_info, clear_rectangle, clear_render_targets[0], clear_transfers_[0],
+            clear_render_targets[1], clear_transfers_[1]);
+        if (below_clear_audit) {
+          ClearBelowResolveDetail();
+        }
+        FlushDeferredClaimTransfers();
+        if (clear_prepared) {
           uint64_t clear_values[2];
           clear_values[0] = resolve_info.rb_depth_clear;
           clear_values[1] =
@@ -2281,6 +2416,9 @@ bool D3D12RenderTargetCache::InitializeTraceSubmitDownloads() {
     }
   }
   if (GetPath() == Path::kHostRenderTargets) {
+    // M11 l113: the dump reads every tile: no deferred claim may be owed.
+    CompleteAllDeferredClaims();
+    FlushDeferredClaimTransfers();
     // Dump all host render targets to edram_buffer_.
     if (!DumpRenderTargets(0, xenos::kEdramTileCount, 1, xenos::kEdramTileCount)) {
       REXGPU_ERROR("D3D12RenderTargetCache: Failed to dump host render targets for trace");

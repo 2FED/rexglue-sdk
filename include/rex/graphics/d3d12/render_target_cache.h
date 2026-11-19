@@ -34,6 +34,7 @@
 #include <rex/graphics/util/transfer_census.h>
 #include <rex/graphics/util/transfer_diagnostics.h>
 #include <rex/graphics/util/transfer_elision.h>
+#include <rex/graphics/util/verify_query_budget.h>
 #include <rex/graphics/xenos.h>
 #include <rex/memory.h>
 #include <rex/ui/d3d12/d3d12_cpu_descriptor_pool.h>
@@ -125,6 +126,10 @@ class D3D12RenderTargetCache final : public RenderTargetCache {
   // another owner) and the first MCLA_XFER_BELOW_READ v=1 events of the session.
   // Empty while the bound and its verify are off.
   std::vector<std::string> TakeBelowLines(std::string_view reason, uint64_t seq);
+  // M11 l113 (KI-084): performs the queued transfers of completed deferred
+  // claims (RenderTargetCache::deferred_claim_transfers), outside the draw's
+  // own transfers (no elision, no extent counters).
+  void FlushDeferredClaimTransfers();
   // The MCLA_XFER_ELIDE v=1 line of a perf-split window (empty while the
   // elision and its verify are off); resets the window.
   std::string TakeElideWindowLine(std::string_view reason, uint64_t seq, uint64_t frames);
@@ -996,6 +1001,13 @@ class D3D12RenderTargetCache final : public RenderTargetCache {
   ExtentCounters extent_counters_;
   // M11 l112: the below audit's last window (for TakeBelowLines).
   BelowWindow below_window_;
+  // M11 l113 (KI-085, verify_query_budget.h): the admission of the verify
+  // queries (d3d12_verify_query_every, d3d12_verify_query_frame_budget).
+  VerifyQueryBudget extent_query_budget_;
+  VerifyQueryBudget elide_query_budget_;
+  void ConfigureVerifyQueryBudgets();
+  BelowResolveDetail MakeBelowResolveDetail(const draw_util::ResolveInfo& resolve_info,
+                                            bool copy) const;
   void ExtentVerifyCollect();
   // d3d12_draw_extent_from_rect_verify (latched at initialization).
   bool extent_verify_enabled_ = false;

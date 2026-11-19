@@ -1085,6 +1085,9 @@ class D3D12CommandProcessor : public CommandProcessor {
   void FreezeWatchdogReport(uint64_t episode, uint64_t stall_ms, uint64_t frames);
   std::atomic<uint64_t> freeze_frames_{0};
   std::atomic<uint64_t> freeze_last_frame_ns_{0};
+  // M11 l113 (KI-085): the last submission signalled on the queue (for the
+  // kind=gpu line: how far the GPU is behind when the CP stalls).
+  std::atomic<uint64_t> freeze_submission_signaled_{0};
   std::atomic<uint32_t> freeze_cp_tid_{0};
   std::atomic<uint64_t> freeze_cp_stack_low_{0};
   std::atomic<uint64_t> freeze_cp_stack_high_{0};
