@@ -26,6 +26,7 @@
 #include <rex/graphics/registers.h>
 #include <rex/graphics/util/draw.h>
 #include <rex/graphics/util/draw_extent_estimator.h>
+#include <rex/graphics/util/extent_below_audit.h>
 #include <rex/graphics/xenos.h>
 
 namespace rex::graphics {
@@ -566,6 +567,14 @@ class RenderTargetCache {
   uint32_t last_update_rt_length_bounded_tiles(uint32_t bit_index) const {
     return last_update_rt_length_bounded_tiles_[bit_index];
   }
+  // M11 l112 (KI-084, extent_below_audit.h): the tile ranges a bounded Update
+  // leaves (or, with the verify, would leave) with another owner, and the
+  // later claims and resolves that read them. A resolve copy reports its EDRAM
+  // tile span (ResolveInfo::GetCopyEdramTileSpan) once per resolve.
+  void AuditResolveRead(uint32_t base, uint32_t row_length, uint32_t rows, uint32_t pitch) {
+    below_audit_.OnResolve(base, row_length, rows, pitch);
+  }
+  ExtentBelowAudit& below_audit() { return below_audit_; }
 
   HostDepthStoreRenderTargetConstant GetHostDepthStoreRenderTargetConstant(
       uint32_t pitch_tiles, bool msaa_2x_supported) const {
@@ -641,6 +650,16 @@ class RenderTargetCache {
   uint32_t last_update_height_bounded_ = 0;
   uint32_t last_update_rt_length_tiles_[1 + xenos::kMaxColorRenderTargets] = {};
   uint32_t last_update_rt_length_bounded_tiles_[1 + xenos::kMaxColorRenderTargets] = {};
+  // M11 l112: see AuditResolveRead.
+  ExtentBelowAudit below_audit_;
+  bool below_claim_resolve_clear_ = false;
+  struct BelowPending {
+    uint32_t start;
+    uint32_t length;
+    uint32_t clearer;
+    uint32_t owner;
+  };
+  std::vector<BelowPending> below_pending_;
 
   // For host render targets.
 
@@ -735,6 +754,9 @@ class RenderTargetCache {
   void ChangeOwnership(RenderTargetKey dest, uint32_t start_tiles_base_relative,
                        uint32_t length_tiles, std::vector<Transfer>* transfers_append_out,
                        const Transfer::Rectangle* resolve_clear_cutout = nullptr);
+  // M11 l112: below_pending_ for the tiles a bounded Update leaves.
+  void GatherBelowPending(RenderTargetKey clearer, uint32_t start_tiles_base_relative,
+                          uint32_t length_tiles);
 
   // If failed to create, may contain nullptr to prevent attempting to create a
   // render target twice.

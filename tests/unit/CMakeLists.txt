@@ -64,6 +64,7 @@ add_executable(unit_tests
     graphics/transfer_elision_test.cpp
     graphics/transfer_diagnostics_test.cpp
     graphics/draw_extent_rect_test.cpp
+    graphics/extent_below_audit_test.cpp
     graphics/video_mode_hidef_test.cpp
     graphics/texture_churn_test.cpp
     graphics/placed_heap_allocator_test.cpp

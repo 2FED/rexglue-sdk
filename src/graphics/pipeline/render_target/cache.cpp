@@ -343,6 +343,8 @@ void RenderTargetCache::InitializeCommon() {
 
 void RenderTargetCache::DestroyAllRenderTargets(bool shutting_down) {
   BumpUpdateEpoch();
+  // M11 l112: no owners left.
+  below_audit_.Reset();
   ownership_ranges_.clear();
   if (!shutting_down) {
     ownership_ranges_.emplace(std::piecewise_construct, std::forward_as_tuple(uint32_t(0)),
@@ -399,6 +401,13 @@ void RenderTargetCache::ClearCache() {
 void RenderTargetCache::BeginFrame() {
   ResetAccumulatedRenderTargets();
 }
+
+// M11 l112: extent_below_audit.h decodes raw RenderTargetKey values.
+static_assert(xenos::kEdramBaseTilesBits == kBelowKeyBaseBits &&
+                  xenos::kMsaaSamplesBits == kBelowKeyMsaaBits &&
+                  xenos::kRenderTargetFormatBits == kBelowKeyFormatBits &&
+                  xenos::kEdramTileCount == kBelowEdramTiles,
+              "the below audit's key layout");
 
 bool RenderTargetCache::Update(bool is_rasterization_done,
                                reg::RB_DEPTHCONTROL normalized_depth_control,
@@ -656,6 +665,12 @@ bool RenderTargetCache::Update(bool is_rasterization_done,
       ((height_bounded << uint32_t(msaa_samples >= xenos::MsaaSamples::k2X)) +
        (xenos::kEdramTileHeightSamples - 1)) /
       xenos::kEdramTileHeightSamples * pitch_tiles_at_32bpp;
+  // M11 l112: the length without the bound (as without d3d12_draw_extent_from_rect).
+  const uint32_t length_estimated_tiles_at_32bpp =
+      ((last_update_height_estimated_ << uint32_t(msaa_samples >= xenos::MsaaSamples::k2X)) +
+       (xenos::kEdramTileHeightSamples - 1)) /
+      xenos::kEdramTileHeightSamples * pitch_tiles_at_32bpp;
+  below_pending_.clear();
   for (uint32_t i = 0; i < edram_bases_sorted_count; ++i) {
     const std::pair<uint32_t, uint32_t>& rt_base_index = edram_bases_sorted[i];
     uint32_t rt_base = rt_base_index.first;
@@ -687,6 +702,24 @@ bool RenderTargetCache::Update(bool is_rasterization_done,
     last_update_rt_length_tiles_[rt_bit_index] = rt_lengths_tiles[i];
     last_update_rt_length_bounded_tiles_[rt_bit_index] =
         std::min(rt_lengths_tiles[i], length_bounded_tiles_at_32bpp << rt_is_64bpp);
+    // M11 l112 (KI-084, extent_below_audit.h): the tiles between the bounded
+    // and the estimated length whose owner is another render target are left
+    // with it by the bound (applied) or would be (verify). Gathered before the
+    // ownership changes below, recorded after them.
+    if (extent_bound_rows != UINT32_MAX && !interlock_barrier_only) {
+      const uint32_t estimated_tiles =
+          std::min(std::min(length_estimated_tiles_at_32bpp << rt_is_64bpp,
+                            rt_max_distance_tiles_at_64bpp >> (rt_is_64bpp ^ 1)),
+                   ((i + 1 < edram_bases_sorted_count)
+                        ? edram_bases_sorted[i + 1].first
+                        : (xenos::kEdramTileCount + edram_bases_sorted[0].first)) -
+                       rt_base);
+      const uint32_t bounded_tiles =
+          std::min(estimated_tiles, length_bounded_tiles_at_32bpp << rt_is_64bpp);
+      if (bounded_tiles < estimated_tiles) {
+        GatherBelowPending(rt_keys[rt_bit_index], bounded_tiles, estimated_tiles - bounded_tiles);
+      }
+    }
   }
 
   if (interlock_barrier_only) {
@@ -720,6 +753,12 @@ bool RenderTargetCache::Update(bool is_rasterization_done,
     ChangeOwnership(rt_keys[rt_bit_index], 0, rt_lengths_tiles[i],
                     interlock_barrier_only ? nullptr : &last_update_transfers_[rt_bit_index]);
   }
+  // M11 l112: after this Update's own claims (with the verify they cover the
+  // ranges themselves).
+  for (const BelowPending& pending : below_pending_) {
+    below_audit_.Leave(pending.start, pending.length, pending.clearer, pending.owner);
+  }
+  below_pending_.clear();
 
   if (interlock_barrier_only) {
     // No copying transfers or render target bindings - only needed the barrier.
@@ -1142,6 +1181,8 @@ bool RenderTargetCache::PrepareHostRenderTargetsResolveClear(
   clear_rectangle_out = clear_rectangle;
   depth_render_target_out = depth_render_target;
   depth_transfers_out.clear();
+  // M11 l112: resolve-clear claims (the below audit).
+  below_claim_resolve_clear_ = true;
   if (depth_render_target) {
     ChangeOwnership(depth_render_target_key, depth_clear_start_tiles_base_relative,
                     depth_clear_length_tiles, &depth_transfers_out, &clear_rectangle);
@@ -1152,6 +1193,7 @@ bool RenderTargetCache::PrepareHostRenderTargetsResolveClear(
     ChangeOwnership(color_render_target_key, color_clear_start_tiles_base_relative,
                     color_clear_length_tiles, &color_transfers_out, &clear_rectangle);
   }
+  below_claim_resolve_clear_ = false;
   return true;
 }
 
@@ -1309,6 +1351,39 @@ bool RenderTargetCache::WouldOwnershipChangeRequireTransfers(RenderTargetKey des
   return false;
 }
 
+void RenderTargetCache::GatherBelowPending(RenderTargetKey clearer,
+                                           uint32_t start_tiles_base_relative,
+                                           uint32_t length_tiles) {
+  // M11 l112: the owners of [base + start, base + start + length) other than
+  // the clearer (EDRAM wrap included), one pending range per owner range.
+  if (!length_tiles) {
+    return;
+  }
+  length_tiles = std::min(length_tiles, xenos::kEdramTileCount);
+  const uint32_t start_tiles =
+      (clearer.base_tiles + start_tiles_base_relative) & (xenos::kEdramTileCount - 1);
+  auto gather = [&](uint32_t extent_start, uint32_t extent_end) {
+    auto it = ownership_ranges_.upper_bound(extent_start);
+    if (it != ownership_ranges_.begin()) {
+      --it;
+    }
+    for (; it != ownership_ranges_.end() && it->first < extent_end; ++it) {
+      const uint32_t s = std::max(it->first, extent_start);
+      const uint32_t e = std::min(it->second.end_tiles, extent_end);
+      const RenderTargetKey owner = it->second.render_target;
+      if (s >= e || owner.IsEmpty() || owner == clearer) {
+        continue;
+      }
+      below_pending_.push_back(BelowPending{s, e - s, clearer.key, owner.key});
+    }
+  };
+  const uint32_t end_tiles = start_tiles + length_tiles;
+  gather(start_tiles, std::min(end_tiles, xenos::kEdramTileCount));
+  if (end_tiles > xenos::kEdramTileCount) {
+    gather(0, end_tiles - xenos::kEdramTileCount);
+  }
+}
+
 void RenderTargetCache::ChangeOwnership(RenderTargetKey dest, uint32_t start_tiles_base_relative,
                                         uint32_t length_tiles,
                                         std::vector<Transfer>* transfers_append_out,
@@ -1320,6 +1395,9 @@ void RenderTargetCache::ChangeOwnership(RenderTargetKey dest, uint32_t start_til
   if (length_tiles == 0) {
     return;
   }
+  // M11 l112 (KI-084): a claim of tiles a bounded draw left with another owner.
+  below_audit_.OnClaim(dest.key, dest.base_tiles + start_tiles_base_relative, length_tiles,
+                       below_claim_resolve_clear_);
   // M11 l101: conservative, also when the range is already owned.
   BumpUpdateEpoch();
   uint32_t dest_pitch_tiles = dest.GetPitchTiles();

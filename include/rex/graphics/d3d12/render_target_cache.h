@@ -120,6 +120,11 @@ class D3D12RenderTargetCache final : public RenderTargetCache {
   // window (empty while both are off), resetting the window.
   bool ExtentActive() const;
   std::string TakeExtentWindowLine(std::string_view reason, uint64_t seq, uint64_t frames);
+  // M11 l112 (KI-084, extent_below_audit.h): after MCLA_XFER_EXTENT, the
+  // MCLA_XFER_BELOW v=1 line (the most frequent reads of rows a bound left with
+  // another owner) and the first MCLA_XFER_BELOW_READ v=1 events of the session.
+  // Empty while the bound and its verify are off.
+  std::vector<std::string> TakeBelowLines(std::string_view reason, uint64_t seq);
   // The MCLA_XFER_ELIDE v=1 line of a perf-split window (empty while the
   // elision and its verify are off); resets the window.
   std::string TakeElideWindowLine(std::string_view reason, uint64_t seq, uint64_t frames);
@@ -989,6 +994,8 @@ class D3D12RenderTargetCache final : public RenderTargetCache {
   ExtentBound extent_bound_;
   bool extent_bounded_ = false;
   ExtentCounters extent_counters_;
+  // M11 l112: the below audit's last window (for TakeBelowLines).
+  BelowWindow below_window_;
   void ExtentVerifyCollect();
   // d3d12_draw_extent_from_rect_verify (latched at initialization).
   bool extent_verify_enabled_ = false;

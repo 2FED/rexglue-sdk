@@ -4747,6 +4747,10 @@ void D3D12CommandProcessor::PerfSplitEmit(const std::string& reason) {
       if (!extent_line.empty()) {
         REXGPU_INFO("{}", extent_line);
       }
+      // M11 l112 (KI-084): MCLA_XFER_BELOW, MCLA_XFER_BELOW_READ.
+      for (const std::string& line : render_target_cache_->TakeBelowLines(reason, window.seq)) {
+        REXGPU_INFO("{}", line);
+      }
       // M11 l109: MCLA_XFER_REFUSE, MCLA_XFER_TRIG, MCLA_XFER_LAZY while on.
       for (const std::string& line : render_target_cache_->TakeXferDiagnosticLines(
                reason, window.seq, options.frames, xfer_color_ms, xfer_depth_ms)) {

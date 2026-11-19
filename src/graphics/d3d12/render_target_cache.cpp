@@ -1456,7 +1456,26 @@ std::string D3D12RenderTargetCache::TakeExtentWindowLine(std::string_view reason
   std::string line = FormatExtentLine(reason, seq, frames, REXCVAR_GET(d3d12_draw_extent_from_rect),
                                       extent_verify_enabled_, extent_counters_);
   extent_counters_ = ExtentCounters();
+  // M11 l112 (KI-084): the below audit's window counters.
+  below_window_ = below_audit().TakeWindow();
+  line += FormatBelowFields(below_window_, below_audit().size());
   return line;
+}
+
+std::vector<std::string> D3D12RenderTargetCache::TakeBelowLines(std::string_view reason,
+                                                                uint64_t seq) {
+  std::vector<std::string> lines;
+  if (!ExtentActive()) {
+    below_audit().TakeEvents();
+    return lines;
+  }
+  lines.push_back(fmt::format("MCLA_XFER_BELOW v=1 reason={} seq={} sigs={} overflow={} top={}",
+                              reason, seq, below_window_.sigs.size(), below_window_.sig_overflow,
+                              FormatBelowTop(below_window_, 12)));
+  for (const BelowReadEvent& event : below_audit().TakeEvents()) {
+    lines.push_back(FormatBelowEvent(event));
+  }
+  return lines;
 }
 
 void D3D12RenderTargetCache::ElideVerifyCollect() {
@@ -1961,6 +1980,13 @@ bool D3D12RenderTargetCache::Resolve(const memory::Memory& memory, D3D12SharedMe
           draw_util::resolve_copy_shader_info[size_t(copy_shader)];
       bool direct_resolved = false;
       if (GetPath() == Path::kHostRenderTargets) {
+        // M11 l112 (KI-084): a resolve reading rows a bounded draw left
+        // (direct or dumped: the same tile span).
+        if (!below_audit().empty()) {
+          uint32_t audit_base, audit_row_length, audit_rows, audit_pitch;
+          resolve_info.GetCopyEdramTileSpan(audit_base, audit_row_length, audit_rows, audit_pitch);
+          AuditResolveRead(audit_base, audit_row_length, audit_rows, audit_pitch);
+        }
         if (REXCVAR_GET(direct_host_resolve)) {
           if (render_audit_enabled_) {
             ++render_audit_resolve_direct_preflight_;
