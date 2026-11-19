@@ -1006,6 +1006,8 @@ class D3D12RenderTargetCache final : public RenderTargetCache {
   VerifyQueryBudget extent_query_budget_;
   VerifyQueryBudget elide_query_budget_;
   void ConfigureVerifyQueryBudgets();
+  // M11 l114: the effective deferred mode (0 off, 1 resolve-only, 2 exact).
+  uint32_t ExtentDeferredMode() const;
   BelowResolveDetail MakeBelowResolveDetail(const draw_util::ResolveInfo& resolve_info,
                                             bool copy) const;
   void ExtentVerifyCollect();

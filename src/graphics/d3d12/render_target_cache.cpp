@@ -117,6 +117,13 @@ REXCVAR_DEFINE_BOOL(
     "transfer the unbounded draw did is completed (extent_below_audit.h). false = the l111 bound "
     "(for an A/B only). Read at every bounded draw. Counters in MCLA_XFER_EXTENT deferred=");
 REXCVAR_DEFINE_INT32(
+    d3d12_draw_extent_deferred_mode, 1, "GPU/D3D12",
+    "M11 l114 (KI-084): with d3d12_draw_extent_deferred_claims on, which reads complete the owed "
+    "claim: 1 = resolve-only (a resolve copy, and a lossy resolve clear; later draw claims read "
+    "the previous owner directly as in l111, counted as would_claim), 2 = exact (the l113 rule: "
+    "also every lossy later claim), 0 = off (as d3d12_draw_extent_deferred_claims=false). Read "
+    "at every bounded draw");
+REXCVAR_DEFINE_INT32(
     d3d12_verify_query_every, 1, "GPU/D3D12",
     "M11 l113 (KI-085): the draw extent and transfer elision verifies measure every Nth candidate "
     "draw (1 = all). Read every frame. Counters in MCLA_XFER_EXTENT / MCLA_XFER_ELIDE vq=");
@@ -1490,9 +1497,11 @@ std::string D3D12RenderTargetCache::TakeExtentWindowLine(std::string_view reason
   line += FormatBelowFields(below_window_, below_audit().size());
   // M11 l113: the deferred claims (on: the bound is applied with them), and
   // the verify query admission.
-  line += FormatDeferredFields(below_window_, !extent_verify_enabled_ &&
-                                                  REXCVAR_GET(d3d12_draw_extent_from_rect) &&
-                                                  REXCVAR_GET(d3d12_draw_extent_deferred_claims));
+  const uint32_t deferred_mode = ExtentDeferredMode();
+  line += FormatDeferredFields(
+      below_window_,
+      !extent_verify_enabled_ && REXCVAR_GET(d3d12_draw_extent_from_rect) && deferred_mode != 0,
+      deferred_mode);
   if (extent_verify_enabled_) {
     line +=
         FormatVerifyQueryFields("vq", extent_query_budget_, extent_query_budget_.TakeCounters());
@@ -1581,6 +1590,14 @@ void D3D12RenderTargetCache::FlushDeferredClaimTransfers() {
     PerformTransfersAndResolveClears(1, render_targets, &pending.transfers);
   }
   xfer_in_update_ = in_update;
+}
+
+uint32_t D3D12RenderTargetCache::ExtentDeferredMode() const {
+  // M11 l114: 0 off, 1 resolve-only, 2 exact; the l113 switch false = 0.
+  if (!REXCVAR_GET(d3d12_draw_extent_deferred_claims)) {
+    return 0;
+  }
+  return uint32_t(std::clamp(REXCVAR_GET(d3d12_draw_extent_deferred_mode), 0, 2));
 }
 
 void D3D12RenderTargetCache::ConfigureVerifyQueryBudgets() {
@@ -1808,9 +1825,10 @@ bool D3D12RenderTargetCache::Update(bool is_rasterization_done,
         normalized_depth_control, normalized_color_mask, extent_state_, extent_vs_hash_);
     extent_bound_ = ComputeRectExtent(extent_state_);
     if (extent_bound_.refusal == ExtentRefusal::kNone) {
+      const uint32_t deferred_mode = ExtentDeferredMode();
       SetNextUpdateExtentBound(extent_bound_.guest_rows,
                                !extent_verify_enabled_ && REXCVAR_GET(d3d12_draw_extent_from_rect),
-                               REXCVAR_GET(d3d12_draw_extent_deferred_claims));
+                               deferred_mode != 0, deferred_mode >= 2);
     } else {
       ++extent_counters_.refusals[size_t(extent_bound_.refusal)];
     }

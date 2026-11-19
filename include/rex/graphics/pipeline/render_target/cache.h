@@ -553,10 +553,14 @@ class RenderTargetCache {
   // the next Update. M11 l113: deferred (with apply): the tiles the bound
   // leaves with another owner are owed to the bounded render target
   // (d3d12_draw_extent_deferred_claims, extent_below_audit.h).
-  void SetNextUpdateExtentBound(uint32_t rows, bool apply, bool deferred = false) {
+  // M11 l114: exact_claims (deferred mode 2) also completes lossy later claims;
+  // false = resolve-only (mode 1).
+  void SetNextUpdateExtentBound(uint32_t rows, bool apply, bool deferred = false,
+                                bool exact_claims = true) {
     next_extent_bound_rows_ = rows;
     next_extent_bound_apply_ = apply;
     next_extent_bound_deferred_ = apply && deferred;
+    next_extent_bound_exact_ = exact_claims;
   }
   // The last Update: the height from the draw extent estimate before the
   // bound, the bounded height (equal without a bound), and per render target
@@ -669,6 +673,7 @@ class RenderTargetCache {
   uint32_t next_extent_bound_rows_ = UINT32_MAX;
   bool next_extent_bound_apply_ = false;
   bool next_extent_bound_deferred_ = false;
+  bool next_extent_bound_exact_ = true;
   uint32_t last_update_height_estimated_ = 0;
   uint32_t last_update_height_bounded_ = 0;
   uint32_t last_update_rt_length_tiles_[1 + xenos::kMaxColorRenderTargets] = {};

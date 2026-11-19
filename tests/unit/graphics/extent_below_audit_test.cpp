@@ -392,8 +392,8 @@ TEST_CASE("deferred claims: capacity, flush, snapshot restore", "[l113]") {
   b.NoteDeferredXfers(3);
   CHECK(FormatDeferredFields(b.window(), true) ==
         " deferred=on:1,resolve:0,claim:0,exact:0,leave:0,overflow:0,flush:2,restore:0,"
-        "missing:1,xfers:3 deferred_tiles=resolve:0,claim:0,exact:0,leave:0,overflow:0,"
-        "flush:20,restore:0,missing:7");
+        "missing:1,would_claim:0,would_leave:0,xfers:3,mode:2 deferred_tiles=resolve:0,claim:0,"
+        "exact:0,leave:0,overflow:0,flush:20,restore:0,missing:7,would_claim:0,would_leave:0");
 }
 
 TEST_CASE("deferred claims: resolve-class signatures and events are kept apart", "[l113]") {
@@ -411,4 +411,96 @@ TEST_CASE("deferred claims: resolve-class signatures and events are kept apart",
   CHECK(FormatBelowResolveTop(a.window(), 16) == "resolve.c0m1p2b945>d1m4p12b0>res@b1500:1:16");
   CHECK(a.TakeEvents().size() == ExtentBelowAudit::kEventCapacity);
   CHECK(a.TakeResolveEvents().size() == 1);
+}
+
+// ---------------------------------------------------------------------------
+// M11 l114: the resolve-only mode (d3d12_draw_extent_deferred_mode 1)
+// ---------------------------------------------------------------------------
+
+TEST_CASE("resolve-only: a resolve completes, a lossy later claim does not", "[l114]") {
+  std::vector<BelowCompletion> c;
+  ExtentBelowAudit a;
+  // K = c0m1p2b945 (1x colour) leaving the scene depth d1m4p12b0 (A).
+  a.Leave(1000, 400, kC945, kS, true, &c, false);
+  REQUIRE(a.size() == 1);
+  CHECK(a.entries().begin()->second.real);
+  CHECK_FALSE(a.entries().begin()->second.exact);
+  // A lossy transfer claim (d0m4p2b961): the direct path, counted would_claim;
+  // the claimed part ends the range as before.
+  a.OnClaim(kD961, 1100, 50, false, &c);
+  CHECK(c.empty());
+  CHECK(Deferred(a, BelowDeferred::kWouldClaim) == 1);
+  CHECK(DeferredTiles(a, BelowDeferred::kWouldClaim) == 50);
+  CHECK(Deferred(a, BelowDeferred::kClaim) == 0);
+  CHECK(Reads(a, BelowRead::kTransfer) == 1);
+  // The owner taking tiles back through another sample count: direct too.
+  a.OnClaim(kS, 1200, 20, false, &c);
+  CHECK(c.empty());
+  CHECK(Deferred(a, BelowDeferred::kWouldClaim) == 2);
+  CHECK(DeferredTiles(a, BelowDeferred::kWouldClaim) == 70);
+  // An exact claim is counted exact in every mode.
+  a.OnClaim(kC961, 1000, 50, false, &c);
+  CHECK(c.empty());
+  CHECK(Deferred(a, BelowDeferred::kExact) == 1);
+  CHECK(LiveTiles(a) == 400 - 50 - 20 - 50);
+  // A resolve clear with a lossy chain is completed (it reads the tiles).
+  a.OnClaim(kScene, 1350, 10, true, &c);
+  REQUIRE(c.size() == 1);
+  CHECK(c[0].cls == BelowDeferred::kClaim);
+  CHECK(c[0].start == 1350);
+  CHECK(Deferred(a, BelowDeferred::kClaim) == 1);
+  // A resolve copy is completed.
+  c.clear();
+  a.OnResolve(1300, 2, 8, 2, &c);
+  REQUIRE(c.size() == 1);
+  CHECK(c[0].cls == BelowDeferred::kResolve);
+  CHECK(c[0].start == 1300);
+  CHECK(c[0].end == 1316);
+  CHECK(Deferred(a, BelowDeferred::kResolve) == 1);
+  auto events = a.TakeResolveEvents();
+  REQUIRE(events.size() == 2);
+  CHECK(FormatBelowResolveEvent(events[1]).find("deferred=done") != std::string::npos);
+}
+
+TEST_CASE("resolve-only: a newer leave keeps the direct path", "[l114]") {
+  std::vector<BelowCompletion> c;
+  ExtentBelowAudit a;
+  a.Leave(1000, 100, kC945, kS, true, &c, false);
+  // K2 = d0m4p2b961 over K1's range: lossy, but not completed (would_leave);
+  // the new range is owed by K2 from A.
+  a.Leave(1050, 100, kD961, kS, true, &c, false);
+  CHECK(c.empty());
+  CHECK(Deferred(a, BelowDeferred::kWouldLeave) == 1);
+  CHECK(DeferredTiles(a, BelowDeferred::kWouldLeave) == 50);
+  CHECK(Deferred(a, BelowDeferred::kLeave) == 0);
+  REQUIRE(a.size() == 2);
+  CHECK(a.entries().rbegin()->second.start == 1050);
+  CHECK(a.entries().rbegin()->second.end == 1150);
+  CHECK(a.entries().rbegin()->second.owner == kS);
+  CHECK(a.entries().rbegin()->second.clearer == kD961);
+  // A resolve of that range completes A -> K2.
+  a.OnResolve(1060, 4, 1, 4, &c);
+  REQUIRE(c.size() == 1);
+  CHECK(c[0].clearer == kD961);
+  CHECK(c[0].owner == kS);
+}
+
+TEST_CASE("resolve-only: the line carries the mode and the would counters", "[l114]") {
+  std::vector<BelowCompletion> c;
+  ExtentBelowAudit a;
+  a.Leave(1000, 100, kC945, kS, true, &c, false);
+  a.OnClaim(kD961, 1000, 10, false, &c);
+  a.Leave(1050, 100, kD961, kS, true, &c, false);
+  CHECK(FormatDeferredFields(a.window(), true, 1) ==
+        " deferred=on:1,resolve:0,claim:0,exact:0,leave:0,overflow:0,flush:0,restore:0,"
+        "missing:0,would_claim:1,would_leave:1,xfers:0,mode:1 deferred_tiles=resolve:0,"
+        "claim:0,exact:0,leave:0,overflow:0,flush:0,restore:0,missing:0,would_claim:10,"
+        "would_leave:50");
+  // The exact mode completes the same lossy claim (l113 behaviour kept).
+  ExtentBelowAudit x;
+  x.Leave(1000, 100, kC945, kS, true, &c);
+  x.OnClaim(kD961, 1000, 10, false, &c);
+  REQUIRE(c.size() == 1);
+  CHECK(Deferred(x, BelowDeferred::kClaim) == 1);
+  CHECK(Deferred(x, BelowDeferred::kWouldClaim) == 0);
 }

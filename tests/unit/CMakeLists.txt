@@ -66,6 +66,7 @@ add_executable(unit_tests
     graphics/draw_extent_rect_test.cpp
     graphics/extent_below_audit_test.cpp
     graphics/verify_query_budget_test.cpp
+    graphics/transfer_sample_map_test.cpp
     graphics/video_mode_hidef_test.cpp
     graphics/texture_churn_test.cpp
     graphics/placed_heap_allocator_test.cpp

@@ -443,9 +443,11 @@ bool RenderTargetCache::Update(bool is_rasterization_done,
   const bool extent_bound_apply = next_extent_bound_apply_ && !interlock_barrier_only;
   // M11 l113: the ranges this bound leaves are owed to their clearer.
   const bool extent_bound_deferred = extent_bound_apply && next_extent_bound_deferred_;
+  const bool extent_bound_exact = next_extent_bound_exact_;
   next_extent_bound_rows_ = UINT32_MAX;
   next_extent_bound_apply_ = false;
   next_extent_bound_deferred_ = false;
+  next_extent_bound_exact_ = true;
   last_update_height_estimated_ = 0;
   last_update_height_bounded_ = 0;
   std::memset(last_update_rt_length_tiles_, 0, sizeof(last_update_rt_length_tiles_));
@@ -788,7 +790,7 @@ bool RenderTargetCache::Update(bool is_rasterization_done,
     std::vector<BelowCompletion> completions;
     for (const BelowPending& pending : below_pending_) {
       below_audit_.Leave(pending.start, pending.length, pending.clearer, pending.owner, below_real,
-                         &completions);
+                         &completions, extent_bound_exact);
     }
     below_pending_.clear();
     PerformBelowCompletions(completions);

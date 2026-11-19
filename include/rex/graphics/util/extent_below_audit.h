@@ -2,6 +2,12 @@
 /**
  * M11 l112 (KI-084, d3d12_draw_extent_from_rect): the "below" audit.
  * M11 l113: the deferred claims that make the bound exact.
+ * M11 l114: the deferred mode (d3d12_draw_extent_deferred_mode): 1 =
+ * resolve-only (the default): a real range is completed only before a resolve
+ * copy reads it, or before a resolve clear's lossy chain; every later Update
+ * claim (and a newer leave) keeps the direct path, the range still ends on it,
+ * and what the exact mode would have completed is counted (would_claim,
+ * would_leave). 2 = exact (the l113 rule below). 0 = off (audit ranges only).
  *
  * A rectangle-list draw bounded by d3d12_draw_extent_from_rect claims only the
  * EDRAM tile rows down to its rectangle; the tiles of the old (estimated)
@@ -90,11 +96,14 @@ enum class BelowDeferred : uint8_t {
   kFlush,
   kRestore,
   kMissing,
+  kWouldClaim,  // l114 resolve-only: a lossy claim the exact mode would complete
+  kWouldLeave,  // l114 resolve-only: a lossy newer leave the exact mode would complete
   kCount
 };
 inline constexpr size_t kBelowDeferredCount = size_t(BelowDeferred::kCount);
 inline constexpr std::array<const char*, kBelowDeferredCount> kBelowDeferredNames = {
-    "resolve", "claim", "exact", "leave", "overflow", "flush", "restore", "missing"};
+    "resolve", "claim",   "exact",   "leave",       "overflow",
+    "flush",   "restore", "missing", "would_claim", "would_leave"};
 
 // The raw RenderTargetKey layout (cache.h; static_assert'ed in cache.cpp).
 inline constexpr uint32_t kBelowKeyBaseBits = 11;
@@ -148,6 +157,9 @@ struct BelowEntry {
   uint32_t owner;     // the owner the bound left in place
   uint64_t seq;       // Leave order
   bool real = false;  // l113: a deferred claim is owed (the bound was applied)
+  // l114: the exact mode (2): lossy claims and newer leaves complete too; false
+  // = resolve-only (1): only resolves (and lossy resolve clears) complete.
+  bool exact = true;
 };
 
 // M11 l113: a deferred claim to complete: transfer [start, end) to the clearer
@@ -252,7 +264,7 @@ class ExtentBelowAudit {
   // completing a real older range of another clearer first when the chain
   // through it is not exact). real: the bound was applied with deferred claims.
   void Leave(uint32_t start, uint32_t length, uint32_t clearer, uint32_t owner, bool real = false,
-             std::vector<BelowCompletion>* complete = nullptr) {
+             std::vector<BelowCompletion>* complete = nullptr, bool exact_claims = true) {
     if (!length || !owner || owner == clearer) {
       return;
     }
@@ -270,14 +282,19 @@ class ExtentBelowAudit {
           segments.back().end = se;
           return;
         }
-        segments.push_back(BelowEntry{ss, se, clearer, seg_owner, seq_, real});
+        segments.push_back(BelowEntry{ss, se, clearer, seg_owner, seq_, real, exact_claims});
       };
       Cut(s, e, [&](const BelowEntry& old, uint32_t os, uint32_t oe) {
         add(cursor, os, owner);
         uint32_t seg_owner = owner;
         if (old.clearer != clearer && !BelowChainExact(old.clearer, old.owner, clearer)) {
-          CountDeferred(BelowDeferred::kLeave, oe - os);
-          if (old.real) {
+          if (old.real && !old.exact) {
+            // l114 resolve-only: the new range is owed by its own clearer.
+            CountDeferred(BelowDeferred::kWouldLeave, oe - os);
+          } else {
+            CountDeferred(BelowDeferred::kLeave, oe - os);
+          }
+          if (old.real && old.exact) {
             if (complete) {
               complete->push_back(
                   BelowCompletion{old.clearer, old.owner, os, oe, BelowDeferred::kLeave});
@@ -334,8 +351,13 @@ class ExtentBelowAudit {
           if (BelowChainExact(entry.clearer, entry.owner, dest)) {
             CountDeferred(BelowDeferred::kExact, oe - os);
           } else {
-            CountDeferred(BelowDeferred::kClaim, oe - os);
-            if (entry.real) {
+            // l114: resolve-only completes a lossy resolve clear only; the
+            // other lossy claims keep the direct path (counted would_claim).
+            const bool owed = entry.real && (entry.exact || kind == BelowRead::kResolveClear);
+            CountDeferred(
+                (entry.real && !owed) ? BelowDeferred::kWouldClaim : BelowDeferred::kClaim,
+                oe - os);
+            if (owed) {
               completed = true;
               if (complete) {
                 complete->push_back(
@@ -578,12 +600,12 @@ inline std::string FormatBelowFields(const BelowWindow& w, size_t live) {
   return s;
 }
 
-inline std::string FormatDeferredFields(const BelowWindow& w, bool on) {
+inline std::string FormatDeferredFields(const BelowWindow& w, bool on, uint32_t mode = 2) {
   std::string s = fmt::format(" deferred=on:{}", on ? 1 : 0);
   for (size_t i = 0; i < kBelowDeferredCount; ++i) {
     s += fmt::format(",{}:{}", kBelowDeferredNames[i], w.deferred[i]);
   }
-  s += fmt::format(",xfers:{} deferred_tiles=", w.deferred_xfers);
+  s += fmt::format(",xfers:{},mode:{} deferred_tiles=", w.deferred_xfers, mode);
   for (size_t i = 0; i < kBelowDeferredCount; ++i) {
     s += fmt::format("{}{}:{}", i ? "," : "", kBelowDeferredNames[i], w.deferred_tiles[i]);
   }
