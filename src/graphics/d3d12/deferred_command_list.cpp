@@ -142,6 +142,8 @@ void DeferredCommandList::Reset() {
   unpublished_commands_ = 0;
   blocks_[0]->used.store(0, std::memory_order_relaxed);
   published_.store(0, std::memory_order_relaxed);
+  // M11 l117: index buffer state starts unset in a new command list.
+  last_index_buffer_valid_ = false;
 }
 
 void DeferredCommandList::Publish(bool force_wake) {

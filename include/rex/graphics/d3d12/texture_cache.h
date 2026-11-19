@@ -197,6 +197,11 @@ class D3D12TextureCache final : public TextureCache {
                                              bool load_mips) override;
 
   void UpdateTextureBindingsImpl(uint32_t fetch_constant_mask) override;
+  // M11 l117 verify: the descriptor indices of a binding.
+  uint64_t GetBindingDescriptorIdentityL117(uint32_t fetch_constant_index) const override {
+    const D3D12TextureBinding& b = d3d12_texture_bindings_[fetch_constant_index];
+    return uint64_t(b.descriptor_index) | (uint64_t(b.descriptor_index_signed) << 32);
+  }
 
  private:
   static constexpr uint32_t kLoadGuestXThreadsPerGroupLog2 = 2;

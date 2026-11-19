@@ -44,6 +44,7 @@
 #include <rex/graphics/util/draw.h>
 #include <rex/graphics/util/fetch_identity.h>
 #include <rex/graphics/util/cp_l101_levers.h>
+#include <rex/graphics/util/cp_l117_levers.h>
 #include <rex/graphics/util/gpu_category_timing.h>
 #include <rex/perf/frame_dip.h>
 #include <rex/graphics/util/livery_diag.h>
@@ -1082,6 +1083,35 @@ class D3D12CommandProcessor : public CommandProcessor {
   bool UpdateRenderTargetsMemo(bool is_rasterization_done,
                                reg::RB_DEPTHCONTROL normalized_depth_control,
                                uint32_t normalized_color_mask, const Shader& vertex_shader);
+
+  // M11 l117 (latched with LatchFetchIdentityOptions; util/cp_l117_levers.h):
+  // L1 d3d12_cb_reuse (constant buffers), L2 d3d12_ib_view_cache (index
+  // buffer view), L3 d3d12_tex_outdated_narrow (texture cache), each with a
+  // verify; the MCLA_CP_L117 line.
+  CpL117Options l117_options_;
+  bool l117_latched_ = false;
+  CpL117Counters l117_counters_;
+  CpL117Counters l117_previous_;
+  std::array<CbContentMemo<4>, 4> cb_memo_;  // system, float vertex, float pixel, bool / loop
+  // Verify only: the bytes of each memo entry.
+  std::array<std::array<std::vector<uint8_t>, 4>, 4> cb_memo_bytes_;
+  FetchCbTracker fetch_cb_tracker_;
+  // Verify only: the fetch block as the buffer the lever would keep bound.
+  std::array<uint32_t, 32 * 6> fetch_cb_shadow_{};
+  // Packed float constants (256 x float4) before the upload while L1 is on.
+  std::array<uint8_t, 256 * 16> cb_pack_scratch_{};
+  IbViewCache ib_view_cache_;
+  void LatchL117Options();
+  void InvalidateL117ConstantMemo();
+  // L1 for the memo kinds: returns true and sets address_out when the bytes
+  // (already packed) can reuse an upload of this frame (lever on, not
+  // verify); with the verify also compares a would-hit with the entry bytes.
+  // On false the caller uploads and calls CbL117StoreUpload.
+  bool CbL117TryReuse(CbL117Kind kind, const void* bytes, uint32_t size, uint64_t* hash_out,
+                      uint64_t* address_out);
+  void CbL117StoreUpload(CbL117Kind kind, const void* bytes, uint32_t size, uint64_t hash,
+                         uint64_t address);
+  CpL117Counters L117Snapshot() const;
 
   // M11 l101 MCLA_DIP (frame_dip.h, always on): the one-second accumulator,
   // the detector and the counters at the start of the current second.

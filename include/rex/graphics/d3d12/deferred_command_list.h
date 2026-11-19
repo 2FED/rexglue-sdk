@@ -58,6 +58,10 @@ class DeferredCommandList {
   static uint64_t TotalReplayMicroseconds();
   // M11 l101 (d3d12_rt_update_memo_verify): commands written since creation.
   uint64_t commands_written() const { return commands_written_; }
+  // M11 l117 (d3d12_ib_view_cache_verify): the last index buffer view written
+  // since Reset (valid = false: none).
+  bool last_index_buffer_valid() const { return last_index_buffer_valid_; }
+  const D3D12_INDEX_BUFFER_VIEW& last_index_buffer() const { return last_index_buffer_; }
   // M11 l105 (d3d12_gpu_category_timing): called before every command is
   // written (nullptr: off). Commands the hook writes itself do not call it
   // again.
@@ -243,6 +247,8 @@ class DeferredCommandList {
       args.SizeInBytes = 0;
       args.Format = DXGI_FORMAT_UNKNOWN;
     }
+    last_index_buffer_ = args;
+    last_index_buffer_valid_ = true;
   }
 
   void D3DIASetPrimitiveTopology(D3D12_PRIMITIVE_TOPOLOGY primitive_topology) {
@@ -706,6 +712,9 @@ class DeferredCommandList {
   static constexpr uint32_t kPublishBatchCommands = 32;
   uint32_t unpublished_commands_ = 0;
   uint64_t commands_written_ = 0;
+  // M11 l117: see last_index_buffer().
+  D3D12_INDEX_BUFFER_VIEW last_index_buffer_ = {};
+  bool last_index_buffer_valid_ = false;
   // M11 l105: see SetCommandHook.
   CommandHook command_hook_ = nullptr;
   void* command_hook_context_ = nullptr;

@@ -245,6 +245,9 @@ struct ThinMinute {
   uint64_t by_draws = 0;
   uint64_t settling = 0;  // thin frames within the settle span after a pause / unfocus
   uint64_t ui_cap = 0;    // thin frames with the UI cap on
+  // l117: play frames whose GPU time read exactly 0 (timing missing, not a
+  // thin frame: never counted as by_gpu).
+  uint64_t gpu_zero = 0;
 };
 
 class ThinFrameDetector {
@@ -255,7 +258,12 @@ class ThinFrameDetector {
       return s;
     }
     s.base_draws = draws_.median();
-    s.by_gpu = in.have_gpu && in.gpu_us < kThinGpuUs;
+    // l117: a GPU time of exactly 0 means the timing is not available for
+    // this frame (l116: 87 of 189 by=gpu lines were settled play frames with
+    // normal draw counts and gpu_ms=0.00); it is counted, not reported.
+    const bool gpu_zero = in.have_gpu && in.gpu_us == 0;
+    minute_.gpu_zero += gpu_zero ? 1 : 0;
+    s.by_gpu = in.have_gpu && !gpu_zero && in.gpu_us < kThinGpuUs;
     s.by_draws = draws_.ready() && in.draws * 100 < uint64_t(kThinDrawsPercent) * s.base_draws;
     draws_.Push(uint32_t(std::min<uint64_t>(in.draws, UINT32_MAX)));
     s.thin = s.by_gpu || s.by_draws;
@@ -529,10 +537,10 @@ inline std::string FormatThinMinuteLine(const ThinMinute& t, const SwapWriteCoun
       "MCLA_THIN v=1 kind=minute thin={} logged={} suppressed={} by_gpu={} by_draws={} "
       "settling={} ui_cap={} swaps={} swap_written={} repeat_presents={} swap_unknown={} "
       "black_probe={} black_checked={} black_unchecked={} black_samples={} black={} gpu_ms_lt={} "
-      "draws_pct_lt={} lines_max={}",
+      "draws_pct_lt={} lines_max={} gpu_zero={}",
       t.thin, t.logged, t.suppressed, t.by_gpu, t.by_draws, t.settling, t.ui_cap, w.swaps,
       w.written, w.repeat, w.unknown, black_probe ? 1 : 0, b.checked, b.unchecked, b.black_samples,
-      b.black, double(kThinGpuUs) / 1000.0, kThinDrawsPercent, kThinLinesPerMinute);
+      b.black, double(kThinGpuUs) / 1000.0, kThinDrawsPercent, kThinLinesPerMinute, t.gpu_zero);
 }
 
 // ---------------------------------------------------------------------------

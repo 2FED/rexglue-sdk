@@ -12,6 +12,7 @@
 
 #include <array>
 #include <atomic>
+#include <bit>
 #include <cstdint>
 #include <cstring>
 #include <memory>
@@ -21,6 +22,7 @@
 #include <rex/assert.h>
 #include <rex/graphics/pipeline/texture/util.h>
 #include <rex/graphics/register_file.h>
+#include <rex/graphics/util/cp_l117_levers.h>
 #include <rex/graphics/util/fetch_identity.h>
 #include <rex/graphics/util/texture_churn.h>
 #include <rex/graphics/shared_memory.h>
@@ -118,6 +120,12 @@ class TextureCache {
     uint32_t bit_count = last_index - first_index + 1;
     uint32_t mask = bit_count == 32 ? UINT32_MAX : ((UINT32_C(1) << bit_count) - 1) << first_index;
     texture_bindings_in_sync_ &= ~mask;
+    // M11 l117 verify: a kept binding whose fetch constant changed is no
+    // longer comparable with what the full path rebuilds.
+    if (tex_l117_pending_ & mask) {
+      tex_l117_.dropped += uint64_t(std::popcount(tex_l117_pending_ & mask));
+      tex_l117_pending_ &= ~mask;
+    }
   }
 
   virtual void RequestTextures(uint32_t used_texture_mask);
@@ -147,6 +155,17 @@ class TextureCache {
   // l101: the memo lookups, hits, miss reasons and generation bumps by reason
   // (cumulative; MCLA_TEXMEMO prints the deltas of a perf-split window).
   TexMemoCounters tex_memo_counters() const;
+  // M11 l117 L3 (d3d12_tex_outdated_narrow, d3d12_tex_outdated_narrow_verify;
+  // util/cp_l117_levers.h): latched by the owner once per frame; verify wins.
+  void SetOutdatedNarrowL117(bool narrow, bool verify) {
+    tex_l117_narrow_ = narrow && !verify;
+    if (tex_l117_verify_ && !verify) {
+      tex_l117_.dropped += uint64_t(std::popcount(tex_l117_pending_));
+      tex_l117_pending_ = 0;
+    }
+    tex_l117_verify_ = verify;
+  }
+  const TexL117Counters& tex_l117_counters() const { return tex_l117_; }
   const FetchIdentityCounters& fetch_identity_counters() const { return fetch_identity_counters_; }
   // Number of generation bumps since creation.
   uint64_t fetch_identity_generation_bumps() const {
@@ -603,6 +622,11 @@ class TextureCache {
   // Called when something in a texture binding is changed for the
   // implementation to update the internal dependencies of the binding.
   virtual void UpdateTextureBindingsImpl(uint32_t /*fetch_constant_mask*/) {}
+  // M11 l117 verify: an identity of the implementation's descriptors of a
+  // binding (0 when the implementation has none).
+  virtual uint64_t GetBindingDescriptorIdentityL117(uint32_t /*fetch_constant_index*/) const {
+    return 0;
+  }
 
  private:
   struct PendingTextureLoad {
@@ -679,6 +703,19 @@ class TextureCache {
   std::atomic<LiveryDiag2TextureTracker*> livery_diag2_tracker_{nullptr};
 
   std::array<TextureBinding, xenos::kTextureFetchConstantCount> texture_bindings_;
+  // M11 l117 L3: see SetOutdatedNarrowL117. Verify: the bindings the narrow
+  // rule would have kept at the last outdated event, compared at their next
+  // rebuild (pending bits).
+  bool tex_l117_narrow_ = false;
+  bool tex_l117_verify_ = false;
+  uint32_t tex_l117_pending_ = 0;
+  std::array<TexBindingSnapshotL117, xenos::kTextureFetchConstantCount> tex_l117_kept_{};
+  TexL117Counters tex_l117_;
+  // The outdated-texture reset (full, or narrow with L3).
+  void OutdatedResetL117();
+  // Resets the valid bindings of the mask (ResetTextureBindings for a subset).
+  void ResetTextureBindingsMaskL117(uint32_t mask);
+  TexBindingSnapshotL117 SnapshotBindingL117(uint32_t index) const;
   // Bit vector with bits reset on fetch constant writes to avoid parsing fetch
   // constants again and again.
   uint32_t texture_bindings_in_sync_ = 0;

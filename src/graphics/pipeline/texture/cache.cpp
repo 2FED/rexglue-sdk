@@ -538,8 +538,9 @@ void TextureCache::RequestTextures(uint32_t used_texture_mask) {
   if (texture_became_outdated_.exchange(false, std::memory_order_acquire)) {
     // A texture has become outdated - make sure whether textures are outdated
     // is rechecked in this draw and in subsequent ones to reload the new data
-    // if needed.
-    ResetTextureBindings();
+    // if needed. M11 l117 L3: with d3d12_tex_outdated_narrow only the bindings
+    // of outdated textures are reset (OutdatedResetL117).
+    OutdatedResetL117();
   }
 
   // Update the texture keys and the textures.
@@ -771,6 +772,110 @@ void TextureCache::RequestTextures(uint32_t used_texture_mask) {
   }
   if (bindings_changed) {
     UpdateTextureBindingsImpl(bindings_changed);
+  }
+
+  // M11 l117 L3 verify: the bindings the narrow rule would have kept, now
+  // rebuilt by the full path, must equal what was kept.
+  const uint32_t l117_compare = tex_l117_pending_ & used_texture_mask & texture_bindings_in_sync_;
+  if (l117_compare) {
+    uint32_t remaining = l117_compare;
+    uint32_t i;
+    while (rex::bit_scan_forward(remaining, &i)) {
+      remaining &= ~(UINT32_C(1) << i);
+      ++tex_l117_.verified;
+      const auto mismatch = CompareTexBindingSnapshots(tex_l117_kept_[i], SnapshotBindingL117(i));
+      for (size_t k = 0; k < kTexL117MismatchCount; ++k) {
+        tex_l117_.mismatch[k] += mismatch[k] ? 1 : 0;
+      }
+    }
+    tex_l117_pending_ &= ~l117_compare;
+  }
+}
+
+TexBindingSnapshotL117 TextureCache::SnapshotBindingL117(uint32_t index) const {
+  const TextureBinding& b = texture_bindings_[index];
+  TexBindingSnapshotL117 s;
+  static_assert(sizeof(TextureKey) <= 16);
+  uint64_t key_words[2] = {};
+  std::memcpy(key_words, &b.key, sizeof(TextureKey));
+  s.key_lo = key_words[0];
+  s.key_hi = key_words[1];
+  s.host_swizzle = b.host_swizzle;
+  s.swizzled_signs = b.swizzled_signs;
+  s.texture = uint64_t(reinterpret_cast<uintptr_t>(b.texture));
+  s.texture_signed = uint64_t(reinterpret_cast<uintptr_t>(b.texture_signed));
+  s.descriptor = GetBindingDescriptorIdentityL117(index);
+  return s;
+}
+
+void TextureCache::OutdatedResetL117() {
+  // The narrow rule's view of every binding (always computed: the counters
+  // tell what the lever would keep even while it is off).
+  std::array<TexBindingL117, xenos::kTextureFetchConstantCount> view{};
+  for (uint32_t i = 0; i < uint32_t(texture_bindings_.size()); ++i) {
+    const TextureBinding& b = texture_bindings_[i];
+    TexBindingL117& v = view[i];
+    v.valid = b.key.is_valid != 0;
+    if (!v.valid) {
+      continue;
+    }
+    const bool separate_signed = IsSignedVersionSeparateForFormat(b.key);
+    v.needs_unsigned = !separate_signed || texture_util::IsAnySignNotSigned(b.swizzled_signs);
+    v.needs_signed = separate_signed && texture_util::IsAnySignSigned(b.swizzled_signs);
+    v.has_unsigned = b.texture != nullptr;
+    v.has_signed = b.texture_signed != nullptr;
+    v.unsigned_outdated = b.texture != nullptr && b.texture->outdated_mask() != 0;
+    v.signed_outdated = b.texture_signed != nullptr && b.texture_signed->outdated_mask() != 0;
+  }
+  const uint32_t valid = TexValidMask(view.data(), view.size());
+  const uint32_t reset = TexNarrowResetMask(view.data(), view.size());
+  const uint32_t kept = valid & ~reset;
+  ++tex_l117_.events;
+  tex_l117_.slots_valid += uint64_t(std::popcount(valid));
+  tex_l117_.slots_outdated += uint64_t(std::popcount(reset));
+  if (tex_l117_narrow_) {
+    tex_l117_.kept += uint64_t(std::popcount(kept));
+    ResetTextureBindingsMaskL117(reset);
+    return;
+  }
+  if (!tex_l117_verify_) {
+    ResetTextureBindings();
+    return;
+  }
+  // Verify: the full reset, remembering what the narrow rule would keep.
+  std::array<TexBindingSnapshotL117, xenos::kTextureFetchConstantCount> snapshots{};
+  uint32_t remaining = kept;
+  uint32_t i;
+  while (rex::bit_scan_forward(remaining, &i)) {
+    remaining &= ~(UINT32_C(1) << i);
+    snapshots[i] = SnapshotBindingL117(i);
+  }
+  // Drops what is still pending from an earlier event.
+  ResetTextureBindings();
+  remaining = kept;
+  while (rex::bit_scan_forward(remaining, &i)) {
+    remaining &= ~(UINT32_C(1) << i);
+    tex_l117_kept_[i] = snapshots[i];
+  }
+  tex_l117_pending_ = kept;
+}
+
+void TextureCache::ResetTextureBindingsMaskL117(uint32_t mask) {
+  uint32_t bindings_reset = 0;
+  uint32_t remaining = mask;
+  uint32_t i;
+  while (rex::bit_scan_forward(remaining, &i)) {
+    remaining &= ~(UINT32_C(1) << i);
+    TextureBinding& binding = texture_bindings_[i];
+    if (!binding.key.is_valid) {
+      continue;
+    }
+    binding.Reset();
+    bindings_reset |= UINT32_C(1) << i;
+  }
+  texture_bindings_in_sync_ &= ~bindings_reset;
+  if (bindings_reset) {
+    UpdateTextureBindingsImpl(bindings_reset);
   }
 }
 
@@ -1279,6 +1384,11 @@ void TextureCache::BindingInfoFromFetchConstant(const xenos::xe_gpu_texture_fetc
 }
 
 void TextureCache::ResetTextureBindings(bool from_destructor) {
+  // M11 l117 verify: kept bindings cannot be compared after another reset.
+  if (tex_l117_pending_) {
+    tex_l117_.dropped += uint64_t(std::popcount(tex_l117_pending_));
+    tex_l117_pending_ = 0;
+  }
   uint32_t bindings_reset = 0;
   for (size_t i = 0; i < texture_bindings_.size(); ++i) {
     TextureBinding& binding = texture_bindings_[i];

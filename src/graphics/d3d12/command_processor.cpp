@@ -17,6 +17,8 @@
 #include <sstream>
 #include <utility>
 
+#include <xxhash.h>
+
 #include <rex/assert.h>
 #include <rex/content_log.h>
 #include <rex/cvar.h>
@@ -221,6 +223,49 @@ REXCVAR_DEFINE_BOOL(d3d12_rt_update_memo_verify, false, "GPU/D3D12",
                     "skipped, the bound render targets, formats, depth, transfers and "
                     "command-list writes must be unchanged by it (rt_mm in MCLA_CP_L101). "
                     "Applied at the next frame")
+    .lifecycle(rex::cvar::Lifecycle::kHotReload);
+
+REXCVAR_DEFINE_BOOL(d3d12_cb_reuse, false, "GPU/D3D12",
+                    "M11 l117 L1: reuse constant buffers of the current frame instead of uploading "
+                    "again: the fetch constant buffer is kept while no vertex fetch constant the "
+                    "draw's shaders read changed since its upload; a system, float or bool / loop "
+                    "buffer whose packed bytes (64-bit hash and size) equal one of the last 4 "
+                    "uploads of its kind in this frame reuses that upload. Counters in "
+                    "MCLA_CP_L117. Applied at the next frame")
+    .lifecycle(rex::cvar::Lifecycle::kHotReload);
+
+REXCVAR_DEFINE_BOOL(d3d12_cb_reuse_verify, false, "GPU/D3D12",
+                    "M11 l117: verify of d3d12_cb_reuse without changing behaviour (wins over "
+                    "it): every buffer is uploaded as without the lever; at every would-reuse the "
+                    "bytes the draw reads are compared with the buffer the lever would have kept "
+                    "(cb_mm in MCLA_CP_L117). Applied at the next frame")
+    .lifecycle(rex::cvar::Lifecycle::kHotReload);
+
+REXCVAR_DEFINE_BOOL(d3d12_ib_view_cache, false, "GPU/D3D12",
+                    "M11 l117 L2: do not set the index buffer view again when it equals the one "
+                    "last set on the current command list. Counters in MCLA_CP_L117. Applied at "
+                    "the next frame")
+    .lifecycle(rex::cvar::Lifecycle::kHotReload);
+
+REXCVAR_DEFINE_BOOL(d3d12_ib_view_cache_verify, false, "GPU/D3D12",
+                    "M11 l117: verify of d3d12_ib_view_cache without changing behaviour (wins "
+                    "over it): the view is always set; at every would-skip the cache must equal "
+                    "the command list's own last index buffer view (ib_mm in MCLA_CP_L117). "
+                    "Applied at the next frame")
+    .lifecycle(rex::cvar::Lifecycle::kHotReload);
+
+REXCVAR_DEFINE_BOOL(d3d12_tex_outdated_narrow, false, "GPU/D3D12",
+                    "M11 l117 L3: when a texture became outdated, reset only the texture bindings "
+                    "whose textures are outdated (or miss a texture) instead of all of them; the "
+                    "others keep their textures and descriptors. Counters in MCLA_CP_L117. "
+                    "Applied at the next frame")
+    .lifecycle(rex::cvar::Lifecycle::kHotReload);
+
+REXCVAR_DEFINE_BOOL(d3d12_tex_outdated_narrow_verify, false, "GPU/D3D12",
+                    "M11 l117: verify of d3d12_tex_outdated_narrow without changing behaviour "
+                    "(wins over it): all bindings are reset as without the lever; every binding "
+                    "the lever would have kept is compared, at its next use, with what the full "
+                    "path rebuilt (tex_mm in MCLA_CP_L117). Applied at the next frame")
     .lifecycle(rex::cvar::Lifecycle::kHotReload);
 
 REXCVAR_DEFINE_BOOL(d3d12_readback_sync_composite, false, "GPU/D3D12",
@@ -2677,6 +2722,10 @@ void D3D12CommandProcessor::LatchL100Options() {
 void D3D12CommandProcessor::InvalidateFetchDwords(uint32_t first_fetch_dword,
                                                   uint32_t last_fetch_dword) {
   cbuffer_binding_fetch_.up_to_date = false;
+  // M11 l117 L1: the vertex fetch slots changed since the last upload.
+  if (l117_options_.cb_reuse || l117_options_.cb_reuse_verify) {
+    fetch_cb_tracker_.NoteChanged(first_fetch_dword, last_fetch_dword);
+  }
   // M11 l100 cp_draw_const_only_verify: texture / vertex bindings may change.
   draw_fast_fetch_changed_ = true;
   if (texture_cache_) {
@@ -2728,6 +2777,89 @@ void D3D12CommandProcessor::LatchFetchIdentityOptions() {
   }
   // M11 l101: the texture memo v2 and the render-target Update memo.
   LatchL101Options();
+  // M11 l117: constant buffer reuse, index buffer view cache, narrow texture
+  // binding reset.
+  LatchL117Options();
+}
+
+void D3D12CommandProcessor::LatchL117Options() {
+  CpL117Options o;
+  o.cb_reuse_verify = REXCVAR_GET(d3d12_cb_reuse_verify);
+  o.cb_reuse = REXCVAR_GET(d3d12_cb_reuse) && !o.cb_reuse_verify;
+  o.ib_cache_verify = REXCVAR_GET(d3d12_ib_view_cache_verify);
+  o.ib_cache = REXCVAR_GET(d3d12_ib_view_cache) && !o.ib_cache_verify;
+  o.tex_narrow_verify = REXCVAR_GET(d3d12_tex_outdated_narrow_verify);
+  o.tex_narrow = REXCVAR_GET(d3d12_tex_outdated_narrow) && !o.tex_narrow_verify;
+  const bool changed = !l117_latched_ || o.cb_reuse != l117_options_.cb_reuse ||
+                       o.cb_reuse_verify != l117_options_.cb_reuse_verify ||
+                       o.ib_cache != l117_options_.ib_cache ||
+                       o.ib_cache_verify != l117_options_.ib_cache_verify ||
+                       o.tex_narrow != l117_options_.tex_narrow ||
+                       o.tex_narrow_verify != l117_options_.tex_narrow_verify;
+  if (changed) {
+    // Nothing of a previous configuration is reused: the memos, the fetch
+    // tracker and the index buffer cache start empty.
+    InvalidateL117ConstantMemo();
+    ib_view_cache_.Reset();
+    l117_latched_ = true;
+    REXGPU_INFO("{}", FormatCpL117ConfigLine(o, frame_current_));
+  }
+  l117_options_ = o;
+  if (texture_cache_) {
+    texture_cache_->SetOutdatedNarrowL117(o.tex_narrow, o.tex_narrow_verify);
+  }
+}
+
+void D3D12CommandProcessor::InvalidateL117ConstantMemo() {
+  for (auto& memo : cb_memo_) {
+    memo.Invalidate();
+  }
+  fetch_cb_tracker_.Invalidate();
+}
+
+bool D3D12CommandProcessor::CbL117TryReuse(CbL117Kind kind, const void* bytes, uint32_t size,
+                                           uint64_t* hash_out, uint64_t* address_out) {
+  const size_t k = size_t(kind);
+  ++l117_counters_.cb_considered[k];
+  const uint64_t hash = XXH3_64bits(bytes, size);
+  *hash_out = hash;
+  size_t way = 0;
+  const CbMemoResult r = cb_memo_[k].Find(hash, size, frame_current_, &way);
+  if (r != CbMemoResult::kHit) {
+    ++l117_counters_.cb_refuse[size_t(r == CbMemoResult::kOldFrame ? CbL117Refuse::kFrame
+                                                                   : CbL117Refuse::kNew)];
+    return false;
+  }
+  ++l117_counters_.cb_would[k];
+  if (l117_options_.cb_reuse_verify) {
+    ++l117_counters_.cb_verified[k];
+    const std::vector<uint8_t>& stored = cb_memo_bytes_[k][way];
+    if (stored.size() != size || std::memcmp(stored.data(), bytes, size) != 0) {
+      ++l117_counters_.cb_mismatch[k];
+    }
+    return false;
+  }
+  ++l117_counters_.cb_reused[k];
+  *address_out = cb_memo_[k].entry(way).address;
+  return true;
+}
+
+void D3D12CommandProcessor::CbL117StoreUpload(CbL117Kind kind, const void* bytes, uint32_t size,
+                                              uint64_t hash, uint64_t address) {
+  const size_t k = size_t(kind);
+  const size_t way = cb_memo_[k].Store(hash, size, frame_current_, address);
+  if (l117_options_.cb_reuse_verify) {
+    std::vector<uint8_t>& stored = cb_memo_bytes_[k][way];
+    stored.assign(static_cast<const uint8_t*>(bytes), static_cast<const uint8_t*>(bytes) + size);
+  }
+}
+
+CpL117Counters D3D12CommandProcessor::L117Snapshot() const {
+  CpL117Counters s = l117_counters_;
+  if (texture_cache_) {
+    s.tex = texture_cache_->tex_l117_counters();
+  }
+  return s;
 }
 
 void D3D12CommandProcessor::WriteRegistersFromMem(uint32_t start_index, uint32_t* base,
@@ -4750,6 +4882,14 @@ void D3D12CommandProcessor::PerfSplitEmit(const std::string& reason) {
     rt_memo_previous_ = rt_memo_counters_;
   }
   {
+    // M11 l117: constant buffer reuse, index buffer view cache and narrow
+    // texture binding reset of the same window.
+    const CpL117Counters snapshot = L117Snapshot();
+    REXGPU_INFO("{}",
+                FormatCpL117Line(reason, window.seq, l117_previous_, snapshot, l117_options_));
+    l117_previous_ = snapshot;
+  }
+  {
     // M11 l105: GPU time by category, the per-pixel counters and the tiling
     // audit of the same window.
     GpuCatLineOptions options;
@@ -6330,7 +6470,42 @@ bool D3D12CommandProcessor::IssueDraw(xenos::PrimitiveType primitive_type, uint3
         assert_unhandled_case(primitive_processing_result.index_buffer_type);
         return false;
     }
-    deferred_command_list_.D3DIASetIndexBuffer(&index_buffer_view);
+    // M11 l117 L2 (d3d12_ib_view_cache, d3d12_ib_view_cache_verify): the
+    // index buffer is command-list state (it survives pipeline and root
+    // signature changes); the cache is reset with every new command list.
+    if (l117_options_.ib_cache || l117_options_.ib_cache_verify) {
+      ++l117_counters_.ib_considered;
+      IbViewL117 ib;
+      ib.location = uint64_t(index_buffer_view.BufferLocation);
+      ib.size = uint32_t(index_buffer_view.SizeInBytes);
+      ib.format = uint32_t(index_buffer_view.Format);
+      IbL117Refuse ib_refuse = IbL117Refuse::kFirst;
+      bool ib_skip = false;
+      if (ib_view_cache_.Matches(ib, &ib_refuse)) {
+        ++l117_counters_.ib_would;
+        if (l117_options_.ib_cache_verify) {
+          ++l117_counters_.ib_verified;
+          const D3D12_INDEX_BUFFER_VIEW& last = deferred_command_list_.last_index_buffer();
+          if (!deferred_command_list_.last_index_buffer_valid() ||
+              last.BufferLocation != index_buffer_view.BufferLocation ||
+              last.SizeInBytes != index_buffer_view.SizeInBytes ||
+              last.Format != index_buffer_view.Format) {
+            ++l117_counters_.ib_mismatch;
+          }
+        } else {
+          ++l117_counters_.ib_skipped;
+          ib_skip = true;
+        }
+      } else {
+        ++l117_counters_.ib_refuse[size_t(ib_refuse)];
+      }
+      if (!ib_skip) {
+        deferred_command_list_.D3DIASetIndexBuffer(&index_buffer_view);
+        ib_view_cache_.Set(ib);
+      }
+    } else {
+      deferred_command_list_.D3DIASetIndexBuffer(&index_buffer_view);
+    }
     if (memexport_used) {
       shared_memory_->UseForWriting();
     } else {
@@ -7806,6 +7981,8 @@ bool D3D12CommandProcessor::BeginSubmission(bool is_guest_command) {
       sampler_bindful_heap_current_ = nullptr;
     }
     primitive_topology_ = D3D_PRIMITIVE_TOPOLOGY_UNDEFINED;
+    // M11 l117 L2: a new command list has no index buffer set.
+    ib_view_cache_.Reset();
 
     render_target_cache_->BeginSubmission();
 
@@ -7829,6 +8006,9 @@ bool D3D12CommandProcessor::BeginSubmission(bool is_guest_command) {
     cbuffer_binding_fetch_.up_to_date = false;
     // M11 l100 cp_reg_write_skip_verify shadow: the same reset.
     cb_skip_verifier_->MarkAllStale();
+    // M11 l117 L1: uploads of the previous frame are never reused (their
+    // pool pages are reclaimed when that frame completes).
+    InvalidateL117ConstantMemo();
     current_shared_memory_binding_is_uav_.reset();
     if (bindless_resources_used_) {
       cbuffer_binding_descriptor_indices_vertex_.up_to_date = false;
@@ -8304,6 +8484,8 @@ bool D3D12CommandProcessor::EndSubmission(bool is_swap) {
         view_bindful_heap_pool_->ClearCache();
       }
       constant_buffer_pool_->ClearCache();
+      // M11 l117 L1: nothing in the cleared pool is reused.
+      InvalidateL117ConstantMemo();
 
       texture_cache_->ClearCache();
 
@@ -9392,42 +9574,118 @@ bool D3D12CommandProcessor::UpdateBindings(const D3D12Shader* vertex_shader,
   }
 
   // Write the constant buffer data.
+  // M11 l117 L1 (d3d12_cb_reuse, d3d12_cb_reuse_verify; util/cp_l117_levers.h):
+  // an out-of-date buffer may reuse an upload of this frame. The root CBV is
+  // set again only if the reused address differs from the bound one.
+  const bool cb_l117 = l117_options_.cb_reuse || l117_options_.cb_reuse_verify;
+  auto cb_l117_rebind = [this](ConstantBufferBinding& binding, uint64_t address,
+                               uint32_t root_parameter) {
+    if (binding.address != address) {
+      binding.address = address;
+      current_graphics_root_up_to_date_ &= ~(1u << root_parameter);
+    } else if (current_graphics_root_up_to_date_ & (1u << root_parameter)) {
+      // The bound root CBV already points at these bytes: no set at all.
+      ++l117_counters_.cb_root_sets_saved;
+    }
+  };
   if (!cbuffer_binding_system_.up_to_date) {
-    uint8_t* system_constants = constant_buffer_pool_->Request(
-        frame_current_, sizeof(system_constants_), D3D12_CONSTANT_BUFFER_DATA_PLACEMENT_ALIGNMENT,
-        nullptr, nullptr, &cbuffer_binding_system_.address);
-    if (system_constants == nullptr) {
-      return false;
-    }
-    std::memcpy(system_constants, &system_constants_, sizeof(system_constants_));
-    ++packet_counters_.cb_uploads;
-    packet_counters_.cb_upload_bytes += sizeof(system_constants_);
-    cbuffer_binding_system_.up_to_date = true;
-    current_graphics_root_up_to_date_ &= ~(1u << root_parameter_system_constants);
-  }
-  if (!cbuffer_binding_float_vertex_.up_to_date) {
-    // Even if the shader doesn't need any float constants, a valid binding must
-    // still be provided, so if the first draw in the frame with the current
-    // root signature doesn't have float constants at all, still allocate an
-    // empty buffer.
-    uint8_t* float_constants = constant_buffer_pool_->Request(
-        frame_current_, sizeof(float) * 4 * std::max(float_constant_count_vertex, uint32_t(1)),
-        D3D12_CONSTANT_BUFFER_DATA_PLACEMENT_ALIGNMENT, nullptr, nullptr,
-        &cbuffer_binding_float_vertex_.address);
-    if (float_constants == nullptr) {
-      return false;
-    }
-    for (uint32_t i = 0; i < 4; ++i) {
-      uint64_t float_constant_map_entry = float_constant_map_vertex.float_bitmap[i];
-      uint32_t float_constant_index;
-      while (rex::bit_scan_forward(float_constant_map_entry, &float_constant_index)) {
-        float_constant_map_entry &= ~(1ull << float_constant_index);
-        std::memcpy(
-            float_constants,
-            &regs[XE_GPU_REG_SHADER_CONSTANT_000_X + (i << 8) + (float_constant_index << 2)],
-            4 * sizeof(float));
-        float_constants += 4 * sizeof(float);
+    uint64_t cb_hash = 0;
+    uint64_t cb_address = 0;
+    if (cb_l117 && CbL117TryReuse(CbL117Kind::kSystem, &system_constants_,
+                                  uint32_t(sizeof(system_constants_)), &cb_hash, &cb_address)) {
+      cb_l117_rebind(cbuffer_binding_system_, cb_address, root_parameter_system_constants);
+    } else {
+      uint8_t* system_constants = constant_buffer_pool_->Request(
+          frame_current_, sizeof(system_constants_), D3D12_CONSTANT_BUFFER_DATA_PLACEMENT_ALIGNMENT,
+          nullptr, nullptr, &cbuffer_binding_system_.address);
+      if (system_constants == nullptr) {
+        return false;
       }
+      std::memcpy(system_constants, &system_constants_, sizeof(system_constants_));
+      if (cb_l117) {
+        CbL117StoreUpload(CbL117Kind::kSystem, &system_constants_,
+                          uint32_t(sizeof(system_constants_)), cb_hash,
+                          cbuffer_binding_system_.address);
+      }
+      ++packet_counters_.cb_uploads;
+      packet_counters_.cb_upload_bytes += sizeof(system_constants_);
+      ++l117_counters_.cb_uploads[size_t(CbL117Kind::kSystem)];
+      current_graphics_root_up_to_date_ &= ~(1u << root_parameter_system_constants);
+    }
+    cbuffer_binding_system_.up_to_date = true;
+  }
+  // Packs the float constants of a map into cb_pack_scratch_ (L1 only);
+  // returns the byte count.
+  auto cb_l117_pack_floats = [this, &regs](const Shader::ConstantRegisterMap& map,
+                                           uint32_t first_register) -> uint32_t {
+    uint8_t* out = cb_pack_scratch_.data();
+    uint32_t size = 0;
+    for (uint32_t i = 0; i < 4; ++i) {
+      uint64_t entry = map.float_bitmap[i];
+      uint32_t index;
+      while (rex::bit_scan_forward(entry, &index)) {
+        entry &= ~(1ull << index);
+        std::memcpy(out + size, &regs[first_register + (i << 8) + (index << 2)], 4 * sizeof(float));
+        size += 4 * sizeof(float);
+      }
+    }
+    return size;
+  };
+  if (!cbuffer_binding_float_vertex_.up_to_date) {
+    // M11 l117 L1: a float map without constants gets a placeholder buffer
+    // (never reused: its bytes are not defined).
+    uint32_t cb_size = 0;
+    uint64_t cb_hash = 0;
+    uint64_t cb_address = 0;
+    bool cb_reused = false;
+    if (cb_l117) {
+      if (float_constant_count_vertex) {
+        cb_size = cb_l117_pack_floats(float_constant_map_vertex, XE_GPU_REG_SHADER_CONSTANT_000_X);
+        cb_reused = CbL117TryReuse(CbL117Kind::kFloatVertex, cb_pack_scratch_.data(), cb_size,
+                                   &cb_hash, &cb_address);
+      } else {
+        ++l117_counters_.cb_considered[size_t(CbL117Kind::kFloatVertex)];
+        ++l117_counters_.cb_refuse[size_t(CbL117Refuse::kEmpty)];
+      }
+    }
+    if (cb_reused) {
+      cb_l117_rebind(cbuffer_binding_float_vertex_, cb_address,
+                     root_parameter_float_constants_vertex);
+    } else {
+      // Even if the shader doesn't need any float constants, a valid binding
+      // must still be provided, so if the first draw in the frame with the
+      // current root signature doesn't have float constants at all, still
+      // allocate an empty buffer.
+      uint8_t* float_constants = constant_buffer_pool_->Request(
+          frame_current_, sizeof(float) * 4 * std::max(float_constant_count_vertex, uint32_t(1)),
+          D3D12_CONSTANT_BUFFER_DATA_PLACEMENT_ALIGNMENT, nullptr, nullptr,
+          &cbuffer_binding_float_vertex_.address);
+      if (float_constants == nullptr) {
+        return false;
+      }
+      if (cb_size) {
+        std::memcpy(float_constants, cb_pack_scratch_.data(), cb_size);
+        CbL117StoreUpload(CbL117Kind::kFloatVertex, cb_pack_scratch_.data(), cb_size, cb_hash,
+                          cbuffer_binding_float_vertex_.address);
+      } else {
+        for (uint32_t i = 0; i < 4; ++i) {
+          uint64_t float_constant_map_entry = float_constant_map_vertex.float_bitmap[i];
+          uint32_t float_constant_index;
+          while (rex::bit_scan_forward(float_constant_map_entry, &float_constant_index)) {
+            float_constant_map_entry &= ~(1ull << float_constant_index);
+            std::memcpy(
+                float_constants,
+                &regs[XE_GPU_REG_SHADER_CONSTANT_000_X + (i << 8) + (float_constant_index << 2)],
+                4 * sizeof(float));
+            float_constants += 4 * sizeof(float);
+          }
+        }
+      }
+      current_graphics_root_up_to_date_ &= ~(1u << root_parameter_float_constants_vertex);
+      ++packet_counters_.cb_uploads;
+      packet_counters_.cb_upload_bytes +=
+          sizeof(float) * 4 * std::max(float_constant_count_vertex, uint32_t(1));
+      ++l117_counters_.cb_uploads[size_t(CbL117Kind::kFloatVertex)];
     }
     if (reg_skip_verify_) {
       // M11 l100: an upload the skip would have avoided must repeat the bytes.
@@ -9439,34 +9697,59 @@ bool D3D12CommandProcessor::UpdateBindings(const D3D12Shader* vertex_shader,
                          l100_counters_);
     }
     cbuffer_binding_float_vertex_.up_to_date = true;
-    current_graphics_root_up_to_date_ &= ~(1u << root_parameter_float_constants_vertex);
-    ++packet_counters_.cb_uploads;
-    packet_counters_.cb_upload_bytes +=
-        sizeof(float) * 4 * std::max(float_constant_count_vertex, uint32_t(1));
   }
   if (!cbuffer_binding_float_pixel_.up_to_date) {
-    uint8_t* float_constants = constant_buffer_pool_->Request(
-        frame_current_, sizeof(float) * 4 * std::max(float_constant_count_pixel, uint32_t(1)),
-        D3D12_CONSTANT_BUFFER_DATA_PLACEMENT_ALIGNMENT, nullptr, nullptr,
-        &cbuffer_binding_float_pixel_.address);
-    if (float_constants == nullptr) {
-      return false;
+    uint32_t cb_size = 0;
+    uint64_t cb_hash = 0;
+    uint64_t cb_address = 0;
+    bool cb_reused = false;
+    if (cb_l117) {
+      if (pixel_shader != nullptr && float_constant_count_pixel) {
+        cb_size = cb_l117_pack_floats(pixel_shader->constant_register_map(),
+                                      XE_GPU_REG_SHADER_CONSTANT_256_X);
+        cb_reused = CbL117TryReuse(CbL117Kind::kFloatPixel, cb_pack_scratch_.data(), cb_size,
+                                   &cb_hash, &cb_address);
+      } else {
+        ++l117_counters_.cb_considered[size_t(CbL117Kind::kFloatPixel)];
+        ++l117_counters_.cb_refuse[size_t(CbL117Refuse::kEmpty)];
+      }
     }
-    if (pixel_shader != nullptr) {
-      const Shader::ConstantRegisterMap& float_constant_map_pixel =
-          pixel_shader->constant_register_map();
-      for (uint32_t i = 0; i < 4; ++i) {
-        uint64_t float_constant_map_entry = float_constant_map_pixel.float_bitmap[i];
-        uint32_t float_constant_index;
-        while (rex::bit_scan_forward(float_constant_map_entry, &float_constant_index)) {
-          float_constant_map_entry &= ~(1ull << float_constant_index);
-          std::memcpy(
-              float_constants,
-              &regs[XE_GPU_REG_SHADER_CONSTANT_256_X + (i << 8) + (float_constant_index << 2)],
-              4 * sizeof(float));
-          float_constants += 4 * sizeof(float);
+    if (cb_reused) {
+      cb_l117_rebind(cbuffer_binding_float_pixel_, cb_address,
+                     root_parameter_float_constants_pixel);
+    } else {
+      uint8_t* float_constants = constant_buffer_pool_->Request(
+          frame_current_, sizeof(float) * 4 * std::max(float_constant_count_pixel, uint32_t(1)),
+          D3D12_CONSTANT_BUFFER_DATA_PLACEMENT_ALIGNMENT, nullptr, nullptr,
+          &cbuffer_binding_float_pixel_.address);
+      if (float_constants == nullptr) {
+        return false;
+      }
+      if (cb_size) {
+        std::memcpy(float_constants, cb_pack_scratch_.data(), cb_size);
+        CbL117StoreUpload(CbL117Kind::kFloatPixel, cb_pack_scratch_.data(), cb_size, cb_hash,
+                          cbuffer_binding_float_pixel_.address);
+      } else if (pixel_shader != nullptr) {
+        const Shader::ConstantRegisterMap& float_constant_map_pixel =
+            pixel_shader->constant_register_map();
+        for (uint32_t i = 0; i < 4; ++i) {
+          uint64_t float_constant_map_entry = float_constant_map_pixel.float_bitmap[i];
+          uint32_t float_constant_index;
+          while (rex::bit_scan_forward(float_constant_map_entry, &float_constant_index)) {
+            float_constant_map_entry &= ~(1ull << float_constant_index);
+            std::memcpy(
+                float_constants,
+                &regs[XE_GPU_REG_SHADER_CONSTANT_256_X + (i << 8) + (float_constant_index << 2)],
+                4 * sizeof(float));
+            float_constants += 4 * sizeof(float);
+          }
         }
       }
+      current_graphics_root_up_to_date_ &= ~(1u << root_parameter_float_constants_pixel);
+      ++packet_counters_.cb_uploads;
+      packet_counters_.cb_upload_bytes +=
+          sizeof(float) * 4 * std::max(float_constant_count_pixel, uint32_t(1));
+      ++l117_counters_.cb_uploads[size_t(CbL117Kind::kFloatPixel)];
     }
     if (reg_skip_verify_) {
       const size_t size = pixel_shader != nullptr
@@ -9479,21 +9762,32 @@ bool D3D12CommandProcessor::UpdateBindings(const D3D12Shader* vertex_shader,
                          l100_counters_);
     }
     cbuffer_binding_float_pixel_.up_to_date = true;
-    current_graphics_root_up_to_date_ &= ~(1u << root_parameter_float_constants_pixel);
-    ++packet_counters_.cb_uploads;
-    packet_counters_.cb_upload_bytes +=
-        sizeof(float) * 4 * std::max(float_constant_count_pixel, uint32_t(1));
   }
   if (!cbuffer_binding_bool_loop_.up_to_date) {
     constexpr uint32_t kBoolLoopConstantsSize = (8 + 32) * sizeof(uint32_t);
-    uint8_t* bool_loop_constants = constant_buffer_pool_->Request(
-        frame_current_, kBoolLoopConstantsSize, D3D12_CONSTANT_BUFFER_DATA_PLACEMENT_ALIGNMENT,
-        nullptr, nullptr, &cbuffer_binding_bool_loop_.address);
-    if (bool_loop_constants == nullptr) {
-      return false;
+    const uint32_t* bool_loop_source = &regs[XE_GPU_REG_SHADER_CONSTANT_BOOL_000_031];
+    uint64_t cb_hash = 0;
+    uint64_t cb_address = 0;
+    if (cb_l117 && CbL117TryReuse(CbL117Kind::kBoolLoop, bool_loop_source, kBoolLoopConstantsSize,
+                                  &cb_hash, &cb_address)) {
+      cb_l117_rebind(cbuffer_binding_bool_loop_, cb_address, root_parameter_bool_loop_constants);
+    } else {
+      uint8_t* bool_loop_constants = constant_buffer_pool_->Request(
+          frame_current_, kBoolLoopConstantsSize, D3D12_CONSTANT_BUFFER_DATA_PLACEMENT_ALIGNMENT,
+          nullptr, nullptr, &cbuffer_binding_bool_loop_.address);
+      if (bool_loop_constants == nullptr) {
+        return false;
+      }
+      std::memcpy(bool_loop_constants, bool_loop_source, kBoolLoopConstantsSize);
+      if (cb_l117) {
+        CbL117StoreUpload(CbL117Kind::kBoolLoop, bool_loop_source, kBoolLoopConstantsSize, cb_hash,
+                          cbuffer_binding_bool_loop_.address);
+      }
+      current_graphics_root_up_to_date_ &= ~(1u << root_parameter_bool_loop_constants);
+      ++packet_counters_.cb_uploads;
+      packet_counters_.cb_upload_bytes += kBoolLoopConstantsSize;
+      ++l117_counters_.cb_uploads[size_t(CbL117Kind::kBoolLoop)];
     }
-    std::memcpy(bool_loop_constants, &regs[XE_GPU_REG_SHADER_CONSTANT_BOOL_000_031],
-                kBoolLoopConstantsSize);
     if (reg_skip_verify_) {
       NoteConstantUpload(CbKind::kBoolLoop,
                          cb_skip_verifier_->OnUploadClassified(
@@ -9502,23 +9796,63 @@ bool D3D12CommandProcessor::UpdateBindings(const D3D12Shader* vertex_shader,
                          l100_counters_);
     }
     cbuffer_binding_bool_loop_.up_to_date = true;
-    current_graphics_root_up_to_date_ &= ~(1u << root_parameter_bool_loop_constants);
-    ++packet_counters_.cb_uploads;
-    packet_counters_.cb_upload_bytes += kBoolLoopConstantsSize;
   }
   if (!cbuffer_binding_fetch_.up_to_date) {
     constexpr uint32_t kFetchConstantsSize = 32 * 6 * sizeof(uint32_t);
-    uint8_t* fetch_constants = constant_buffer_pool_->Request(
-        frame_current_, kFetchConstantsSize, D3D12_CONSTANT_BUFFER_DATA_PLACEMENT_ALIGNMENT,
-        nullptr, nullptr, &cbuffer_binding_fetch_.address);
-    if (fetch_constants == nullptr) {
-      return false;
+    const uint32_t* fetch_source = &regs[XE_GPU_REG_SHADER_CONSTANT_FETCH_00_0];
+    // M11 l117 L1: the shaders read the fetch constant buffer only through
+    // vertex fetches; the bound buffer stays valid for a draw none of whose
+    // vertex fetch slots changed since its upload in this frame. The buffer
+    // stays out of date, so every later draw checks again.
+    bool fetch_reused = false;
+    bool fetch_track_upload = false;
+    if (cb_l117) {
+      ++l117_counters_.cb_considered[size_t(CbL117Kind::kFetch)];
+      const VfetchMask used = VfetchMaskFromBitmaps(
+          vertex_shader->constant_register_map().vertex_fetch_bitmap,
+          pixel_shader != nullptr ? pixel_shader->constant_register_map().vertex_fetch_bitmap
+                                  : nullptr);
+      CbL117Refuse refuse = CbL117Refuse::kNew;
+      if (fetch_cb_tracker_.Decide(used, frame_current_, &refuse) == CbMemoResult::kHit) {
+        ++l117_counters_.cb_would[size_t(CbL117Kind::kFetch)];
+        if (l117_options_.cb_reuse_verify) {
+          ++l117_counters_.cb_verified[size_t(CbL117Kind::kFetch)];
+          if (!UsedVfetchDwordsEqual(fetch_source, fetch_cb_shadow_.data(), used)) {
+            ++l117_counters_.cb_mismatch[size_t(CbL117Kind::kFetch)];
+          }
+        } else {
+          ++l117_counters_.cb_reused[size_t(CbL117Kind::kFetch)];
+          fetch_reused = true;
+          if (current_graphics_root_up_to_date_ & (1u << root_parameter_fetch_constants)) {
+            ++l117_counters_.cb_root_sets_saved;
+          }
+        }
+      } else {
+        ++l117_counters_.cb_refuse[size_t(refuse)];
+        fetch_track_upload = true;
+      }
     }
-    std::memcpy(fetch_constants, &regs[XE_GPU_REG_SHADER_CONSTANT_FETCH_00_0], kFetchConstantsSize);
-    cbuffer_binding_fetch_.up_to_date = true;
-    current_graphics_root_up_to_date_ &= ~(1u << root_parameter_fetch_constants);
-    ++packet_counters_.cb_uploads;
-    packet_counters_.cb_upload_bytes += kFetchConstantsSize;
+    if (!fetch_reused) {
+      uint8_t* fetch_constants = constant_buffer_pool_->Request(
+          frame_current_, kFetchConstantsSize, D3D12_CONSTANT_BUFFER_DATA_PLACEMENT_ALIGNMENT,
+          nullptr, nullptr, &cbuffer_binding_fetch_.address);
+      if (fetch_constants == nullptr) {
+        return false;
+      }
+      std::memcpy(fetch_constants, fetch_source, kFetchConstantsSize);
+      if (fetch_track_upload) {
+        // The buffer the lever binds (or would bind) from now on.
+        fetch_cb_tracker_.OnUpload(frame_current_);
+        if (l117_options_.cb_reuse_verify) {
+          std::memcpy(fetch_cb_shadow_.data(), fetch_source, kFetchConstantsSize);
+        }
+      }
+      cbuffer_binding_fetch_.up_to_date = true;
+      current_graphics_root_up_to_date_ &= ~(1u << root_parameter_fetch_constants);
+      ++packet_counters_.cb_uploads;
+      packet_counters_.cb_upload_bytes += kFetchConstantsSize;
+      ++l117_counters_.cb_uploads[size_t(CbL117Kind::kFetch)];
+    }
   }
 
   //

@@ -60,6 +60,7 @@ add_executable(unit_tests
     graphics/cp_packet_census_test.cpp
     graphics/cp_l100_levers_test.cpp
     graphics/cp_l101_levers_test.cpp
+    graphics/cp_l117_levers_test.cpp
     graphics/gpu_category_timing_test.cpp
     graphics/transfer_census_test.cpp
     graphics/transfer_elision_test.cpp

@@ -218,22 +218,39 @@ TEST_CASE("Play state: thin frames", "[perf][play_state][l116]") {
   CHECK_FALSE(d.OnFrame(in).thin);
   in.state = PlayState::kUnfocused;
   CHECK_FALSE(d.OnFrame(in).thin);
-  // The line budget: 20 per minute, the rest counted.
+  // l117: a GPU time of exactly 0 in play is missing timing: not thin, counted.
   in.state = PlayState::kPlay;
+  {
+    const rex::perf::ThinStep zero = d.OnFrame(in);
+    CHECK_FALSE(zero.thin);
+    CHECK_FALSE(zero.by_gpu);
+    in.gpu_us = 1;
+    CHECK(d.OnFrame(in).by_gpu);  // 1 us is real timing
+    in.gpu_us = 0;
+    in.draws = 999;
+    const rex::perf::ThinStep zero_draws = d.OnFrame(in);
+    CHECK(zero_draws.thin);  // thin by draws still counts
+    CHECK(zero_draws.by_draws);
+    CHECK_FALSE(zero_draws.by_gpu);
+    in.draws = 4000;
+  }
+  // The line budget: 20 per minute, the rest counted.
+  in.gpu_us = 100;
   in.ui_cap = true;
   uint32_t logged = 0;
   for (int i = 0; i < 50; ++i) {
     logged += d.OnFrame(in).log ? 1 : 0;
   }
-  CHECK(logged == rex::perf::kThinLinesPerMinute - 3);
+  CHECK(logged == rex::perf::kThinLinesPerMinute - 5);
   const rex::perf::ThinMinute m = d.TakeMinute();
-  CHECK(m.thin == 53);
+  CHECK(m.thin == 55);
   CHECK(m.logged == 20);
-  CHECK(m.suppressed == 33);
-  CHECK(m.by_gpu == 52);
-  CHECK(m.by_draws == 2);
+  CHECK(m.suppressed == 35);
+  CHECK(m.by_gpu == 53);
+  CHECK(m.by_draws == 3);
   CHECK(m.settling == 1);
   CHECK(m.ui_cap == 50);
+  CHECK(m.gpu_zero == 2);
   CHECK(d.TakeMinute().thin == 0);
   CHECK(d.OnFrame(in).log);  // a new minute
 }
@@ -334,7 +351,7 @@ TEST_CASE("Play state: luminance sample and isolated black frames", "[perf][play
         "MCLA_THIN v=1 kind=minute thin=0 logged=0 suppressed=0 by_gpu=0 by_draws=0 settling=0 "
         "ui_cap=0 swaps=0 swap_written=0 repeat_presents=0 swap_unknown=0 black_probe=1 "
         "black_checked=0 black_unchecked=0 black_samples=0 black=0 gpu_ms_lt=1 draws_pct_lt=25 "
-        "lines_max=20");
+        "lines_max=20 gpu_zero=0");
 }
 
 TEST_CASE("Play state: the host entry points", "[perf][play_state][l116]") {
