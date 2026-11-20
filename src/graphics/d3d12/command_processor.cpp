@@ -34,7 +34,9 @@
 #include <rex/graphics/xenos.h>
 #include <rex/kernel/xboxkrnl/video.h>
 #include <rex/logging.h>
+#include <rex/math.h>
 #include <rex/memory/utils.h>
+#include <rex/system/watch_census.h>
 #include <rex/system/xmemory.h>
 #include <rex/thread.h>
 #include <rex/ui/d3d12/d3d12_presenter.h>
@@ -2230,6 +2232,16 @@ bool D3D12CommandProcessor::SetupContext() {
 
   // M11 l96: the cost of the clock sources on this system (MCLA_CLOCK).
   LogCpClockBench();
+
+  // M11 l119: the protection fault round trip on this system, once per
+  // process (MCLA_FAULT_PROBE; a private scratch page and the probe's own
+  // first-in-chain vectored handler; guest memory is never touched).
+  if (REXCVAR_GET(mcla_fault_probe)) {
+    static std::atomic<bool> fault_probe_done{false};
+    if (!fault_probe_done.exchange(true)) {
+      REXGPU_INFO("MCLA_FAULT_PROBE v=1 {}", rex::memory::watch_census::RunFaultProbe(2000));
+    }
+  }
 
   return true;
 }
@@ -4946,6 +4958,26 @@ void D3D12CommandProcessor::PerfSplitEmit(const std::string& reason) {
     // M11 l118: the vertex-slot skips of the same window.
     REXGPU_INFO("{}", FormatVbLine(reason, window.seq, vb_previous_, vb_counters_, vb_validate_));
     vb_previous_ = vb_counters_;
+  }
+  if (shared_memory_) {
+    // M11 l119: shared-memory requests, uploads, protection calls, faults and
+    // the census of the same window (MCLA_VB above holds the vertex slots).
+    shm::LineOptions options;
+    options.census = shared_memory_->ShmCensusOn();
+    options.single_fast = REXCVAR_GET(shared_memory_single_range_fast);
+    options.invalidate_unwatched = REXCVAR_GET(memory_invalidate_unwatched);
+    options.page_size_log2 = uint32_t(rex::log2_ceil(uint32_t(rex::memory::page_size())));
+    if (!shm_config_logged_ || options.census != shm_options_logged_.census ||
+        options.single_fast != shm_options_logged_.single_fast ||
+        options.invalidate_unwatched != shm_options_logged_.invalidate_unwatched) {
+      REXGPU_INFO("{}", shm::FormatShmConfigLine(options, frame_current_));
+      shm_options_logged_ = options;
+      shm_config_logged_ = true;
+    }
+    const shm::Counters snapshot = shared_memory_->ShmSnapshot();
+    REXGPU_INFO("{}", shm::FormatShmLine(reason, window.seq, shm_previous_, snapshot,
+                                         window.tsc_mhz, options));
+    shm_previous_ = snapshot;
   }
   {
     // M11 l117: constant buffer reuse, index buffer view cache and narrow

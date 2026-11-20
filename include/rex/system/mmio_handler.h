@@ -68,6 +68,26 @@ struct MemoryAccessDiagnosticSnapshot {
   // Unprotect episodes whose optional gap classification could not acquire the
   // alias heap mutex immediately. Legacy protection behavior still executes.
   uint64_t watch_disarm_gap_lock_misses = 0;
+  // M11 l119 (MCLA_SHM v=1). TSC ticks of the watch protection calls, summed
+  // without truncation (since l119 watch_arm_us, watch_disarm_us and
+  // watch_arm_lock_wait_us are derived from ticks with a TSC rate calibrated
+  // since the Memory was created, so they are no longer truncated per call),
+  // and the system pages the calls covered.
+  uint64_t watch_arm_ticks = 0;
+  uint64_t watch_disarm_ticks = 0;
+  uint64_t watch_arm_pages = 0;
+  uint64_t watch_disarm_pages = 0;
+  // Handled non-MMIO write faults by faulting thread class (watch_census
+  // ThreadClass: 0 command processor, 1 render thread, 2 other) and, while
+  // mcla_shm_census is on, their handler TSC ticks (excluding the OS/Wine
+  // exception dispatch).
+  uint64_t write_fault_class_count[3] = {};
+  uint64_t write_fault_class_ticks[3] = {};
+  // M11 l119 M3 (memory_invalidate_unwatched): guest protect-to-writable,
+  // decommit and release calls that invalidated a range with no watch armed,
+  // and the system pages of those ranges.
+  uint64_t unwatched_invalidation_calls = 0;
+  uint64_t unwatched_invalidation_pages = 0;
 };
 
 // NOTE: only one can exist at a time!
@@ -138,6 +158,9 @@ class MMIOHandler {
   std::atomic<uint64_t> write_fault_query_us_{0};
   std::atomic<uint64_t> write_fault_callback_us_{0};
   std::atomic<uint64_t> write_fault_already_cleared_count_{0};
+  // M11 l119: by faulting thread class (see MemoryAccessDiagnosticSnapshot).
+  std::atomic<uint64_t> write_fault_class_count_[3] = {};
+  std::atomic<uint64_t> write_fault_class_ticks_[3] = {};
 
   struct DecodedLoadStore {
     // Matches the Xn/Wn register number for 0 reads and ignored writes in many

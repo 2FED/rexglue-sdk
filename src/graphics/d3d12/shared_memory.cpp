@@ -373,6 +373,10 @@ bool D3D12SharedMemory::AllocateSparseHostGpuMemoryRange(uint32_t offset_allocat
   return true;
 }
 
+uint64_t D3D12SharedMemory::ShmCensusSubmission() const {
+  return command_processor_.GetCurrentSubmission();
+}
+
 bool D3D12SharedMemory::UploadRanges(
     const std::vector<std::pair<uint32_t, uint32_t>>& upload_page_ranges) {
   if (upload_page_ranges.empty()) {
@@ -380,8 +384,21 @@ bool D3D12SharedMemory::UploadRanges(
   }
   // M11 l105 (MCLA_GPU_CAT).
   GpuCatScope gpu_cat_scope(command_processor_, GpuCat::kSharedMemoryUpload);
+  // M11 l119 (MCLA_SHM): the sampled split of this call (null when not timed).
+  shm::Counters* timing = ShmUploadTiming();
+  uint64_t mark = timing ? rex::perf::ReadTsc() : 0;
+  const auto lap = [&](uint64_t& ticks) {
+    if (timing) {
+      const uint64_t now = rex::perf::ReadTsc();
+      ticks += now - mark;
+      mark = now;
+    }
+  };
   CommitUAVWritesAndTransitionBuffer(D3D12_RESOURCE_STATE_COPY_DEST);
   command_processor_.SubmitBarriers();
+  if (timing) {
+    lap(timing->barrier_ticks);
+  }
   auto& command_list = command_processor_.GetDeferredCommandList();
   for (auto upload_range : upload_page_ranges) {
     uint32_t upload_range_start = upload_range.first;
@@ -399,14 +416,32 @@ bool D3D12SharedMemory::UploadRanges(
         REXGPU_ERROR("Shared memory: Failed to get an upload buffer");
         return false;
       }
+      if (timing) {
+        lap(timing->pool_ticks);
+      }
       MakeRangeValid(upload_range_start << page_size_log2(), uint32_t(upload_buffer_size), false);
-      std::memcpy(upload_buffer_mapping,
-                  memory().TranslatePhysical(upload_range_start << page_size_log2()),
-                  upload_buffer_size);
+      if (timing) {
+        lap(timing->valid_ticks);
+      }
+      const uint8_t* upload_source =
+          memory().TranslatePhysical(upload_range_start << page_size_log2());
+      std::memcpy(upload_buffer_mapping, upload_source, upload_buffer_size);
+      if (timing) {
+        lap(timing->memcpy_ticks);
+      }
+      uint32_t upload_buffer_pages = uint32_t(upload_buffer_size >> page_size_log2());
+      // M11 l119 (MCLA_SHM census): sampled pages hashed from the source,
+      // which is in the cache right after the copy (not timed).
+      ShmHashUploadedPages(upload_range_start, upload_buffer_pages, upload_source);
+      if (timing) {
+        mark = rex::perf::ReadTsc();
+      }
       command_list.D3DCopyBufferRegion(buffer_, upload_range_start << page_size_log2(),
                                        upload_buffer, UINT64(upload_buffer_offset),
                                        UINT64(upload_buffer_size));
-      uint32_t upload_buffer_pages = uint32_t(upload_buffer_size >> page_size_log2());
+      if (timing) {
+        lap(timing->rec_ticks);
+      }
       upload_range_start += upload_buffer_pages;
       upload_range_length -= upload_buffer_pages;
     }

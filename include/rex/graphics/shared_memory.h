@@ -13,17 +13,22 @@
 #include <atomic>
 #include <chrono>
 #include <cstdint>
+#include <memory>
 #include <mutex>
 #include <string>
 #include <string_view>
 #include <utility>
 #include <vector>
 
+#include <rex/graphics/util/shm_census.h>
 #include <rex/memory.h>
 #include <rex/perf/perf_split.h>
 #include <rex/system/watch_census.h>
 #include <rex/thread.h>
 #include <rex/thread/mutex.h>
+
+// M11 l119 (shared_memory.cpp): the exact single-range request fast path.
+REXCVAR_DECLARE(bool, shared_memory_single_range_fast);
 
 namespace rex::graphics {
 
@@ -83,6 +88,14 @@ class SharedMemory {
                                 bool reset);
   // memory_watch_probes at an F10 mark: the fields of the probe line.
   std::string WatchCensusProbes();
+
+  // M11 l119 (MCLA_SHM v=1): the cumulative shared-memory counters (requests,
+  // uploads, invalidations, the memory side's protection calls and faults, the
+  // census). Command processor thread (the request counters are its own).
+  shm::Counters ShmSnapshot() const;
+  // Whether the census (mcla_shm_census) is on, as latched at the last frame
+  // end.
+  bool ShmCensusOn() const { return shm_census_on_.load(std::memory_order_relaxed); }
 
   virtual ~SharedMemory();
   // Call in the implementation-specific ClearCache.
@@ -210,6 +223,15 @@ class SharedMemory {
   virtual bool UploadRanges(
       const std::vector<std::pair<uint32_t, uint32_t>>& upload_page_ranges) = 0;
 
+  // M11 l119 (MCLA_SHM) hooks for the implementation's UploadRanges, valid
+  // during the call on the command processor thread: the sampled timing
+  // counters (null when this call is not timed) and the census hashing of
+  // the uploaded bytes (no-op unless the census is on).
+  shm::Counters* ShmUploadTiming() { return shm_upload_timed_ ? &shm_ : nullptr; }
+  void ShmHashUploadedPages(uint32_t page_first, uint32_t page_count, const uint8_t* source);
+  // The current submission for the census's first-touch stamps (0: none).
+  virtual uint64_t ShmCensusSubmission() const { return 0; }
+
   const std::vector<std::pair<uint32_t, uint32_t>>& trace_download_ranges() {
     return trace_download_ranges_;
   }
@@ -302,6 +324,40 @@ class SharedMemory {
     uint64_t ahead_lock_misses = 0;
   };
   WatchCensus census_;
+
+  // M11 l119 (MCLA_SHM). Command processor thread only, except where noted.
+  shm::Counters shm_;
+  bool shm_upload_timed_ = false;
+  bool shm_hashing_ = false;
+  uint32_t shm_upload_sample_ = 0;
+  // Written under the global lock by any thread (fault and kernel paths).
+  std::atomic<uint64_t> shm_inval_calls_{0};
+  std::atomic<uint64_t> shm_inval_req_pages_{0};
+  std::atomic<uint64_t> shm_inval_pages_{0};
+  std::atomic<uint64_t> shm_inval_exact_calls_{0};
+  std::atomic<uint64_t> shm_inval_exact_pages_{0};
+  std::atomic<uint64_t> shm_hot_faults_{0};
+  std::atomic<uint64_t> shm_req_offthread_{0};
+  // Census state: allocated when the census is first switched on, never freed
+  // before shutdown. history and faulted are read and written under the global
+  // lock; touch, gpu and page_hash only by the command processor thread.
+  std::atomic<bool> shm_census_on_{false};
+  std::vector<uint32_t> shm_touch_;
+  std::vector<uint32_t> shm_gpu_;
+  std::vector<uint64_t> shm_page_hash_;
+  // Per 256 KiB block: the faulted-in-frame bits of the last 8 closed frames.
+  // Relaxed atomics so the command processor classifies requests without the
+  // lock; advanced under the lock at each frame end.
+  std::unique_ptr<std::atomic<uint8_t>[]> shm_history_;
+  uint32_t shm_history_blocks_ = 0;
+  std::vector<uint64_t> shm_faulted_;  // per block bit, the open frame (global lock)
+  void ShmCensusFrameEnd();
+  bool ShmHotBlock(uint32_t block) const {
+    return block < shm_history_blocks_ &&
+           shm::IsHotHistory(shm_history_[block].load(std::memory_order_relaxed));
+  }
+  void ShmStampPages(std::vector<uint32_t>& stamps, uint32_t start, uint32_t length,
+                     uint32_t stamp);
   void ResetCensusWindow(bool clear_lock_counters);
   void ClearCensusShadowsLocked();
   // Step 2 under the global lock: extends upload_ranges_ in place.

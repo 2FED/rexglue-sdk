@@ -20,7 +20,9 @@
 #include <rex/bit.h>
 #include <rex/dbg.h>
 #include <rex/graphics/shared_memory.h>
+#include <rex/graphics/util/shm_census.h>
 #include <rex/graphics/util/vb_slot_check.h>
+#include <rex/hash.h>
 #include <rex/math.h>
 #include <rex/memory.h>
 #include <rex/thread.h>
@@ -37,6 +39,13 @@ REXCVAR_DEFINE_INT32(shared_memory_upload_ahead_pages, 0, "GPU",
     .validator([](std::string_view value) {
       return value == "0" || value == "16" || value == "64";
     })
+    .lifecycle(rex::cvar::Lifecycle::kHotReload);
+
+REXCVAR_DEFINE_BOOL(shared_memory_single_range_fast, true, "GPU",
+                    "M11 l119: a request of one range skips the per-thread vector, the sort "
+                    "and the merge of the general path (exact: the same ranges, validity "
+                    "check and uploads; tests/unit/graphics/shm_census_test.cpp). false = the "
+                    "general path for every request (A/B)")
     .lifecycle(rex::cvar::Lifecycle::kHotReload);
 
 namespace rex::graphics {
@@ -471,6 +480,18 @@ void SharedMemory::RangeWrittenByGpu(uint32_t start, uint32_t length) {
   // the texture.
   FireWatches(page_first, page_last, true);
 
+  // M11 l119 (MCLA_SHM census, command processor thread): GPU-written in this
+  // submission, and the host copy no longer holds the pages' last upload.
+  if (shm_census_on_.load(std::memory_order_relaxed) &&
+      census_thread_id_.load(std::memory_order_relaxed) ==
+          rex::thread::current_thread_system_id()) {
+    ShmStampPages(shm_gpu_, start, length, shm::SubmissionStamp(ShmCensusSubmission()));
+    if (shm_page_hash_.size() == (kBufferSize >> page_size_log2_)) {
+      std::fill(shm_page_hash_.begin() + page_first, shm_page_hash_.begin() + page_last + 1,
+                uint64_t(0));
+    }
+  }
+
   // Mark the range as valid (so pages are not reuploaded until modified by the
   // CPU) and watch it so the CPU can reuse it and this will be caught.
   MakeRangeValid(start, length, true);
@@ -498,6 +519,11 @@ void SharedMemory::MakeRangeValid(uint32_t start, uint32_t length, bool written_
   // shadow (whether upload-ahead would already have uploaded this range).
   const bool census = CensusCounting();
   bool shadow_covered[2] = {false, false};
+  // M11 l119 (MCLA_SHM census): arm calls of hot blocks.
+  const bool shm_census =
+      shm_census_on_.load(std::memory_order_relaxed) &&
+      census_thread_id_.load(std::memory_order_relaxed) == rex::thread::current_thread_system_id();
+  bool shm_hot = false;
 
   {
     auto global_lock = global_critical_region_.Acquire();
@@ -529,6 +555,9 @@ void SharedMemory::MakeRangeValid(uint32_t start, uint32_t length, bool written_
     }
     CountValidPagesLocked(memory(), valid_page_first, valid_page_last, written_by_gpu,
                           kBufferSize >> page_size_log2_, page_size_log2_);
+    if (shm_census) {
+      shm_hot = ShmHotBlock(valid_block_first);
+    }
   }
 
   memory::WatchArmResult arm;
@@ -536,7 +565,10 @@ void SharedMemory::MakeRangeValid(uint32_t start, uint32_t length, bool written_
     memory().EnablePhysicalMemoryAccessCallbacks(
         valid_page_first << page_size_log2_,
         (valid_page_last - valid_page_first + 1) << page_size_log2_, true, false,
-        census ? &arm : nullptr);
+        (census || shm_hot) ? &arm : nullptr);
+  }
+  if (shm_hot) {
+    shm_.hot_arms += arm.calls;
   }
   if (census) {
     const uint32_t source =
@@ -685,68 +717,98 @@ bool SharedMemory::RequestRanges(const std::pair<uint32_t, uint32_t>* ranges, si
   if (ranges == nullptr || !count) {
     return true;
   }
-  if (perf_split_ && perf_split_thread_id_ == rex::thread::current_thread_system_id()) {
+  const uint32_t thread_id = rex::thread::current_thread_system_id();
+  const bool perf_cp = perf_split_ && perf_split_thread_id_ == thread_id;
+  if (perf_cp) {
     ++perf_split_->counters.request_calls;
   }
   const bool census = CensusCounting();
   const uint32_t census_source = uint32_t(request_source_.load(std::memory_order_relaxed));
+  // M11 l119 (MCLA_SHM): always-on counters of the command processor thread
+  // (plain increments); the census parts only while mcla_shm_census is on.
+  const bool shm_cp = census_thread_id_.load(std::memory_order_relaxed) == thread_id;
+  const bool shm_census = shm_cp && shm_census_on_.load(std::memory_order_relaxed);
+  if (shm_cp) {
+    ++shm_.req_calls;
+    shm_.req_ranges += count;
+    if (census_source < shm::kSourceCount) {
+      ++shm_.req_src[census_source];
+    }
+  } else {
+    shm_req_offthread_.fetch_add(1, std::memory_order_relaxed);
+  }
 
   // Some texture or buffer is empty, for example - safe to draw in this case.
   // Called for every draw and texture request: reuse per-thread storage
   // instead of allocating a new vector each time.
+  //
+  // M11 l119 (M4): a single range (the vertex and index buffer case) needs no
+  // vector, sort or merge; shm::NormalizeSingleRequestRange gives the result
+  // of the general shm::NormalizeRequestRanges for one range
+  // (tests/unit/graphics/shm_census_test.cpp runs both).
   thread_local std::vector<std::pair<uint32_t, uint32_t>> merged_ranges;
-  merged_ranges.clear();
-  merged_ranges.reserve(count);
-  for (size_t i = 0; i < count; ++i) {
-    uint32_t start = ranges[i].first;
-    uint32_t length = ranges[i].second;
-    if (!length) {
-      continue;
-    }
-    if (start > kBufferSize || (kBufferSize - start) < length) {
-      return false;
-    }
-    merged_ranges.emplace_back(start, length);
+  std::pair<uint32_t, uint32_t> single_range;
+  const std::pair<uint32_t, uint32_t>* merged = &single_range;
+  size_t merged_count = 1;
+  const bool single = count == 1 && REXCVAR_GET(shared_memory_single_range_fast);
+  shm::RequestPlan plan;
+  if (single) {
+    plan = shm::NormalizeSingleRequestRange(ranges[0], kBufferSize, &single_range);
+  } else {
+    plan = shm::NormalizeRequestRanges(ranges, count, kBufferSize, merged_ranges);
+    merged = merged_ranges.data();
+    merged_count = merged_ranges.size();
   }
-  if (merged_ranges.empty()) {
+  if (plan == shm::RequestPlan::kOutOfRange) {
+    return false;
+  }
+  if (plan == shm::RequestPlan::kEmpty) {
     return true;
+  }
+  if (shm_cp && single) {
+    ++shm_.single;
   }
 
   SCOPE_profile_cpu_f("gpu");
 
-  std::sort(merged_ranges.begin(), merged_ranges.end(),
-            [](const std::pair<uint32_t, uint32_t>& a, const std::pair<uint32_t, uint32_t>& b) {
-              return a.first < b.first;
-            });
-  size_t merged_write = 0;
-  for (size_t i = 1; i < merged_ranges.size(); ++i) {
-    std::pair<uint32_t, uint32_t>& range_previous = merged_ranges[merged_write];
-    const std::pair<uint32_t, uint32_t>& range_current = merged_ranges[i];
-    uint64_t previous_end = uint64_t(range_previous.first) + uint64_t(range_previous.second);
-    uint64_t current_start = uint64_t(range_current.first);
-    if (current_start <= previous_end) {
-      uint64_t current_end = current_start + uint64_t(range_current.second);
-      if (current_end > previous_end) {
-        range_previous.second = uint32_t(current_end - uint64_t(range_previous.first));
-      }
-    } else {
-      merged_ranges[++merged_write] = range_current;
-    }
-  }
-  merged_ranges.resize(merged_write + 1);
-
-  for (const std::pair<uint32_t, uint32_t>& range : merged_ranges) {
-    if (!EnsureHostGpuMemoryAllocated(range.first, range.second)) {
+  uint64_t requested_bytes = 0;
+  for (size_t i = 0; i < merged_count; ++i) {
+    if (!EnsureHostGpuMemoryAllocated(merged[i].first, merged[i].second)) {
       return false;
     }
+    requested_bytes += merged[i].second;
   }
+  if (shm_cp) {
+    shm_.req_bytes += requested_bytes;
+  }
+  // Census: the request's hotness is that of its first page's 256 KiB block
+  // (as the M10 census classes), and its stamp marks every requested page as
+  // referenced in this submission after the upload was classified.
+  bool shm_hot = false;
+  uint32_t shm_stamp = 0;
+  if (shm_census) {
+    shm_hot = ShmHotBlock((merged[0].first >> page_size_log2_) >> 6);
+    shm_stamp = shm::SubmissionStamp(ShmCensusSubmission());
+    if (shm_hot) {
+      ++shm_.hot_req;
+      shm_.hot_req_bytes += requested_bytes;
+    }
+  }
+  const auto shm_stamp_request = [&]() {
+    if (shm_census) {
+      for (size_t i = 0; i < merged_count; ++i) {
+        ShmStampPages(shm_touch_, merged[i].first, merged[i].second, shm_stamp);
+      }
+    }
+  };
 
   uint64_t* valid_flags = active_valid_flags_.load(std::memory_order_acquire);
   if (valid_flags) {
     bool all_valid = true;
-    for (const std::pair<uint32_t, uint32_t>& range : merged_ranges) {
+    for (size_t i = 0; i < merged_count; ++i) {
       // M11 l118: the scan is shared with IsRangeValidLockFree.
-      if (!IsPageRangeValidInBitmap(valid_flags, page_size_log2_, range.first, range.second)) {
+      if (!IsPageRangeValidInBitmap(valid_flags, page_size_log2_, merged[i].first,
+                                    merged[i].second)) {
         all_valid = false;
         break;
       }
@@ -755,80 +817,34 @@ bool SharedMemory::RequestRanges(const std::pair<uint32_t, uint32_t>* ranges, si
       if (census) {
         ++census_.requests[census_source];
         ++census_.fast[census_source];
-        ++census_.class_fast[CensusBlockClass(merged_ranges.front().first >> page_size_log2_)];
+        ++census_.class_fast[CensusBlockClass(merged[0].first >> page_size_log2_)];
       }
+      if (shm_cp) {
+        ++shm_.fast;
+        shm_.hot_fast += shm_hot ? 1 : 0;
+      }
+      shm_stamp_request();
       COUNT_profile_set("gpu/shared_memory/request_ranges_count", uint32_t(count));
-      COUNT_profile_set("gpu/shared_memory/request_ranges_merged_count",
-                        uint32_t(merged_ranges.size()));
+      COUNT_profile_set("gpu/shared_memory/request_ranges_merged_count", uint32_t(merged_count));
       COUNT_profile_set("gpu/shared_memory/request_ranges_upload_count", 0);
       return true;
     }
   }
 
+  // M11 l119: one locked request in four is timed while the perf split is on
+  // (the sampled upload split of MCLA_SHM).
+  const bool timed = perf_cp && (shm_upload_sample_++ & 3) == 0;
+  const uint64_t build_begin = timed ? rex::perf::ReadTsc() : 0;
+  if (shm_cp) {
+    ++shm_.locked;
+  }
   upload_ranges_.clear();
-  auto append_upload_range = [this](uint32_t page_start, uint32_t page_count) {
-    if (!page_count) {
-      return;
-    }
-    if (!upload_ranges_.empty()) {
-      std::pair<uint32_t, uint32_t>& last_upload_range = upload_ranges_.back();
-      if (last_upload_range.first + last_upload_range.second == page_start) {
-        last_upload_range.second += page_count;
-        return;
-      }
-    }
-    upload_ranges_.emplace_back(page_start, page_count);
-  };
   {
     auto global_lock = global_critical_region_.Acquire();
     valid_flags = active_valid_flags_.load(std::memory_order_relaxed);
-    for (const std::pair<uint32_t, uint32_t>& range : merged_ranges) {
-      uint32_t page_first = range.first >> page_size_log2_;
-      uint32_t page_last = (range.first + range.second - 1) >> page_size_log2_;
-      uint32_t block_first = page_first >> 6;
-      uint32_t block_last = page_last >> 6;
-      uint32_t range_start = UINT32_MAX;
-      for (uint32_t i = block_first; i <= block_last; ++i) {
-        uint64_t block_valid = valid_flags ? valid_flags[i] : 0;
-        // Consider pages in the block outside the requested range valid.
-        if (i == block_first) {
-          uint64_t block_before = (uint64_t(1) << (page_first & 63)) - 1;
-          block_valid |= block_before;
-        }
-        if (i == block_last && (page_last & 63) != 63) {
-          uint64_t block_inside = (uint64_t(1) << ((page_last & 63) + 1)) - 1;
-          block_valid |= ~block_inside;
-        }
-
-        while (true) {
-          uint32_t block_page;
-          if (range_start == UINT32_MAX) {
-            // Check if need to open a new range.
-            if (!rex::bit_scan_forward(~block_valid, &block_page)) {
-              break;
-            }
-            range_start = (i << 6) + block_page;
-          } else {
-            // Check if need to close the range.
-            // Ignore the valid pages before the beginning of the range.
-            uint64_t block_valid_from_start = block_valid;
-            if (i == (range_start >> 6)) {
-              block_valid_from_start &= ~((uint64_t(1) << (range_start & 63)) - 1);
-            }
-            if (!rex::bit_scan_forward(block_valid_from_start, &block_page)) {
-              break;
-            }
-            append_upload_range(range_start, (i << 6) + block_page - range_start);
-            // In the next iteration within this block, consider this range
-            // valid since it has been queued for upload.
-            block_valid |= (uint64_t(1) << block_page) - 1;
-            range_start = UINT32_MAX;
-          }
-        }
-      }
-      if (range_start != UINT32_MAX) {
-        append_upload_range(range_start, page_last + 1 - range_start);
-      }
+    for (size_t i = 0; i < merged_count; ++i) {
+      // M11 l119: the run building, moved to shm::AppendInvalidPageRuns.
+      shm::AppendInvalidPageRuns(valid_flags, page_size_log2_, merged[i], upload_ranges_);
     }
     // M10 step 2: upload-ahead inside the 256 KiB block.
     if (const uint32_t ahead_pages =
@@ -836,9 +852,10 @@ bool SharedMemory::RequestRanges(const std::pair<uint32_t, uint32_t>* ranges, si
       ExtendUploadRangesLocked(ahead_pages, valid_flags);
     }
   }
+  const uint64_t build_ticks = timed ? rex::perf::ReadTsc() - build_begin : 0;
   if (census) {
     ++census_.requests[census_source];
-    ++census_.class_requests[CensusBlockClass(merged_ranges.front().first >> page_size_log2_)];
+    ++census_.class_requests[CensusBlockClass(merged[0].first >> page_size_log2_)];
     for (const auto& upload_range : upload_ranges_) {
       const uint32_t upload_class = CensusBlockClass(upload_range.first);
       ++census_.uploads[census_source];
@@ -849,25 +866,172 @@ bool SharedMemory::RequestRanges(const std::pair<uint32_t, uint32_t>* ranges, si
   }
 
   COUNT_profile_set("gpu/shared_memory/request_ranges_count", uint32_t(count));
-  COUNT_profile_set("gpu/shared_memory/request_ranges_merged_count",
-                    uint32_t(merged_ranges.size()));
+  COUNT_profile_set("gpu/shared_memory/request_ranges_merged_count", uint32_t(merged_count));
   COUNT_profile_set("gpu/shared_memory/request_ranges_upload_count",
                     uint32_t(upload_ranges_.size()));
 
   if (upload_ranges_.empty()) {
+    shm_stamp_request();
     return true;
   }
 
-  if (perf_split_ && perf_split_thread_id_ == rex::thread::current_thread_system_id()) {
-    uint64_t pages = 0;
-    for (const auto& upload_range : upload_ranges_) {
-      pages += upload_range.second;
+  uint64_t pages = 0;
+  for (const auto& upload_range : upload_ranges_) {
+    pages += upload_range.second;
+  }
+  if (shm_cp) {
+    ++shm_.up_calls;
+    shm_.up_runs += upload_ranges_.size();
+    shm_.up_pages += pages;
+  }
+  if (shm_census) {
+    if (shm_touch_.size() == (kBufferSize >> page_size_log2_)) {
+      for (const auto& upload_range : upload_ranges_) {
+        switch (shm::ClassifyUploadRun(shm_touch_.data(), shm_gpu_.data(), upload_range.first,
+                                       upload_range.second, shm_stamp)) {
+          case shm::UploadTouch::kFirst:
+            ++shm_.up_first_sub;
+            break;
+          case shm::UploadTouch::kRetouch:
+            ++shm_.up_retouch_sub;
+            break;
+          case shm::UploadTouch::kGpu:
+            ++shm_.up_gpu_sub;
+            break;
+        }
+      }
     }
+    if (shm_hot) {
+      shm_.hot_up += upload_ranges_.size();
+      shm_.hot_up_pages += pages;
+    }
+    shm_stamp_request();
+  }
+  if (timed) {
+    ++shm_.up_timed;
+    shm_.build_ticks += build_ticks;
+  }
+  shm_upload_timed_ = timed;
+  shm_hashing_ = shm_census;
+  bool uploaded;
+  if (perf_cp) {
     perf_split_->counters.upload_bytes += pages << page_size_log2_;
     rex::perf::ScopedPerfRegion region(perf_split_, rex::perf::PerfRegion::kUpload);
-    return UploadRanges(upload_ranges_);
+    uploaded = UploadRanges(upload_ranges_);
+  } else {
+    uploaded = UploadRanges(upload_ranges_);
   }
-  return UploadRanges(upload_ranges_);
+  shm_upload_timed_ = false;
+  shm_hashing_ = false;
+  return uploaded;
+}
+
+void SharedMemory::ShmStampPages(std::vector<uint32_t>& stamps, uint32_t start, uint32_t length,
+                                 uint32_t stamp) {
+  if (!length || stamps.size() != (kBufferSize >> page_size_log2_)) {
+    return;
+  }
+  const uint32_t page_first = start >> page_size_log2_;
+  const uint32_t page_last = std::min(uint32_t((uint64_t(start) + length - 1) >> page_size_log2_),
+                                      uint32_t(stamps.size() - 1));
+  std::fill(stamps.begin() + page_first, stamps.begin() + page_last + 1, stamp);
+}
+
+void SharedMemory::ShmHashUploadedPages(uint32_t page_first, uint32_t page_count,
+                                        const uint8_t* source) {
+  if (!shm_hashing_ || !source || shm_page_hash_.size() != (kBufferSize >> page_size_log2_)) {
+    return;
+  }
+  const size_t page_size = size_t(1) << page_size_log2_;
+  for (uint32_t i = 0; i < page_count; ++i) {
+    const uint32_t page = page_first + i;
+    if (page >= shm_page_hash_.size() || !shm::IsHashSampledPage(page)) {
+      continue;
+    }
+    uint64_t hash = XXH3_64bits(source + size_t(i) * page_size, page_size);
+    hash = hash ? hash : 1;
+    const uint64_t previous = shm_page_hash_[page];
+    ++shm_.hash_pages;
+    if (!previous) {
+      ++shm_.hash_new;
+    } else if (previous == hash) {
+      ++shm_.hash_same;
+    }
+    shm_page_hash_[page] = hash;
+  }
+}
+
+void SharedMemory::ShmCensusFrameEnd() {
+  const bool enabled = REXCVAR_GET(mcla_shm_census);
+  const uint32_t block_count = num_system_page_flags_;
+  if (enabled != shm_census_on_.load(std::memory_order_relaxed)) {
+    const size_t pages = size_t(kBufferSize >> page_size_log2_);
+    if (enabled && block_count) {
+      // Clean state: nothing was tracked while off.
+      shm_touch_.assign(pages, 0);
+      shm_gpu_.assign(pages, 0);
+      shm_page_hash_.assign(pages, 0);
+    }
+    auto global_lock = global_critical_region_.Acquire();
+    if (enabled && block_count) {
+      if (!shm_history_ || shm_history_blocks_ != block_count) {
+        shm_history_blocks_ = 0;
+        shm_history_.reset(new std::atomic<uint8_t>[block_count]);
+        shm_history_blocks_ = block_count;
+      }
+      for (uint32_t block = 0; block < block_count; ++block) {
+        shm_history_[block].store(0, std::memory_order_relaxed);
+      }
+      shm_faulted_.assign((block_count + 63) / 64, 0);
+    }
+    shm_census_on_.store(enabled && block_count != 0, std::memory_order_relaxed);
+  }
+  if (!shm_census_on_.load(std::memory_order_relaxed)) {
+    return;
+  }
+  // 2048 blocks: the advance is a few microseconds, done under the lock so the
+  // fault path always reads a consistent history.
+  uint64_t hot = 0;
+  {
+    auto global_lock = global_critical_region_.Acquire();
+    for (uint32_t block = 0; block < shm_history_blocks_; ++block) {
+      const uint8_t history =
+          wc::AdvanceHistory(shm_history_[block].load(std::memory_order_relaxed),
+                             ((shm_faulted_[block >> 6] >> (block & 63)) & 1) != 0);
+      shm_history_[block].store(history, std::memory_order_relaxed);
+      hot += shm::IsHotHistory(history) ? 1 : 0;
+    }
+    std::fill(shm_faulted_.begin(), shm_faulted_.end(), uint64_t(0));
+  }
+  ++shm_.census_frames;
+  shm_.hot_block_frames += hot;
+}
+
+shm::Counters SharedMemory::ShmSnapshot() const {
+  shm::Counters c = shm_;
+  c.req_offthread = shm_req_offthread_.load(std::memory_order_relaxed);
+  c.inval_calls = shm_inval_calls_.load(std::memory_order_relaxed);
+  c.inval_req_pages = shm_inval_req_pages_.load(std::memory_order_relaxed);
+  c.inval_pages = shm_inval_pages_.load(std::memory_order_relaxed);
+  c.inval_exact_calls = shm_inval_exact_calls_.load(std::memory_order_relaxed);
+  c.inval_exact_pages = shm_inval_exact_pages_.load(std::memory_order_relaxed);
+  c.hot_faults = shm_hot_faults_.load(std::memory_order_relaxed);
+  const runtime::MemoryAccessDiagnosticSnapshot m = memory().GetAccessDiagnosticSnapshot();
+  c.arm_calls = m.watch_arm_calls;
+  c.arm_pages = m.watch_arm_pages;
+  c.arm_ticks = m.watch_arm_ticks;
+  c.disarm_calls = m.watch_disarm_calls;
+  c.disarm_pages = m.watch_disarm_pages;
+  c.disarm_ticks = m.watch_disarm_ticks;
+  c.protect_failures = m.watch_protect_failures;
+  c.faults = m.non_mmio_write_fault_count;
+  for (uint32_t t = 0; t < shm::kThreadClassCount; ++t) {
+    c.fault_class[t] = m.write_fault_class_count[t];
+    c.fault_class_ticks[t] = m.write_fault_class_ticks[t];
+  }
+  c.unwatched_calls = m.unwatched_invalidation_calls;
+  c.unwatched_pages = m.unwatched_invalidation_pages;
+  return c;
 }
 
 bool SharedMemory::RequestRange(uint32_t start, uint32_t length) {
@@ -909,6 +1073,18 @@ std::pair<uint32_t, uint32_t> SharedMemory::MemoryInvalidationCallback(
   uint32_t block_last = page_last >> 6;
 
   auto global_lock = global_critical_region_.Acquire();
+
+  // M11 l119 (MCLA_SHM): always-on counters of the invalidations; with the
+  // census, the CPU write faults per block for the hot history.
+  const uint32_t shm_requested_pages = page_last - page_first + 1;
+  if (!exact_range && shm_census_on_.load(std::memory_order_relaxed) &&
+      (page_first >> 6) < shm_history_blocks_) {
+    shm_hot_faults_.fetch_add(ShmHotBlock(page_first >> 6) ? 1 : 0, std::memory_order_relaxed);
+    for (uint32_t block = page_first >> 6; block <= (page_last >> 6) && block < shm_history_blocks_;
+         ++block) {
+      shm_faulted_[block >> 6] |= uint64_t(1) << (block & 63);
+    }
+  }
 
   // M10 watch census: CPU write faults per 256 KiB block (the non-exact
   // invalidations come from the write-fault path).
@@ -982,6 +1158,12 @@ std::pair<uint32_t, uint32_t> SharedMemory::MemoryInvalidationCallback(
   g_watch_stats.invalidate_pages += page_last - page_first + 1;
   if (exact_range) {
     ++g_watch_stats.invalidate_exact_calls;
+    shm_inval_exact_calls_.fetch_add(1, std::memory_order_relaxed);
+    shm_inval_exact_pages_.fetch_add(page_last - page_first + 1, std::memory_order_relaxed);
+  } else {
+    shm_inval_calls_.fetch_add(1, std::memory_order_relaxed);
+    shm_inval_req_pages_.fetch_add(shm_requested_pages, std::memory_order_relaxed);
+    shm_inval_pages_.fetch_add(page_last - page_first + 1, std::memory_order_relaxed);
   }
 
   FireWatches(page_first, page_last, false);
@@ -994,6 +1176,8 @@ void SharedMemory::WatchCensusFrameEnd() {
   const uint32_t tid = rex::thread::current_thread_system_id();
   census_thread_id_.store(tid, std::memory_order_relaxed);
   wc::SetCommandProcessorThread(tid);
+  // M11 l119: the MCLA_SHM census follows mcla_shm_census at every frame end.
+  ShmCensusFrameEnd();
   const bool enabled = wc::Enabled();
   if (enabled != census_enabled_.load(std::memory_order_relaxed)) {
     auto global_lock = global_critical_region_.Acquire();

@@ -7,6 +7,15 @@
  ******************************************************************************
  *
  * @modified    Tom Clay, 2026 - Adapted for ReXGlue runtime
+ * @modified    MCLA-R, 2026 - M11 l119: unwatched invalidation on guest
+ *              protect-to-writable (write or write-combine), decommit and
+ *              release (memory_invalidate_unwatched), ported from Xenia Canary
+ *              commit aed81ca93a1f3e8dd043107babd33438379f379d "[Memory] Rework
+ *              guest access resolution and unwatched invalidation" (the
+ *              unwatched-invalidation part; adapted, not copied verbatim):
+ *                Copyright 2026 Xenia Canary. All rights reserved.
+ *                Released under the BSD license (BSD-3-Clause), see
+ *                https://github.com/xenia-canary/xenia-canary/blob/canary_experimental/LICENSE
  */
 
 #include <algorithm>
@@ -40,6 +49,17 @@ REXCVAR_DEFINE_BOOL(protect_on_release, false, "Memory",
                     "Protect released memory to prevent accesses");
 
 REXCVAR_DEFINE_BOOL(scribble_heap, false, "Memory", "Scribble 0xCD into all allocated heap memory");
+
+// M11 l119 M3: port of Xenia Canary aed81ca9 (BSD-3; "[Memory] Rework guest
+// access resolution and unwatched invalidation", the unwatched-invalidation
+// part).
+REXCVAR_DEFINE_BOOL(memory_invalidate_unwatched, true, "Memory",
+                    "M11 l119 (correctness, port of Xenia Canary aed81ca9): a guest "
+                    "protect-to-writable (write or write-combine), decommit or release of "
+                    "physical memory invalidates the GPU copy of the range even when no write "
+                    "watch is armed on it (a page made valid while read-only gets no watch). "
+                    "false = before l119: only watched ranges, write flag only (A/B)")
+    .lifecycle(rex::cvar::Lifecycle::kHotReload);
 
 namespace rex::memory {
 
@@ -93,6 +113,8 @@ void CrashDump() {
 }
 
 Memory::Memory() {
+  tsc_base_ = rex::perf::ReadTsc();
+  steady_base_ = std::chrono::steady_clock::now();
   system_page_size_ = uint32_t(rex::memory::page_size());
   system_allocation_granularity_ = uint32_t(rex::memory::allocation_granularity());
   assert_zero(active_memory_);
@@ -505,11 +527,25 @@ runtime::MMIORange* Memory::LookupVirtualMappedRange(uint32_t virtual_address) {
 runtime::MemoryAccessDiagnosticSnapshot Memory::GetAccessDiagnosticSnapshot() const {
   auto snapshot = mmio_handler_ ? mmio_handler_->GetAccessDiagnosticSnapshot()
                                 : runtime::MemoryAccessDiagnosticSnapshot{};
+  // M11 l119: microseconds from TSC ticks (not truncated per call).
+  const double mhz = TscMhzSinceCreation();
+  const auto ticks_us = [mhz](uint64_t ticks) {
+    return mhz > 0.0 ? uint64_t(double(ticks) / mhz) : uint64_t(0);
+  };
   snapshot.watch_arm_calls = watch_arm_calls_.load(std::memory_order_relaxed);
-  snapshot.watch_arm_us = watch_arm_us_.load(std::memory_order_relaxed);
-  snapshot.watch_arm_lock_wait_us = watch_arm_lock_wait_us_.load(std::memory_order_relaxed);
+  snapshot.watch_arm_ticks = watch_arm_ticks_.load(std::memory_order_relaxed);
+  snapshot.watch_arm_pages = watch_arm_pages_.load(std::memory_order_relaxed);
+  snapshot.watch_arm_us = ticks_us(snapshot.watch_arm_ticks);
+  snapshot.watch_arm_lock_wait_us =
+      ticks_us(watch_arm_lock_wait_ticks_.load(std::memory_order_relaxed));
   snapshot.watch_disarm_calls = watch_disarm_calls_.load(std::memory_order_relaxed);
-  snapshot.watch_disarm_us = watch_disarm_us_.load(std::memory_order_relaxed);
+  snapshot.watch_disarm_ticks = watch_disarm_ticks_.load(std::memory_order_relaxed);
+  snapshot.watch_disarm_pages = watch_disarm_pages_.load(std::memory_order_relaxed);
+  snapshot.watch_disarm_us = ticks_us(snapshot.watch_disarm_ticks);
+  snapshot.unwatched_invalidation_calls =
+      unwatched_invalidation_calls_.load(std::memory_order_relaxed);
+  snapshot.unwatched_invalidation_pages =
+      unwatched_invalidation_pages_.load(std::memory_order_relaxed);
   snapshot.watch_protect_failures = watch_protect_failures_.load(std::memory_order_relaxed);
   snapshot.watch_arm_gap_splits = watch_arm_gap_splits_.load(std::memory_order_relaxed);
   snapshot.watch_disarm_safe_gap_splits =
@@ -519,25 +555,32 @@ runtime::MemoryAccessDiagnosticSnapshot Memory::GetAccessDiagnosticSnapshot() co
   return snapshot;
 }
 
+double Memory::TscMhzSinceCreation() const {
+  const uint64_t ns = uint64_t(std::chrono::duration_cast<std::chrono::nanoseconds>(
+                                   std::chrono::steady_clock::now() - steady_base_)
+                                   .count());
+  return rex::perf::TscMhz(rex::perf::ReadTsc() - tsc_base_, ns);
+}
+
 bool Memory::ProtectWatchRange(void* host_address, size_t length, rex::memory::PageAccess access,
                                uint64_t* out_ticks) {
   // Time only actual protection calls, never individual page-loop iterations.
-  const auto begin = std::chrono::steady_clock::now();
+  // M11 l119: TSC only (the steady_clock pair before l119 cost two clock calls
+  // per protection call and truncated each call to whole microseconds).
   const uint64_t begin_ticks = rex::perf::ReadTsc();
   const bool protected_range = rex::memory::Protect(host_address, length, access);
   const uint64_t ticks = rex::perf::ReadTsc() - begin_ticks;
-  const auto elapsed_us = static_cast<uint64_t>(
-      std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now() - begin)
-          .count());
   const bool arm = access != rex::memory::PageAccess::kReadWrite;
+  const uint64_t pages = length / rex::memory::page_size();
   if (watch_census::Enabled()) {
-    watch_census::RecordProtect(arm, length / rex::memory::page_size(), ticks);
+    watch_census::RecordProtect(arm, pages, ticks);
   }
   if (out_ticks) {
     *out_ticks += ticks;
   }
   (arm ? watch_arm_calls_ : watch_disarm_calls_).fetch_add(1, std::memory_order_relaxed);
-  (arm ? watch_arm_us_ : watch_disarm_us_).fetch_add(elapsed_us, std::memory_order_relaxed);
+  (arm ? watch_arm_ticks_ : watch_disarm_ticks_).fetch_add(ticks, std::memory_order_relaxed);
+  (arm ? watch_arm_pages_ : watch_disarm_pages_).fetch_add(pages, std::memory_order_relaxed);
   if (!protected_range) {
     watch_protect_failures_.fetch_add(1, std::memory_order_relaxed);
   }
@@ -2201,8 +2244,10 @@ bool PhysicalHeap::Decommit(uint32_t address, uint32_t size) {
     return false;
   }
 
-  // Not caring about the contents anymore.
-  TriggerCallbacks(std::move(global_lock), address, size, true, true);
+  // Not caring about the contents anymore. M11 l119 M3 (Canary aed81ca9):
+  // also when no watch is armed.
+  TriggerCallbacks(std::move(global_lock), address, size, true, true, true,
+                   REXCVAR_GET(memory_invalidate_unwatched));
 
   return BaseHeap::Decommit(address, size);
 }
@@ -2226,7 +2271,9 @@ bool PhysicalHeap::Release(uint32_t base_address, uint32_t* out_region_size) {
   // thus callback handlers will keep considering this range valid forever.
   uint32_t region_size;
   if (QuerySize(base_address, &region_size)) {
-    TriggerCallbacks(std::move(global_lock), base_address, region_size, true, true);
+    // M11 l119 M3 (Canary aed81ca9): also when no watch is armed.
+    TriggerCallbacks(std::move(global_lock), base_address, region_size, true, true, true,
+                     REXCVAR_GET(memory_invalidate_unwatched));
   }
 
   return BaseHeap::Release(base_address, out_region_size);
@@ -2238,8 +2285,19 @@ bool PhysicalHeap::Protect(uint32_t address, uint32_t size, uint32_t protect,
 
   // Only invalidate if making writable again, for simplicity - not when simply
   // marking some range as immutable, for instance.
-  if (protect & memory::kMemoryProtectWrite) {
-    TriggerCallbacks(std::move(global_lock), address, size, true, true, false);
+  //
+  // M11 l119 M3 (port of Xenia Canary aed81ca9, BSD-3): write-combine counts
+  // as writable (as in ToPageAccess), and the guest is announcing a write
+  // rather than reacting to a fault, so invalidate even with no watch armed:
+  // a range that was read-only when it was last uploaded never got one, and
+  // would otherwise stay stale while the guest writes it.
+  const bool invalidate_unwatched = REXCVAR_GET(memory_invalidate_unwatched);
+  const bool making_writable =
+      (protect & memory::kMemoryProtectWrite) ||
+      (invalidate_unwatched && (protect & memory::kMemoryProtectWriteCombine));
+  if (making_writable) {
+    TriggerCallbacks(std::move(global_lock), address, size, true, true, false,
+                     invalidate_unwatched);
   }
 
   if (!parent_heap_->Protect(GetPhysicalAddress(address), size, protect, old_protect)) {
@@ -2289,13 +2347,11 @@ void PhysicalHeap::EnableAccessCallbacks(uint32_t physical_address, uint32_t len
   uint8_t* protect_base = membase_ + heap_base_;
   uint32_t protect_system_page_first = UINT32_MAX;
   bool pending_safe_gap = false;
-  const auto lock_begin = std::chrono::steady_clock::now();
+  // M11 l119: TSC only (see ProtectWatchRange).
+  const uint64_t lock_begin_ticks = rex::perf::ReadTsc();
   auto global_lock = global_critical_region_.Acquire();
-  memory_->watch_arm_lock_wait_us_.fetch_add(
-      static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::microseconds>(
-                                std::chrono::steady_clock::now() - lock_begin)
-                                .count()),
-      std::memory_order_relaxed);
+  memory_->watch_arm_lock_wait_ticks_.fetch_add(rex::perf::ReadTsc() - lock_begin_ticks,
+                                                std::memory_order_relaxed);
   // M10 watch census: global-lock hold of this walk (page loop and protection
   // calls), and the walk's protection calls for the caller's attribution.
   const bool census = watch_census::Enabled();
@@ -2393,7 +2449,8 @@ void PhysicalHeap::EnableAccessCallbacks(uint32_t physical_address, uint32_t len
 
 bool PhysicalHeap::TriggerCallbacks(std::unique_lock<std::recursive_mutex> global_lock_locked_once,
                                     uint32_t virtual_address, uint32_t length, bool is_write,
-                                    bool unwatch_exact_range, bool unprotect) {
+                                    bool unwatch_exact_range, bool unprotect,
+                                    bool invalidate_unwatched) {
   // TODO(Triang3l): Support read watches.
   assert_true(is_write);
   if (!is_write) {
@@ -2440,7 +2497,15 @@ bool PhysicalHeap::TriggerCallbacks(std::unique_lock<std::recursive_mutex> globa
     }
   }
   if (!any_watched) {
-    return false;
+    if (!invalidate_unwatched) {
+      return false;
+    }
+    // M11 l119 M3 (Canary aed81ca9): the caller (guest protect-to-writable,
+    // decommit, release) knows the range is about to change; the callbacks
+    // run below with the exact range, and no page needs unprotecting.
+    memory_->unwatched_invalidation_calls_.fetch_add(1, std::memory_order_relaxed);
+    memory_->unwatched_invalidation_pages_.fetch_add(system_page_last - system_page_first + 1,
+                                                     std::memory_order_relaxed);
   }
 
   // Trigger callbacks.

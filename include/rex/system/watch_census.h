@@ -30,12 +30,19 @@
 #include <cstdint>
 #include <string>
 #include <string_view>
+#include <vector>
 
 #include <rex/cvar.h>
 
 REXCVAR_DECLARE(bool, memory_watch_census);
 REXCVAR_DECLARE(bool, memory_watch_probes);
 REXCVAR_DECLARE(bool, memory_watch_disarm_bridge_safe_gaps);
+// M11 l119 (rexruntime, read by rexgpu): the MCLA_SHM census (default off) and
+// the start-up fault round-trip probe (MCLA_FAULT_PROBE, default on).
+REXCVAR_DECLARE(bool, mcla_shm_census);
+REXCVAR_DECLARE(bool, mcla_fault_probe);
+// M11 l119 M3 (xmemory.cpp): invalidation of unwatched ranges (default on).
+REXCVAR_DECLARE(bool, memory_invalidate_unwatched);
 
 namespace rex::memory::watch_census {
 
@@ -340,5 +347,21 @@ Snapshot GetSnapshot();
 // store, including the OS/Wine exception dispatch), and under Wine the line
 // count of /proc/self/maps. Returns the fields of the probe line.
 std::string RunProbes(void* section_page, double tsc_mhz);
+
+// M11 l119 (MCLA_FAULT_PROBE v=1): the cost of one protection fault round trip
+// on this system, measured count times on a private scratch page (never guest
+// memory) with a vectored handler of its own that is added first in the
+// process chain for the duration of the probe and removed afterwards; the
+// SDK's own handler chain is never entered for the probe's faults. Per
+// iteration: arm (read-only protection call), dispatch (the store to the
+// handler entry: CPU trap, kernel or Wine signal delivery, user-mode
+// dispatcher), disarm (read-write protection call in the handler) and resume
+// (handler return to the faulting thread). Windows (and Wine) only. Returns
+// the fields of the line (after "MCLA_FAULT_PROBE v=1 ").
+std::string RunFaultProbe(uint32_t count);
+
+// Formats p50, p90, mean and min of tick samples in nanoseconds
+// ("p50:..,p90:..,mean:..,min:.."); "-" when empty. Sorts samples.
+std::string FormatProbeStatsNs(std::vector<uint64_t>& samples, double tsc_mhz);
 
 }  // namespace rex::memory::watch_census

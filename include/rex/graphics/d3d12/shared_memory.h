@@ -90,6 +90,7 @@ class D3D12SharedMemory : public SharedMemory {
                                         uint32_t length_allocations) override;
 
   bool UploadRanges(const std::vector<std::pair<uint32_t, uint32_t>>& upload_page_ranges) override;
+  uint64_t ShmCensusSubmission() const override;
 
  private:
   D3D12CommandProcessor& command_processor_;

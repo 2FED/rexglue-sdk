@@ -8,9 +8,19 @@
  ******************************************************************************
  *
  * @modified    Tom Clay, 2026 - Adapted for ReXGlue runtime
+ * @modified    MCLA-R, 2026 - M11 l119: unwatched invalidation on guest
+ *              protect-to-writable (write or write-combine), decommit and
+ *              release (memory_invalidate_unwatched), ported from Xenia Canary
+ *              commit aed81ca93a1f3e8dd043107babd33438379f379d "[Memory] Rework
+ *              guest access resolution and unwatched invalidation" (the
+ *              unwatched-invalidation part; adapted, not copied verbatim):
+ *                Copyright 2026 Xenia Canary. All rights reserved.
+ *                Released under the BSD license (BSD-3-Clause), see
+ *                https://github.com/xenia-canary/xenia-canary/blob/canary_experimental/LICENSE
  */
 
 #include <atomic>
+#include <chrono>
 #include <cstdint>
 #include <memory>
 #include <mutex>
@@ -300,10 +310,15 @@ class PhysicalHeap : public BaseHeap {
   void EnableAccessCallbacks(uint32_t physical_address, uint32_t length,
                              bool enable_invalidation_notifications, bool enable_data_providers,
                              WatchArmResult* result = nullptr);
-  // Returns true if any page in the range was watched.
+  // Returns true if any page in the range was watched. M11 l119 M3 (port of
+  // Xenia Canary aed81ca9): with invalidate_unwatched the invalidation
+  // callbacks also run when no page of the range is watched (a guest
+  // protect-to-writable, decommit or release announces a change rather than
+  // reacting to a fault), and the call returns true.
   bool TriggerCallbacks(std::unique_lock<std::recursive_mutex> global_lock_locked_once,
                         uint32_t virtual_address, uint32_t length, bool is_write,
-                        bool unwatch_exact_range, bool unprotect = true);
+                        bool unwatch_exact_range, bool unprotect = true,
+                        bool invalidate_unwatched = false);
 
   uint32_t GetPhysicalAddress(uint32_t address) const;
 
@@ -627,11 +642,21 @@ class Memory {
 
   bool ProtectWatchRange(void* host_address, size_t length, rex::memory::PageAccess access,
                          uint64_t* out_ticks = nullptr);
+  // M11 l119: the protection calls are timed with the TSC only (no
+  // steady_clock pair per call); the microsecond fields of the diagnostic
+  // snapshot are derived from the ticks with the rate since construction.
+  double TscMhzSinceCreation() const;
+  uint64_t tsc_base_ = 0;
+  std::chrono::steady_clock::time_point steady_base_{};
   std::atomic<uint64_t> watch_arm_calls_{0};
-  std::atomic<uint64_t> watch_arm_us_{0};
-  std::atomic<uint64_t> watch_arm_lock_wait_us_{0};
+  std::atomic<uint64_t> watch_arm_ticks_{0};
+  std::atomic<uint64_t> watch_arm_pages_{0};
+  std::atomic<uint64_t> watch_arm_lock_wait_ticks_{0};
   std::atomic<uint64_t> watch_disarm_calls_{0};
-  std::atomic<uint64_t> watch_disarm_us_{0};
+  std::atomic<uint64_t> watch_disarm_ticks_{0};
+  std::atomic<uint64_t> watch_disarm_pages_{0};
+  std::atomic<uint64_t> unwatched_invalidation_calls_{0};
+  std::atomic<uint64_t> unwatched_invalidation_pages_{0};
   std::atomic<uint64_t> watch_protect_failures_{0};
   std::atomic<uint64_t> watch_arm_gap_splits_{0};
   std::atomic<uint64_t> watch_disarm_safe_gap_splits_{0};

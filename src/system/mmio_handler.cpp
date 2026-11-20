@@ -19,8 +19,10 @@
 #include <rex/logging.h>
 #include <rex/memory.h>
 #include <rex/platform.h>
+#include <rex/perf/perf_split.h>
 #include <rex/system/mmio_handler.h>
 #include <rex/system/watch_census.h>
+#include <rex/thread.h>
 #include <rex/types.h>
 
 using namespace rex::arch;
@@ -42,6 +44,12 @@ MemoryAccessDiagnosticSnapshot MMIOHandler::GetAccessDiagnosticSnapshot() const 
   snapshot.write_fault_callback_us = write_fault_callback_us_.load(std::memory_order_relaxed);
   snapshot.write_fault_already_cleared_count =
       write_fault_already_cleared_count_.load(std::memory_order_relaxed);
+  for (uint32_t c = 0; c < 3; ++c) {
+    snapshot.write_fault_class_count[c] =
+        write_fault_class_count_[c].load(std::memory_order_relaxed);
+    snapshot.write_fault_class_ticks[c] =
+        write_fault_class_ticks_[c].load(std::memory_order_relaxed);
+  }
   return snapshot;
 }
 
@@ -431,6 +439,9 @@ bool MMIOHandler::ExceptionCallback(arch::Exception* ex) {
     // and exclude the OS/Wine exception dispatch before this handler.
     const auto fault_begin = is_write ? std::chrono::steady_clock::now()
                                      : std::chrono::steady_clock::time_point{};
+    // M11 l119 (MCLA_SHM): the handler time by thread class, TSC, census only.
+    const bool shm_census = is_write && REXCVAR_GET(mcla_shm_census);
+    const uint64_t fault_begin_tsc = shm_census ? rex::perf::ReadTsc() : 0;
     uint64_t lock_wait_us = 0;
     uint64_t query_us = 0;
     uint64_t callback_us = 0;
@@ -448,6 +459,16 @@ bool MMIOHandler::ExceptionCallback(arch::Exception* ex) {
         write_fault_callback_us_.fetch_add(callback_us, std::memory_order_relaxed);
         if (already_cleared) {
           write_fault_already_cleared_count_.fetch_add(1, std::memory_order_relaxed);
+        }
+        // M11 l119 (MCLA_SHM): by faulting thread class (always counted; timed
+        // only with the census).
+        const uint32_t thread_class = uint32_t(memory::watch_census::ClassifyThread(
+            rex::thread::current_thread_system_id(), memory::watch_census::CommandProcessorThread(),
+            rex::perf::PerfSplitRenderThreadId()));
+        write_fault_class_count_[thread_class].fetch_add(1, std::memory_order_relaxed);
+        if (shm_census) {
+          write_fault_class_ticks_[thread_class].fetch_add(rex::perf::ReadTsc() - fault_begin_tsc,
+                                                           std::memory_order_relaxed);
         }
         // M10 watch census: the same totals by faulting thread class.
         if (memory::watch_census::Enabled()) {

@@ -1093,6 +1093,12 @@ class D3D12CommandProcessor : public CommandProcessor {
   uint64_t vb_draw_seq_ = 0;
   uint32_t vb_stale_lines_ = 0;
   void NoteVbStale(uint32_t slot, uint32_t address_dwords, uint32_t size_dwords, VbSkipKind kind);
+  // M11 l119 (util/shm_census.h): the MCLA_SHM line of each perf-split window
+  // and its kind=config line whenever the census, the single-range fast path
+  // or the unwatched invalidation switch changes.
+  shm::Counters shm_previous_;
+  shm::LineOptions shm_options_logged_;
+  bool shm_config_logged_ = false;
   void LatchL101Options();
   // The Update / extent-estimator inputs of the current draw.
   RtUpdateInputs GatherRtUpdateInputs(bool is_rasterization_done,

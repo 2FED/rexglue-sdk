@@ -10,7 +10,10 @@
 
 #include <rex/system/watch_census.h>
 
+#include <algorithm>
 #include <atomic>
+#include <chrono>
+#include <thread>
 #include <vector>
 
 #include <fmt/format.h>
@@ -37,6 +40,19 @@ REXCVAR_DEFINE_BOOL(memory_watch_probes, false, "Memory",
                     "guest physical section view, 8 timed write faults on a private page, and "
                     "under Wine the /proc/self/maps line count); one MCLA_WATCH kind=probe line")
     .lifecycle(rex::cvar::Lifecycle::kHotReload);
+
+REXCVAR_DEFINE_BOOL(mcla_shm_census, false, "Memory",
+                    "M11 l119: the MCLA_SHM census beyond the always-on counters: first touch "
+                    "of uploads per submission, sampled same-bytes hashing (1 page in 16), "
+                    "per-256 KiB-block hot statistics (faulted in 6 of the last 8 frames) and "
+                    "the fault handler time by thread class. Hot; read at each frame end")
+    .lifecycle(rex::cvar::Lifecycle::kHotReload);
+
+REXCVAR_DEFINE_BOOL(mcla_fault_probe, true, "Memory",
+                    "M11 l119: once at graphics start-up, measure the protection fault round "
+                    "trip on a private scratch page (2000 times: arm, exception dispatch, "
+                    "disarm, resume) and log one MCLA_FAULT_PROBE v=1 line")
+    .lifecycle(rex::cvar::Lifecycle::kRequiresRestart);
 
 REXCVAR_DEFINE_BOOL(memory_watch_disarm_bridge_safe_gaps, false, "Memory",
                     "M10 step 1: a write-fault disarm makes one read-write protection call "
@@ -156,7 +172,161 @@ double ProtectRoundTripUs(void* page, uint32_t count, double tsc_mhz) {
   return TicksMs(ticks, tsc_mhz) * 1000.0 / double(count * 2);
 }
 
+#if defined(_WIN32)
+// M11 l119 fault probe state. Only the probing thread faults on the probe
+// page, and the exception is synchronous, so the handler and the probe loop
+// share these fields without atomics (the page pointer is the gate).
+struct FaultProbeState {
+  std::atomic<uint8_t*> page{nullptr};
+  size_t page_size = 0;
+  uint64_t entry_tsc = 0;
+  uint64_t restored_tsc = 0;
+  uint32_t handled = 0;
+  uint32_t restore_failures = 0;
+};
+FaultProbeState g_fault_probe;
+
+LONG CALLBACK FaultProbeHandler(PEXCEPTION_POINTERS info) {
+  const uint64_t entry = rex::perf::ReadTsc();
+  const EXCEPTION_RECORD* record = info->ExceptionRecord;
+  if (record->ExceptionCode != EXCEPTION_ACCESS_VIOLATION || record->NumberParameters < 2 ||
+      record->ExceptionInformation[0] != 1) {
+    return EXCEPTION_CONTINUE_SEARCH;
+  }
+  uint8_t* page = g_fault_probe.page.load(std::memory_order_acquire);
+  const uintptr_t address = uintptr_t(record->ExceptionInformation[1]);
+  if (!page || address < uintptr_t(page) || address >= uintptr_t(page) + g_fault_probe.page_size) {
+    return EXCEPTION_CONTINUE_SEARCH;
+  }
+  DWORD old_protect = 0;
+  bool restored = false;
+  for (int attempt = 0; attempt < 3 && !restored; ++attempt) {
+    restored = VirtualProtect(page, g_fault_probe.page_size, PAGE_READWRITE, &old_protect) != 0;
+  }
+  g_fault_probe.restored_tsc = rex::perf::ReadTsc();
+  g_fault_probe.entry_tsc = entry;
+  if (!restored) {
+    // Never reached in practice: the probe checks a read-only/read-write round
+    // trip on the page before it installs the handler.
+    ++g_fault_probe.restore_failures;
+    return EXCEPTION_CONTINUE_SEARCH;
+  }
+  ++g_fault_probe.handled;
+  return EXCEPTION_CONTINUE_EXECUTION;
+}
+#endif
+
 }  // namespace
+
+std::string FormatProbeStatsNs(std::vector<uint64_t>& samples, double tsc_mhz) {
+  if (samples.empty() || tsc_mhz <= 0.0) {
+    return "-";
+  }
+  std::sort(samples.begin(), samples.end());
+  const auto ns = [tsc_mhz](double ticks) { return ticks * 1000.0 / tsc_mhz; };
+  const auto at = [&samples](double q) {
+    return double(samples[size_t(q * double(samples.size() - 1))]);
+  };
+  double sum = 0.0;
+  for (const uint64_t s : samples) {
+    sum += double(s);
+  }
+  return fmt::format("p50:{:.0f},p90:{:.0f},mean:{:.0f},min:{:.0f}", ns(at(0.5)), ns(at(0.9)),
+                     ns(sum / double(samples.size())), ns(double(samples.front())));
+}
+
+std::string RunFaultProbe(uint32_t count) {
+#if !defined(_WIN32)
+  return fmt::format("n={} done=0 status=unsupported", count);
+#else
+  const size_t page_size = rex::memory::page_size();
+  const bool wine = UnderWine();
+  const auto skipped = [&](std::string_view why) {
+    return fmt::format("n={} done=0 wine={} page_kb={} status={}", count, wine ? 1 : 0,
+                       page_size >> 10, why);
+  };
+  void* page = VirtualAlloc(nullptr, page_size, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);
+  if (!page) {
+    return skipped("alloc_failed");
+  }
+  DWORD old_protect = 0;
+  if (!VirtualProtect(page, page_size, PAGE_READONLY, &old_protect) ||
+      !VirtualProtect(page, page_size, PAGE_READWRITE, &old_protect)) {
+    VirtualProtect(page, page_size, PAGE_READWRITE, &old_protect);
+    VirtualFree(page, 0, MEM_RELEASE);
+    return skipped("protect_failed");
+  }
+  // First in the process chain, so the SDK's handler never sees the probe's
+  // faults; every other exception is passed on unchanged.
+  PVOID handler = AddVectoredExceptionHandler(1, FaultProbeHandler);
+  if (!handler) {
+    VirtualFree(page, 0, MEM_RELEASE);
+    return skipped("handler_failed");
+  }
+  g_fault_probe.page_size = page_size;
+  g_fault_probe.handled = 0;
+  g_fault_probe.restore_failures = 0;
+  g_fault_probe.page.store(static_cast<uint8_t*>(page), std::memory_order_release);
+  std::vector<uint64_t> arm, dispatch, disarm, resume, round_trip;
+  arm.reserve(count);
+  dispatch.reserve(count);
+  disarm.reserve(count);
+  resume.reserve(count);
+  round_trip.reserve(count);
+  uint32_t arm_failures = 0;
+  uint32_t no_fault = 0;
+  const auto steady_begin = std::chrono::steady_clock::now();
+  const uint64_t tsc_begin = rex::perf::ReadTsc();
+  // A TSC calibration interval of at least 20 ms whatever the probe costs.
+  std::this_thread::sleep_for(std::chrono::milliseconds(20));
+  volatile uint8_t* const target = static_cast<volatile uint8_t*>(page);
+  for (uint32_t i = 0; i < count; ++i) {
+    const uint64_t t0 = rex::perf::ReadTsc();
+    if (!rex::memory::Protect(page, page_size, rex::memory::PageAccess::kReadOnly)) {
+      ++arm_failures;
+      break;
+    }
+    const uint64_t t1 = rex::perf::ReadTsc();
+    const uint32_t handled_before = g_fault_probe.handled;
+    std::atomic_signal_fence(std::memory_order_seq_cst);
+    *target = uint8_t(i);
+    std::atomic_signal_fence(std::memory_order_seq_cst);
+    const uint64_t t2 = rex::perf::ReadTsc();
+    if (g_fault_probe.handled == handled_before) {
+      ++no_fault;
+      continue;
+    }
+    arm.push_back(t1 - t0);
+    dispatch.push_back(g_fault_probe.entry_tsc - t1);
+    disarm.push_back(g_fault_probe.restored_tsc - g_fault_probe.entry_tsc);
+    resume.push_back(t2 - g_fault_probe.restored_tsc);
+    round_trip.push_back(t2 - t1);
+  }
+  g_fault_probe.page.store(nullptr, std::memory_order_release);
+  RemoveVectoredExceptionHandler(handler);
+  VirtualProtect(page, page_size, PAGE_READWRITE, &old_protect);
+  VirtualFree(page, 0, MEM_RELEASE);
+  const uint64_t tsc_end = rex::perf::ReadTsc();
+  const uint64_t ns = uint64_t(std::chrono::duration_cast<std::chrono::nanoseconds>(
+                                   std::chrono::steady_clock::now() - steady_begin)
+                                   .count());
+  const double tsc_mhz = rex::perf::TscMhz(tsc_end - tsc_begin, ns);
+  const size_t done = round_trip.size();
+  std::vector<uint64_t> overhead(done);
+  for (size_t i = 0; i < done; ++i) {
+    overhead[i] = dispatch[i] + resume[i];
+  }
+  return fmt::format(
+      "n={} done={} wine={} page_kb={} tsc_mhz={:.0f} arm_ns={} dispatch_ns={} disarm_ns={} "
+      "resume_ns={} dispatch_resume_ns={} round_trip_ns={} arm_failures={} no_fault={} "
+      "restore_failures={} total_ms={:.1f} status={}",
+      count, done, wine ? 1 : 0, page_size >> 10, tsc_mhz, FormatProbeStatsNs(arm, tsc_mhz),
+      FormatProbeStatsNs(dispatch, tsc_mhz), FormatProbeStatsNs(disarm, tsc_mhz),
+      FormatProbeStatsNs(resume, tsc_mhz), FormatProbeStatsNs(overhead, tsc_mhz),
+      FormatProbeStatsNs(round_trip, tsc_mhz), arm_failures, no_fault,
+      g_fault_probe.restore_failures, double(ns) / 1e6, done == count ? "ok" : "partial");
+#endif
+}
 
 Snapshot Difference(const Snapshot& a, const Snapshot& b) {
   Snapshot d;

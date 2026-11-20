@@ -11,6 +11,7 @@ add_executable(unit_tests
     audio/xma_canary_fixes_test.cpp
     memory/access_diagnostics_test.cpp
     memory/watch_census_test.cpp
+    memory/unwatched_invalidation_test.cpp
     memory/read_watch_test.cpp
     memory/physical_mapping_test.cpp
     memory/heap_allocation_test.cpp
@@ -63,6 +64,7 @@ add_executable(unit_tests
     graphics/cp_l117_levers_test.cpp
     graphics/rt_memo2_test.cpp
     graphics/vb_slot_check_test.cpp
+    graphics/shm_census_test.cpp
     graphics/gpu_category_timing_test.cpp
     graphics/transfer_census_test.cpp
     graphics/transfer_elision_test.cpp
@@ -130,6 +132,9 @@ target_link_libraries(unit_tests PRIVATE
     rexcodegen
     rexruntime
     snappy
+    # M11 l119: src/graphics/shared_memory.cpp (compiled in above) hashes
+    # census pages with XXH3 (rex/hash.h).
+    xxHash::xxhash
     Catch2::Catch2WithMain
 )
 
