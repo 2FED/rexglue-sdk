@@ -225,6 +225,15 @@ REXCVAR_DEFINE_BOOL(d3d12_rt_update_memo_verify, false, "GPU/D3D12",
                     "Applied at the next frame")
     .lifecycle(rex::cvar::Lifecycle::kHotReload);
 
+REXCVAR_DEFINE_BOOL(d3d12_rt_update_memo2, false, "GPU/D3D12",
+                    "M11 l118: second level of d3d12_rt_update_memo (implies it): compare only the "
+                    "bits of each input the render-target update reads (rt_memo2.h: e.g. the "
+                    "culling bits of PA_SU_SC_MODE_CNTL, the colour info of an unused render "
+                    "target, the vertex shader of a clipped draw are ignored). "
+                    "d3d12_rt_update_memo_verify checks every hit. Per-input census in "
+                    "MCLA_CP_L118. Applied at the next frame")
+    .lifecycle(rex::cvar::Lifecycle::kHotReload);
+
 REXCVAR_DEFINE_BOOL(d3d12_cb_reuse, false, "GPU/D3D12",
                     "M11 l117 L1: reuse constant buffers of the current frame instead of uploading "
                     "again: the fetch constant buffer is kept while no vertex fetch constant the "
@@ -2543,15 +2552,29 @@ void D3D12CommandProcessor::LatchL101Options() {
     texture_cache_->SetFetchIdentityV2(tex.v2);
   }
   RtMemoOptions rt;
-  rt.memo = REXCVAR_GET(d3d12_rt_update_memo);
+  RtMemo2Options rt2;
+  rt2.memo2 = REXCVAR_GET(d3d12_rt_update_memo2);
+  // M11 l118: the second level implies the l101 memo.
+  rt.memo = REXCVAR_GET(d3d12_rt_update_memo) || rt2.memo2;
   rt.verify = REXCVAR_GET(d3d12_rt_update_memo_verify);
+  rt2.census = rt2.memo2 || rt.verify;
   if (!rt_memo_latched_ || rt.memo != rt_memo_options_.memo ||
       rt.verify != rt_memo_options_.verify) {
     rt_memo_latched_ = true;
     rt_update_memo_.Invalidate();
+    rt_census_last_valid_ = false;
     REXGPU_INFO("{}", FormatRtMemoConfigLine(rt, frame_current_));
   }
   rt_memo_options_ = rt;
+  if (!rt_memo2_latched_ || rt2.memo2 != rt_memo2_options_.memo2 ||
+      rt2.census != rt_memo2_options_.census) {
+    rt_memo2_latched_ = true;
+    // The memo holds projected or raw inputs: never compare across a switch.
+    rt_update_memo_.Invalidate();
+    rt_census_last_valid_ = false;
+    REXGPU_INFO("{}", FormatRtMemo2ConfigLine(rt2, rt, frame_current_));
+  }
+  rt_memo2_options_ = rt2;
 }
 
 RtUpdateInputs D3D12CommandProcessor::GatherRtUpdateInputs(
@@ -2617,8 +2640,15 @@ bool D3D12CommandProcessor::UpdateRenderTargetsMemo(bool is_rasterization_done,
     return render_target_cache_->Update(is_rasterization_done, normalized_depth_control,
                                         normalized_color_mask, vertex_shader);
   }
-  const RtUpdateInputs in = GatherRtUpdateInputs(is_rasterization_done, normalized_depth_control,
-                                                 normalized_color_mask, vertex_shader);
+  const RtUpdateInputs raw = GatherRtUpdateInputs(is_rasterization_done, normalized_depth_control,
+                                                  normalized_color_mask, vertex_shader);
+  // M11 l118: the census against the last recorded Update (raw inputs), and
+  // the second level compares the projected inputs (rt_memo2.h).
+  const RtMemo2Options options2 = rt_memo2_options_;
+  if (options2.census && rt_census_last_valid_) {
+    CountRtInputCensus(rt_census_last_, raw, rt_census_counters_);
+  }
+  const RtUpdateInputs in = options2.memo2 ? ProjectRtUpdateInputs(raw) : raw;
   const bool hit = rt_update_memo_.Decide(in, RtUpdateContextNow(), rt_memo_counters_);
   if (hit && !options.verify) {
     // Update would be a no-op (cp_l101_levers.h, section 2).
@@ -2641,10 +2671,13 @@ bool D3D12CommandProcessor::UpdateRenderTargetsMemo(bool is_rasterization_done,
   }
   if (!ok) {
     rt_update_memo_.Invalidate();
+    rt_census_last_valid_ = false;
     return false;
   }
   rt_update_memo_.Record(in, RtUpdateContextNow(),
                          render_target_cache_->LastUpdateTransfersEmpty());
+  rt_census_last_ = raw;
+  rt_census_last_valid_ = rt_update_memo_.valid();
   return true;
 }
 
@@ -4880,6 +4913,10 @@ void D3D12CommandProcessor::PerfSplitEmit(const std::string& reason) {
     REXGPU_INFO("{}", FormatCpL101Line(reason, window.seq, rt_memo_previous_, rt_memo_counters_,
                                        rt_memo_options_));
     rt_memo_previous_ = rt_memo_counters_;
+    // M11 l118: the second level and the per-input census.
+    REXGPU_INFO("{}", FormatCpL118Line(reason, window.seq, rt_census_previous_, rt_census_counters_,
+                                       rt_memo2_options_));
+    rt_census_previous_ = rt_census_counters_;
   }
   {
     // M11 l117: constant buffer reuse, index buffer view cache and narrow

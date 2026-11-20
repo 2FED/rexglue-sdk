@@ -45,6 +45,7 @@
 #include <rex/graphics/util/fetch_identity.h>
 #include <rex/graphics/util/cp_l101_levers.h>
 #include <rex/graphics/util/cp_l117_levers.h>
+#include <rex/graphics/util/rt_memo2.h>
 #include <rex/graphics/util/gpu_category_timing.h>
 #include <rex/perf/frame_dip.h>
 #include <rex/graphics/util/livery_diag.h>
@@ -1071,6 +1072,15 @@ class D3D12CommandProcessor : public CommandProcessor {
   RtUpdateMemo rt_update_memo_;
   RtMemoCounters rt_memo_counters_;
   RtMemoCounters rt_memo_previous_;
+  // M11 l118 (util/rt_memo2.h): the second-level memo d3d12_rt_update_memo2
+  // (projected inputs) and the per-input census of the MCLA_CP_L118 line; the
+  // raw inputs of the last recorded Update for the census.
+  RtMemo2Options rt_memo2_options_;
+  bool rt_memo2_latched_ = false;
+  RtCensusCounters rt_census_counters_;
+  RtCensusCounters rt_census_previous_;
+  RtUpdateInputs rt_census_last_;
+  bool rt_census_last_valid_ = false;
   void LatchL101Options();
   // The Update / extent-estimator inputs of the current draw.
   RtUpdateInputs GatherRtUpdateInputs(bool is_rasterization_done,
