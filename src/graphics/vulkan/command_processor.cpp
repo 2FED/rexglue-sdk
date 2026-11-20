@@ -4045,8 +4045,16 @@ bool VulkanCommandProcessor::IssueDraw(xenos::PrimitiveType prim_type, uint32_t 
       vfetch_bits_remaining &= ~(uint32_t(1) << j);
       uint32_t vfetch_index = i * 32 + j;
       uint64_t vfetch_bit = uint64_t(1) << (vfetch_index & 63);
+      // M11 l118: both skips only while every page of the range is still
+      // valid in shared memory (the D3D12 fix, always on here; this backend
+      // is not compiled in the MCLA builds).
+      bool vb_force_request = false;
       if (vertex_buffers_in_sync_[vfetch_index >> 6] & vfetch_bit) {
-        continue;
+        const VertexBufferState& synced = vertex_buffer_states_[vfetch_index];
+        if (shared_memory_->IsRangeValidLockFree(synced.address << 2, synced.size << 2)) {
+          continue;
+        }
+        vb_force_request = true;
       }
       xenos::xe_gpu_vertex_fetch_t vfetch_constant = regs.GetVertexFetch(vfetch_index);
       switch (vfetch_constant.type) {
@@ -4069,7 +4077,10 @@ bool VulkanCommandProcessor::IssueDraw(xenos::PrimitiveType prim_type, uint32_t 
           return false;
       }
       VertexBufferState& state = vertex_buffer_states_[vfetch_index];
-      if (state.address == vfetch_constant.address && state.size == vfetch_constant.size) {
+      if (!vb_force_request && state.address == vfetch_constant.address &&
+          state.size == vfetch_constant.size &&
+          shared_memory_->IsRangeValidLockFree(vfetch_constant.address << 2,
+                                               vfetch_constant.size << 2)) {
         vertex_buffers_in_sync_[vfetch_index >> 6] |= vfetch_bit;
         continue;
       }

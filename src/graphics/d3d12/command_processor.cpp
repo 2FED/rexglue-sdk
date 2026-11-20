@@ -234,6 +234,15 @@ REXCVAR_DEFINE_BOOL(d3d12_rt_update_memo2, false, "GPU/D3D12",
                     "MCLA_CP_L118. Applied at the next frame")
     .lifecycle(rex::cvar::Lifecycle::kHotReload);
 
+REXCVAR_DEFINE_BOOL(d3d12_vb_skip_validate, true, "GPU/D3D12",
+                    "M11 l118 (correctness fix): skip the shared-memory request of a vertex fetch "
+                    "slot (in sync, or the same address and size as its last request) only while "
+                    "every page of the range is still valid, so a buffer the CPU rewrote in place "
+                    "is uploaded again (upstream requests every slot). false = the old skips "
+                    "(A/B only); MCLA_VB counts the skips with an invalid page either way. "
+                    "Applied at the next frame")
+    .lifecycle(rex::cvar::Lifecycle::kHotReload);
+
 REXCVAR_DEFINE_BOOL(d3d12_cb_reuse, false, "GPU/D3D12",
                     "M11 l117 L1: reuse constant buffers of the current frame instead of uploading "
                     "again: the fetch constant buffer is kept while no vertex fetch constant the "
@@ -2575,6 +2584,23 @@ void D3D12CommandProcessor::LatchL101Options() {
     REXGPU_INFO("{}", FormatRtMemo2ConfigLine(rt2, rt, frame_current_));
   }
   rt_memo2_options_ = rt2;
+  // M11 l118: the vertex-slot skip validation.
+  const bool vb_validate = REXCVAR_GET(d3d12_vb_skip_validate);
+  if (!vb_validate_latched_ || vb_validate != vb_validate_) {
+    vb_validate_latched_ = true;
+    REXGPU_INFO("{}", FormatVbConfigLine(vb_validate, frame_current_));
+  }
+  vb_validate_ = vb_validate;
+}
+
+void D3D12CommandProcessor::NoteVbStale(uint32_t slot, uint32_t address_dwords,
+                                        uint32_t size_dwords, VbSkipKind kind) {
+  if (vb_stale_lines_ >= kVbStaleLinesPerSession) {
+    return;
+  }
+  ++vb_stale_lines_;
+  REXGPU_INFO("{}", FormatVbStaleLine(slot, address_dwords << 2, size_dwords << 2, kind,
+                                      vb_validate_, frame_current_, vb_draw_seq_));
 }
 
 RtUpdateInputs D3D12CommandProcessor::GatherRtUpdateInputs(
@@ -4917,6 +4943,9 @@ void D3D12CommandProcessor::PerfSplitEmit(const std::string& reason) {
     REXGPU_INFO("{}", FormatCpL118Line(reason, window.seq, rt_census_previous_, rt_census_counters_,
                                        rt_memo2_options_));
     rt_census_previous_ = rt_census_counters_;
+    // M11 l118: the vertex-slot skips of the same window.
+    REXGPU_INFO("{}", FormatVbLine(reason, window.seq, vb_previous_, vb_counters_, vb_validate_));
+    vb_previous_ = vb_counters_;
   }
   {
     // M11 l117: constant buffer reuse, index buffer view cache and narrow
@@ -6280,6 +6309,7 @@ bool D3D12CommandProcessor::IssueDraw(xenos::PrimitiveType primitive_type, uint3
 
   // Ensure vertex buffers are resident.
   const Shader::ConstantRegisterMap& constant_map_vertex = vertex_shader->constant_register_map();
+  ++vb_draw_seq_;
   for (uint32_t i = 0; i < rex::countof(constant_map_vertex.vertex_fetch_bitmap); ++i) {
     uint32_t vfetch_bits_remaining = constant_map_vertex.vertex_fetch_bitmap[i];
     uint32_t j;
@@ -6287,8 +6317,23 @@ bool D3D12CommandProcessor::IssueDraw(xenos::PrimitiveType primitive_type, uint3
       vfetch_bits_remaining &= ~(uint32_t(1) << j);
       uint32_t vfetch_index = i * 32 + j;
       uint64_t vfetch_bit = uint64_t(1) << (vfetch_index & 63);
+      ++vb_counters_.slots;
+      // M11 l118 (util/vb_slot_check.h): both skips only while every page of
+      // the range is still valid in shared memory (d3d12_vb_skip_validate);
+      // an in-sync slot's state is its last request (the bit is set only
+      // with the state, and a fetch constant write clears it).
+      bool vb_force_request = false;
       if (vertex_buffers_in_sync_[vfetch_index >> 6] & vfetch_bit) {
-        continue;
+        const VertexBufferState& synced = vertex_buffer_states_[vfetch_index];
+        const bool valid =
+            shared_memory_->IsRangeValidLockFree(synced.address << 2, synced.size << 2);
+        if (!valid) {
+          NoteVbStale(vfetch_index, synced.address, synced.size, VbSkipKind::kInSync);
+        }
+        if (DecideVbSkip(VbSkipKind::kInSync, valid, vb_validate_, vb_counters_)) {
+          continue;
+        }
+        vb_force_request = true;
       }
       xenos::xe_gpu_vertex_fetch_t vfetch_constant = regs.GetVertexFetch(vfetch_index);
       switch (vfetch_constant.type) {
@@ -6310,10 +6355,20 @@ bool D3D12CommandProcessor::IssueDraw(xenos::PrimitiveType primitive_type, uint3
           return false;
       }
       VertexBufferState& state = vertex_buffer_states_[vfetch_index];
-      if (state.address == vfetch_constant.address && state.size == vfetch_constant.size) {
-        vertex_buffers_in_sync_[vfetch_index >> 6] |= vfetch_bit;
-        continue;
+      if (!vb_force_request && state.address == vfetch_constant.address &&
+          state.size == vfetch_constant.size) {
+        const bool valid = shared_memory_->IsRangeValidLockFree(vfetch_constant.address << 2,
+                                                                vfetch_constant.size << 2);
+        if (!valid) {
+          NoteVbStale(vfetch_index, vfetch_constant.address, vfetch_constant.size,
+                      VbSkipKind::kSame);
+        }
+        if (DecideVbSkip(VbSkipKind::kSame, valid, vb_validate_, vb_counters_)) {
+          vertex_buffers_in_sync_[vfetch_index >> 6] |= vfetch_bit;
+          continue;
+        }
       }
+      ++vb_counters_.requests;
       SharedMemory::ScopedRequestSource census_source(*shared_memory_,
                                                       SharedMemory::RequestSource::kVertex);
       if (!shared_memory_->RequestRange(vfetch_constant.address << 2, vfetch_constant.size << 2)) {

@@ -46,6 +46,7 @@
 #include <rex/graphics/util/cp_l101_levers.h>
 #include <rex/graphics/util/cp_l117_levers.h>
 #include <rex/graphics/util/rt_memo2.h>
+#include <rex/graphics/util/vb_slot_check.h>
 #include <rex/graphics/util/gpu_category_timing.h>
 #include <rex/perf/frame_dip.h>
 #include <rex/graphics/util/livery_diag.h>
@@ -1081,6 +1082,17 @@ class D3D12CommandProcessor : public CommandProcessor {
   RtCensusCounters rt_census_previous_;
   RtUpdateInputs rt_census_last_;
   bool rt_census_last_valid_ = false;
+  // M11 l118 (util/vb_slot_check.h): the vertex-slot skips only while the
+  // range is valid (d3d12_vb_skip_validate, latched per frame with the l101
+  // options), the always-on MCLA_VB counters and the first MCLA_VB_STALE
+  // lines of the session.
+  bool vb_validate_ = true;
+  bool vb_validate_latched_ = false;
+  VbSlotCounters vb_counters_;
+  VbSlotCounters vb_previous_;
+  uint64_t vb_draw_seq_ = 0;
+  uint32_t vb_stale_lines_ = 0;
+  void NoteVbStale(uint32_t slot, uint32_t address_dwords, uint32_t size_dwords, VbSkipKind kind);
   void LatchL101Options();
   // The Update / extent-estimator inputs of the current draw.
   RtUpdateInputs GatherRtUpdateInputs(bool is_rasterization_done,

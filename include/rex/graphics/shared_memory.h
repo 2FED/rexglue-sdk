@@ -135,6 +135,14 @@ class SharedMemory {
   bool RequestRanges(const std::pair<uint32_t, uint32_t>* ranges, size_t count);
   bool RequestRange(uint32_t start, uint32_t length);
 
+  // M11 l118: whether every page of [start, start + length) is valid in the
+  // active valid-page bitmap, without locking (the scan of the RequestRanges
+  // fast path; util/vb_slot_check.h IsPageRangeValidInBitmap). true for length
+  // 0; false for a range outside the buffer or when no bitmap is active (the
+  // caller then requests the range, which decides). A page invalidated right
+  // after the check is the same race the RequestRanges fast path has.
+  bool IsRangeValidLockFree(uint32_t start, uint32_t length) const;
+
   // Marks the range and, if not exact_range, potentially its surroundings
   // (to up to the first GPU-written page, as an access violation exception
   // count optimization) as modified by the CPU, also invalidating GPU-written

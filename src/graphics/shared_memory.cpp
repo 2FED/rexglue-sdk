@@ -20,6 +20,7 @@
 #include <rex/bit.h>
 #include <rex/dbg.h>
 #include <rex/graphics/shared_memory.h>
+#include <rex/graphics/util/vb_slot_check.h>
 #include <rex/math.h>
 #include <rex/memory.h>
 #include <rex/thread.h>
@@ -744,29 +745,9 @@ bool SharedMemory::RequestRanges(const std::pair<uint32_t, uint32_t>* ranges, si
   if (valid_flags) {
     bool all_valid = true;
     for (const std::pair<uint32_t, uint32_t>& range : merged_ranges) {
-      if (!range.second) {
-        continue;
-      }
-      uint32_t page_first = range.first >> page_size_log2_;
-      uint32_t page_last = (range.first + range.second - 1) >> page_size_log2_;
-      uint32_t block_first = page_first >> 6;
-      uint32_t block_last = page_last >> 6;
-      for (uint32_t i = block_first; i <= block_last; ++i) {
-        uint64_t block_valid = valid_flags[i];
-        if (i == block_first) {
-          uint64_t block_before = (uint64_t(1) << (page_first & 63)) - 1;
-          block_valid |= block_before;
-        }
-        if (i == block_last && (page_last & 63) != 63) {
-          uint64_t block_inside = (uint64_t(1) << ((page_last & 63) + 1)) - 1;
-          block_valid |= ~block_inside;
-        }
-        if (block_valid != UINT64_MAX) {
-          all_valid = false;
-          break;
-        }
-      }
-      if (!all_valid) {
+      // M11 l118: the scan is shared with IsRangeValidLockFree.
+      if (!IsPageRangeValidInBitmap(valid_flags, page_size_log2_, range.first, range.second)) {
+        all_valid = false;
         break;
       }
     }
@@ -892,6 +873,20 @@ bool SharedMemory::RequestRanges(const std::pair<uint32_t, uint32_t>* ranges, si
 bool SharedMemory::RequestRange(uint32_t start, uint32_t length) {
   std::pair<uint32_t, uint32_t> range(start, length);
   return RequestRanges(&range, 1);
+}
+
+bool SharedMemory::IsRangeValidLockFree(uint32_t start, uint32_t length) const {
+  if (!length) {
+    return true;
+  }
+  if (start > kBufferSize || (kBufferSize - start) < length) {
+    return false;
+  }
+  const uint64_t* valid_flags = active_valid_flags_.load(std::memory_order_acquire);
+  if (!valid_flags) {
+    return false;
+  }
+  return IsPageRangeValidInBitmap(valid_flags, page_size_log2_, start, length);
 }
 
 std::pair<uint32_t, uint32_t> SharedMemory::MemoryInvalidationCallbackThunk(
