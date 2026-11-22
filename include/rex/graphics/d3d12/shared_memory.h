@@ -91,6 +91,10 @@ class D3D12SharedMemory : public SharedMemory {
 
   bool UploadRanges(const std::vector<std::pair<uint32_t, uint32_t>>& upload_page_ranges) override;
   uint64_t ShmCensusSubmission() const override;
+  // M11 l120 (a2): the shadow copies of changed hot pages (no MakeRangeValid).
+  bool SupportsShadowUploads() const override { return true; }
+  bool UploadShadowPages(const std::vector<uint32_t>& pages,
+                         const std::vector<const uint8_t*>& sources) override;
 
  private:
   D3D12CommandProcessor& command_processor_;

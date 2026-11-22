@@ -1099,6 +1099,9 @@ class D3D12CommandProcessor : public CommandProcessor {
   shm::Counters shm_previous_;
   shm::LineOptions shm_options_logged_;
   bool shm_config_logged_ = false;
+  // M11 l120 (a2): the MCLA_SHM_HOT line of the same window.
+  shm_hot::Counters shm_hot_previous_;
+  bool shm_hot_line_seen_ = false;
   void LatchL101Options();
   // The Update / extent-estimator inputs of the current draw.
   RtUpdateInputs GatherRtUpdateInputs(bool is_rasterization_done,

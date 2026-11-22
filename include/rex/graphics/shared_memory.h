@@ -21,6 +21,7 @@
 #include <vector>
 
 #include <rex/graphics/util/shm_census.h>
+#include <rex/graphics/util/shm_hot.h>
 #include <rex/memory.h>
 #include <rex/perf/perf_split.h>
 #include <rex/system/watch_census.h>
@@ -29,6 +30,12 @@
 
 // M11 l119 (shared_memory.cpp): the exact single-range request fast path.
 REXCVAR_DECLARE(bool, shared_memory_single_range_fast);
+// M11 l120 (a2, shared_memory.cpp): compare-before-copy for hot pages.
+REXCVAR_DECLARE(bool, shared_memory_hot_compare);
+REXCVAR_DECLARE(bool, shared_memory_hot_compare_verify);
+REXCVAR_DECLARE(int32_t, shared_memory_hot_compare_k);
+REXCVAR_DECLARE(int32_t, shared_memory_hot_compare_exit_equal);
+REXCVAR_DECLARE(int32_t, shared_memory_hot_compare_max_mb);
 
 namespace rex::graphics {
 
@@ -96,6 +103,12 @@ class SharedMemory {
   // Whether the census (mcla_shm_census) is on, as latched at the last frame
   // end.
   bool ShmCensusOn() const { return shm_census_on_.load(std::memory_order_relaxed); }
+  // M11 l120 (a2, util/shm_hot.h): compare-before-copy for hot pages
+  // (shared_memory_hot_compare / _verify, latched at the frame end): the
+  // cumulative MCLA_SHM_HOT counters and the latched options. Command
+  // processor thread.
+  shm_hot::Counters HotSnapshot() const;
+  const shm_hot::Options& HotOptions() const { return hot_options_; }
 
   virtual ~SharedMemory();
   // Call in the implementation-specific ClearCache.
@@ -231,6 +244,15 @@ class SharedMemory {
   void ShmHashUploadedPages(uint32_t page_first, uint32_t page_count, const uint8_t* source);
   // The current submission for the census's first-touch stamps (0: none).
   virtual uint64_t ShmCensusSubmission() const { return 0; }
+  // M11 l120 (a2): uploads the shadow copies of changed hot pages (pages
+  // ascending, sources[i] the 4 KiB shadow of pages[i], i.e. exactly the bytes
+  // the host buffer must hold) WITHOUT MakeRangeValid: no valid bit, no arm.
+  // Called only when SupportsShadowUploads(); otherwise the on mode is off.
+  virtual bool SupportsShadowUploads() const { return false; }
+  virtual bool UploadShadowPages(const std::vector<uint32_t>& pages,
+                                 const std::vector<const uint8_t*>& sources) {
+    return pages.empty() && sources.empty();
+  }
 
   const std::vector<std::pair<uint32_t, uint32_t>>& trace_download_ranges() {
     return trace_download_ranges_;
@@ -360,6 +382,52 @@ class SharedMemory {
                      uint32_t stamp);
   void ResetCensusWindow(bool clear_lock_counters);
   void ClearCensusShadowsLocked();
+  // M11 l120 (a2). hot_, the options and the counters belong to the command
+  // processor thread (no lock needed for them). The bitmaps mirror the table
+  // for other threads (relaxed atomics): hot_bits_ = hot or pending (written
+  // by the command processor only); hot_stale_bits_ = another path made a hot
+  // page valid, invalidated it exactly or watched it off the command processor
+  // (any thread; the command processor then drops the page); hot_faulted_bits_
+  // = a CPU write fault on the page since its shadow (any thread; verify).
+  shm_hot::HotPageTable hot_;
+  shm_hot::Options hot_options_;
+  shm_hot::Counters hot_counters_;
+  bool hot_options_latched_ = false;
+  std::unique_ptr<std::atomic<uint64_t>[]> hot_bits_;
+  std::unique_ptr<std::atomic<uint64_t>[]> hot_stale_bits_;
+  std::unique_ptr<std::atomic<uint64_t>[]> hot_faulted_bits_;
+  uint32_t hot_words_ = 0;
+  std::atomic<uint8_t> hot_mode_shared_{0};
+  std::atomic<uint32_t> hot_total_{0};
+  std::atomic<bool> hot_reset_requested_{false};
+  std::atomic<uint64_t> hot_faults_class_[shm_hot::kThreadClassCount]{};
+  std::atomic<uint64_t> hot_stale_marks_{0};
+  std::vector<uint32_t> hot_candidates_;
+  std::vector<std::pair<uint32_t, shm_hot::ExitReason>> hot_exits_;
+  std::vector<uint32_t> hot_copy_pages_;
+  std::vector<const uint8_t*> hot_copy_sources_;
+  std::vector<uint32_t> hot_changed_pages_;
+  std::vector<std::pair<uint32_t, uint32_t>> hot_cold_runs_;
+  bool HotBit(const std::unique_ptr<std::atomic<uint64_t>[]>& bits, uint32_t page) const {
+    return (page >> 6) < hot_words_ &&
+           ((bits[page >> 6].load(std::memory_order_relaxed) >> (page & 63)) & 1) != 0;
+  }
+  void HotSetBit(const std::unique_ptr<std::atomic<uint64_t>[]>& bits, uint32_t page, bool value);
+  bool HotAnyInRange(uint32_t start, uint32_t length) const;
+  void HotMarkStaleInRange(uint32_t page_first, uint32_t page_last);
+  void HotFrameEnd();
+  void HotExitPage(uint32_t page, shm_hot::ExitReason reason);
+  void HotExitRange(uint32_t start, uint32_t length, shm_hot::ExitReason reason);
+  void HotExitAll(shm_hot::ExitReason reason);
+  bool HotEligibleLocked(uint32_t page, shm_hot::Refusal* refusal) const;
+  bool HotTakeShadow(uint32_t page, const uint8_t* guest);
+  bool HotCompare(uint32_t page, const uint8_t* guest, const std::pair<uint32_t, uint32_t>* merged,
+                  size_t merged_count, bool* any_span);
+  void HotSplitAndCompare(const std::pair<uint32_t, uint32_t>* merged, size_t merged_count);
+  void HotVerifyAfterRequest(const std::pair<uint32_t, uint32_t>* merged, size_t merged_count,
+                             uint32_t source);
+  void HotNoteColdUploads(uint32_t source);
+  void HotFireGlobalWatches();
   // Step 2 under the global lock: extends upload_ranges_ in place.
   void ExtendUploadRangesLocked(uint32_t ahead_pages, const uint64_t* valid_flags);
   // Step 2 shadow under the global lock, before the range is marked valid.

@@ -65,6 +65,7 @@ add_executable(unit_tests
     graphics/rt_memo2_test.cpp
     graphics/vb_slot_check_test.cpp
     graphics/shm_census_test.cpp
+    graphics/shm_hot_test.cpp
     graphics/gpu_category_timing_test.cpp
     graphics/transfer_census_test.cpp
     graphics/transfer_elision_test.cpp

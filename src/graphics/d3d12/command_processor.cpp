@@ -4978,6 +4978,16 @@ void D3D12CommandProcessor::PerfSplitEmit(const std::string& reason) {
     REXGPU_INFO("{}", shm::FormatShmLine(reason, window.seq, shm_previous_, snapshot,
                                          window.tsc_mhz, options));
     shm_previous_ = snapshot;
+    // M11 l120 (a2): the hot set of the same window (while the mode is on or
+    // verify, and once more after it was switched off).
+    const shm_hot::Options& hot_options = shared_memory_->HotOptions();
+    if (hot_options.mode != shm_hot::Mode::kOff || shm_hot_line_seen_) {
+      const shm_hot::Counters hot = shared_memory_->HotSnapshot();
+      REXGPU_INFO("{}", shm_hot::FormatLine(reason, window.seq, shm_hot_previous_, hot,
+                                            window.tsc_mhz, hot_options));
+      shm_hot_previous_ = hot;
+      shm_hot_line_seen_ = hot_options.mode != shm_hot::Mode::kOff;
+    }
   }
   {
     // M11 l117: constant buffer reuse, index buffer view cache and narrow

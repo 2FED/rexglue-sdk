@@ -449,4 +449,53 @@ bool D3D12SharedMemory::UploadRanges(
   return true;
 }
 
+bool D3D12SharedMemory::UploadShadowPages(const std::vector<uint32_t>& pages,
+                                          const std::vector<const uint8_t*>& sources) {
+  if (pages.empty()) {
+    return true;
+  }
+  if (pages.size() != sources.size()) {
+    return false;
+  }
+  // M11 l120 (a2): the same transition and copy recording as UploadRanges,
+  // from the shadows (the bytes the host buffer must hold) instead of guest
+  // memory, and without MakeRangeValid: the pages stay invalid and unarmed.
+  GpuCatScope gpu_cat_scope(command_processor_, GpuCat::kSharedMemoryUpload);
+  CommitUAVWritesAndTransitionBuffer(D3D12_RESOURCE_STATE_COPY_DEST);
+  command_processor_.SubmitBarriers();
+  auto& command_list = command_processor_.GetDeferredCommandList();
+  const uint32_t page_size_log2_value = page_size_log2();
+  const size_t page_size = size_t(1) << page_size_log2_value;
+  size_t i = 0;
+  while (i < pages.size()) {
+    size_t run_end = i + 1;
+    while (run_end < pages.size() && pages[run_end] == pages[run_end - 1] + 1) {
+      ++run_end;
+    }
+    trace_writer_.WriteMemoryRead(pages[i] << page_size_log2_value, uint32_t(run_end - i)
+                                                                        << page_size_log2_value);
+    size_t k = i;
+    while (k < run_end) {
+      ID3D12Resource* upload_buffer;
+      size_t upload_buffer_offset, upload_buffer_size;
+      uint8_t* upload_buffer_mapping = upload_buffer_pool_->RequestPartial(
+          command_processor_.GetCurrentSubmission(), (run_end - k) << page_size_log2_value,
+          page_size, &upload_buffer, &upload_buffer_offset, &upload_buffer_size, nullptr);
+      if (upload_buffer_mapping == nullptr) {
+        REXGPU_ERROR("Shared memory: Failed to get an upload buffer for hot page copies");
+        return false;
+      }
+      const size_t count = upload_buffer_size >> page_size_log2_value;
+      for (size_t q = 0; q < count; ++q) {
+        std::memcpy(upload_buffer_mapping + (q << page_size_log2_value), sources[k + q], page_size);
+      }
+      command_list.D3DCopyBufferRegion(buffer_, UINT64(pages[k]) << page_size_log2_value,
+                                       upload_buffer, UINT64(upload_buffer_offset),
+                                       UINT64(upload_buffer_size));
+      k += count;
+    }
+    i = run_end;
+  }
+  return true;
+}
 }  // namespace rex::graphics::d3d12
