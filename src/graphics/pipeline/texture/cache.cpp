@@ -232,6 +232,7 @@ TextureCache::TextureCache(const RegisterFile& register_file, SharedMemory& shar
     std::memset(scaled_resolve_pages_l2_, 0, sizeof(scaled_resolve_pages_l2_));
     scaled_resolve_global_watch_handle_ =
         shared_memory.RegisterGlobalWatch(ScaledResolveGlobalWatchCallbackThunk, this);
+    shared_memory.SetHotScaledProbe(HotScaledProbeThunk, this);
   }
 }
 
@@ -239,6 +240,7 @@ TextureCache::~TextureCache() {
   DestroyAllTextures(true);
 
   if (scaled_resolve_global_watch_handle_) {
+    shared_memory().SetHotScaledProbe(nullptr, nullptr);
     shared_memory().UnregisterGlobalWatch(scaled_resolve_global_watch_handle_);
   }
 }
@@ -1469,6 +1471,10 @@ bool TextureCache::IsRangeScaledResolved(uint32_t start_unscaled, uint32_t lengt
     }
   }
   return false;
+}
+
+bool TextureCache::HotScaledProbeThunk(void* context, uint32_t start, uint32_t length) {
+  return static_cast<TextureCache*>(context)->IsRangeScaledResolved(start, length);
 }
 
 void TextureCache::ScaledResolveGlobalWatchCallbackThunk(

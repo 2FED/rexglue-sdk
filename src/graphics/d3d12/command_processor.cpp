@@ -4987,6 +4987,12 @@ void D3D12CommandProcessor::PerfSplitEmit(const std::string& reason) {
                                             window.tsc_mhz, hot_options));
       shm_hot_previous_ = hot;
       shm_hot_line_seen_ = hot_options.mode != shm_hot::Mode::kOff;
+      // M11 l121: the first hot pages requested in the window and their
+      // consumers (source, vertex fetch slot, requests, bytes, changes).
+      uint64_t more = 0;
+      shared_memory_->HotTakeWindowPages(shm_hot_window_pages_, &more);
+      REXGPU_INFO("{}", shm_hot::FormatWindowPagesLine(reason, window.seq, shm_hot_window_pages_,
+                                                       more, shm::kSourceNames, shm::kSourceCount));
     }
   }
   {
@@ -6413,7 +6419,12 @@ bool D3D12CommandProcessor::IssueDraw(xenos::PrimitiveType primitive_type, uint3
       ++vb_counters_.requests;
       SharedMemory::ScopedRequestSource census_source(*shared_memory_,
                                                       SharedMemory::RequestSource::kVertex);
-      if (!shared_memory_->RequestRange(vfetch_constant.address << 2, vfetch_constant.size << 2)) {
+      // M11 l121: the slot of this request for the MCLA_SHM_HOT_PAGES list.
+      shared_memory_->SetHotRequestSlot(int32_t(vfetch_index));
+      const bool vb_requested =
+          shared_memory_->RequestRange(vfetch_constant.address << 2, vfetch_constant.size << 2);
+      shared_memory_->SetHotRequestSlot(-1);
+      if (!vb_requested) {
         REXGPU_ERROR(
             "Failed to request vertex buffer at 0x{:08X} (size {}) in the "
             "shared memory",

@@ -656,6 +656,9 @@ class TextureCache {
   // Checks if there are any pages that contain scaled resolve data within the
   // range.
   bool IsRangeScaledResolved(uint32_t start_unscaled, uint32_t length_unscaled);
+  // M11 l121: SharedMemory::HotScaledProbe (the hot-page lever's
+  // global_fire_cleared and gpu_exit_after_mark counters).
+  static bool HotScaledProbeThunk(void* context, uint32_t start, uint32_t length);
   // Global shared memory invalidation callback for invalidating scaled resolved
   // texture data.
   static void ScaledResolveGlobalWatchCallbackThunk(

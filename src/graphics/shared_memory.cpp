@@ -85,6 +85,15 @@ REXCVAR_DEFINE_INT32(
     "it is full the hot page changed longest ago is evicted")
     .lifecycle(rex::cvar::Lifecycle::kHotReload);
 
+REXCVAR_DEFINE_BOOL(
+    shared_memory_hot_compare_span, false, "GPU",
+    "M11 l121 (KI-090 A/B only): true = the l120 behaviour of shared_memory_hot_compare: "
+    "compare only the requested bytes of a hot page and fire the global watches for the "
+    "page alone. false (default) = compare the whole page and treat a difference as the "
+    "write fault it replaces (the same invalidation and watch callbacks over the 256 KiB "
+    "block). Latched at the frame end")
+    .lifecycle(rex::cvar::Lifecycle::kHotReload);
+
 namespace rex::graphics {
 
 namespace wc = rex::memory::watch_census;
@@ -228,6 +237,22 @@ void SharedMemory::InitializeCommon() {
     hot_stale_bits_[i].store(0, std::memory_order_relaxed);
     hot_faulted_bits_[i].store(0, std::memory_order_relaxed);
   }
+  // M11 l121: the shadow and verify bitmaps and the per-page fault records.
+  hot_shadow_bits_.reset(new std::atomic<uint64_t>[num_system_page_flags_]);
+  hot_covered_bits_.reset(new std::atomic<uint64_t>[num_system_page_flags_]);
+  for (uint32_t i = 0; i < num_system_page_flags_; ++i) {
+    hot_shadow_bits_[i].store(0, std::memory_order_relaxed);
+    hot_covered_bits_[i].store(0, std::memory_order_relaxed);
+  }
+  {
+    const size_t pages = size_t(num_system_page_flags_) * 64;
+    hot_fault_watches_.reset(new std::atomic<uint32_t>[pages]);
+    hot_fault_watch_page_.reset(new std::atomic<uint32_t>[pages]);
+    for (size_t i = 0; i < pages; ++i) {
+      hot_fault_watches_[i].store(0, std::memory_order_relaxed);
+      hot_fault_watch_page_[i].store(UINT32_MAX, std::memory_order_relaxed);
+    }
+  }
   hot_words_ = num_system_page_flags_;
   hot_total_.store(0, std::memory_order_relaxed);
   census_.history.assign(num_system_page_flags_, 0);
@@ -254,6 +279,7 @@ void SharedMemory::ShutdownCommon() {
   // M11 l120 (a2): nothing is hot any more (the bitmaps stay allocated).
   hot_total_.store(0, std::memory_order_relaxed);
   hot_words_ = 0;
+  hot_emul_deferred_.clear();
 
   FireWatches(0, (kBufferSize - 1) >> page_size_log2_, false);
   assert_true(global_watches_.empty());
@@ -505,7 +531,8 @@ void SharedMemory::UnwatchMemoryRange(WatchHandle handle) {
   UnlinkWatchRange(reinterpret_cast<WatchRange*>(handle));
 }
 
-void SharedMemory::FireWatches(uint32_t page_first, uint32_t page_last, bool invalidated_by_gpu) {
+uint32_t SharedMemory::FireWatches(uint32_t page_first, uint32_t page_last,
+                                   bool invalidated_by_gpu) {
   uint32_t address_first = page_first << page_size_log2_;
   uint32_t address_last = (page_last << page_size_log2_) + ((1 << page_size_log2_) - 1);
   uint32_t bucket_first = address_first >> kWatchBucketSizeLog2;
@@ -520,6 +547,7 @@ void SharedMemory::FireWatches(uint32_t page_first, uint32_t page_last, bool inv
   }
 
   // Fire per-range watches.
+  uint32_t fired = 0;
   for (uint32_t i = bucket_first; i <= bucket_last; ++i) {
     WatchNode* node = watch_buckets_[i];
     while (node != nullptr) {
@@ -531,9 +559,11 @@ void SharedMemory::FireWatches(uint32_t page_first, uint32_t page_last, bool inv
         range->callback(global_lock, range->callback_context, range->callback_data,
                         range->callback_argument, invalidated_by_gpu);
         UnlinkWatchRange(range);
+        ++fired;
       }
     }
   }
+  return fired;
 }
 
 void SharedMemory::RangeWrittenByGpu(uint32_t start, uint32_t length) {
@@ -873,6 +903,14 @@ bool SharedMemory::RequestRanges(const std::pair<uint32_t, uint32_t>* ranges, si
   // arms them).
   const bool hot_track = shm_cp && hot_options_.mode != shm_hot::Mode::kOff;
   bool hot_touch = false;
+  // M11 l121: the emulated faults of pages that left with a difference are
+  // made here (a vertex / index request is outside any texture-cache or
+  // watch-registration context) or at the frame end.
+  if (shm_cp && !hot_emul_deferred_.empty() &&
+      (census_source == uint32_t(RequestSource::kVertex) ||
+       census_source == uint32_t(RequestSource::kIndex))) {
+    HotDrainDeferred();
+  }
   if (hot_track && hot_total_.load(std::memory_order_relaxed)) {
     if (hot_reset_requested_.exchange(false, std::memory_order_relaxed)) {
       HotExitAll(shm_hot::ExitReason::kStale);
@@ -973,7 +1011,7 @@ bool SharedMemory::RequestRanges(const std::pair<uint32_t, uint32_t>* ranges, si
   hot_copy_pages_.clear();
   hot_copy_sources_.clear();
   if (hot_touch && hot_options_.mode == shm_hot::Mode::kOn) {
-    HotSplitAndCompare(merged, merged_count);
+    HotSplitAndCompare(merged, merged_count, census_source);
   }
   if (hot_track) {
     HotNoteColdUploads(census_source);
@@ -1193,6 +1231,68 @@ bool SharedMemory::IsRangeValidLockFree(uint32_t start, uint32_t length) const {
   return IsPageRangeValidInBitmap(valid_flags, page_size_log2_, start, length);
 }
 
+void SharedMemory::WidenInvalidationLocked(uint32_t& page_first, uint32_t& page_last) const {
+  const uint32_t block_first = page_first >> 6;
+  const uint32_t block_last = page_last >> 6;
+  const uint32_t widen_pages = InvalidateWidenPages();
+  const uint32_t requested_page_first = page_first;
+  const uint32_t requested_page_last = page_last;
+  // Check if a somewhat wider range (up to 256 KB with 4 KB pages) can be
+  // invalidated - if no GPU-written data nearby that was not intended to be
+  // invalidated since it's not in sync with CPU memory and can't be
+  // reuploaded. It's a lot cheaper to upload some excess data than to catch
+  // access violations - with 4 KB callbacks, 58410824 (being a
+  // software-rendered game) runs at 4 FPS on Intel Core i7-3770, with 64 KB,
+  // the CPU game code takes 3 ms to run per frame, but with 256 KB, it's
+  // 0.7 ms.
+  if (page_first & 63) {
+    uint64_t gpu_written_start = system_page_flags_valid_and_gpu_written_[block_first];
+    gpu_written_start &= (uint64_t(1) << (page_first & 63)) - 1;
+    page_first = (page_first & ~uint32_t(63)) + (64 - rex::lzcnt(gpu_written_start));
+  }
+  if ((page_last & 63) != 63) {
+    uint64_t gpu_written_end = system_page_flags_valid_and_gpu_written_[block_last];
+    gpu_written_end &= ~((uint64_t(1) << ((page_last & 63) + 1)) - 1);
+    page_last =
+        (page_last & ~uint32_t(63)) + (std::max(rex::tzcnt(gpu_written_end), uint8_t(1)) - 1);
+  }
+  if (widen_pages < 64) {
+    page_first = std::max(page_first, requested_page_first & ~(widen_pages - 1));
+    page_last = std::min(page_last, requested_page_last | (widen_pages - 1));
+  }
+}
+
+void SharedMemory::InvalidatePageRangeLocked(uint32_t page_first, uint32_t page_last) {
+  const uint32_t block_first = page_first >> 6;
+  const uint32_t block_last = page_last >> 6;
+  uint32_t dirty_blocks_mask = 0;
+  uint64_t* valid_flags = active_valid_flags_.load(std::memory_order_relaxed);
+  for (uint32_t i = block_first; i <= block_last; ++i) {
+    uint64_t invalidate_bits = UINT64_MAX;
+    if (i == block_first) {
+      invalidate_bits &= ~((uint64_t(1) << (page_first & 63)) - 1);
+    }
+    if (i == block_last && (page_last & 63) != 63) {
+      invalidate_bits &= (uint64_t(1) << ((page_last & 63) + 1)) - 1;
+    }
+    if (valid_flags) {
+      valid_flags[i] &= ~invalidate_bits;
+    }
+    system_page_flags_valid_and_gpu_written_[i] &= ~invalidate_bits;
+    dirty_blocks_mask |= uint32_t(1) << (i >> 6);
+  }
+  gpu_written_data_dirty_.store(true, std::memory_order_relaxed);
+  dirty_blocks_.fetch_or(dirty_blocks_mask, std::memory_order_relaxed);
+
+  // Step 2 shadow: only while the census is on (switching it on clears it).
+  if (census_enabled_.load(std::memory_order_relaxed) &&
+      census_.shadow[0].size() == num_system_page_flags_) {
+    for (auto& shadow : census_.shadow) {
+      wc::ClearPages(shadow.data(), page_first, page_last);
+    }
+  }
+}
+
 std::pair<uint32_t, uint32_t> SharedMemory::MemoryInvalidationCallbackThunk(
     void* context_ptr, uint32_t physical_address_start, uint32_t length, bool exact_range) {
   return reinterpret_cast<SharedMemory*>(context_ptr)
@@ -1209,8 +1309,6 @@ std::pair<uint32_t, uint32_t> SharedMemory::MemoryInvalidationCallback(
 
   uint32_t page_first = physical_address_start >> page_size_log2_;
   uint32_t page_last = physical_address_last >> page_size_log2_;
-  uint32_t block_first = page_first >> 6;
-  uint32_t block_last = page_last >> 6;
 
   auto global_lock = global_critical_region_.Acquire();
 
@@ -1258,61 +1356,53 @@ std::pair<uint32_t, uint32_t> SharedMemory::MemoryInvalidationCallback(
       }
     }
   }
+  const uint32_t fault_page_first = page_first;
+  const uint32_t fault_page_last = page_last;
   if (!exact_range) {
-    const uint32_t widen_pages = InvalidateWidenPages();
-    const uint32_t requested_page_first = page_first;
-    const uint32_t requested_page_last = page_last;
-    // Check if a somewhat wider range (up to 256 KB with 4 KB pages) can be
-    // invalidated - if no GPU-written data nearby that was not intended to be
-    // invalidated since it's not in sync with CPU memory and can't be
-    // reuploaded. It's a lot cheaper to upload some excess data than to catch
-    // access violations - with 4 KB callbacks, 58410824 (being a
-    // software-rendered game) runs at 4 FPS on Intel Core i7-3770, with 64 KB,
-    // the CPU game code takes 3 ms to run per frame, but with 256 KB, it's
-    // 0.7 ms.
-    if (page_first & 63) {
-      uint64_t gpu_written_start = system_page_flags_valid_and_gpu_written_[block_first];
-      gpu_written_start &= (uint64_t(1) << (page_first & 63)) - 1;
-      page_first = (page_first & ~uint32_t(63)) + (64 - rex::lzcnt(gpu_written_start));
+    // M11 l121: moved to WidenInvalidationLocked (unchanged), shared with the
+    // emulated faults of the hot-page lever.
+    WidenInvalidationLocked(page_first, page_last);
+  }
+
+  // M11 l121 (verify, KI-090): the old path's view of the hot pages with a
+  // shadow. The range watches this fault fires are recorded on its faulting
+  // hot pages (tex_watch_missed if the page's next compare finds it equal),
+  // and every hot page of the widened range is covered (global_fire_extra).
+  if (!exact_range && hot_total_.load(std::memory_order_relaxed) &&
+      hot_mode_shared_.load(std::memory_order_relaxed) == uint8_t(shm_hot::Mode::kVerify)) {
+    bool any_shadow = false;
+    for (uint32_t page = fault_page_first; page <= fault_page_last && !any_shadow; ++page) {
+      any_shadow = HotBit(hot_shadow_bits_, page);
     }
-    if ((page_last & 63) != 63) {
-      uint64_t gpu_written_end = system_page_flags_valid_and_gpu_written_[block_last];
-      gpu_written_end &= ~((uint64_t(1) << ((page_last & 63) + 1)) - 1);
-      page_last =
-          (page_last & ~uint32_t(63)) + (std::max(rex::tzcnt(gpu_written_end), uint8_t(1)) - 1);
+    if (any_shadow) {
+      uint32_t first_watch_page = UINT32_MAX;
+      const uint32_t watches = HotCountRangeWatchesLocked(page_first, page_last, &first_watch_page);
+      if (watches) {
+        for (uint32_t page = fault_page_first; page <= fault_page_last; ++page) {
+          if (HotBit(hot_shadow_bits_, page)) {
+            hot_fault_watches_[page].fetch_add(watches, std::memory_order_relaxed);
+            uint32_t expected = UINT32_MAX;
+            hot_fault_watch_page_[page].compare_exchange_strong(expected, first_watch_page,
+                                                                std::memory_order_relaxed);
+          }
+        }
+      }
     }
-    if (widen_pages < 64) {
-      page_first = std::max(page_first, requested_page_first & ~(widen_pages - 1));
-      page_last = std::min(page_last, requested_page_last | (widen_pages - 1));
+    for (uint32_t word = page_first >> 6; word <= (page_last >> 6) && word < hot_words_; ++word) {
+      uint64_t bits = hot_shadow_bits_[word].load(std::memory_order_relaxed);
+      if (word == (page_first >> 6)) {
+        bits &= ~((uint64_t(1) << (page_first & 63)) - 1);
+      }
+      if (word == (page_last >> 6) && (page_last & 63) != 63) {
+        bits &= (uint64_t(1) << ((page_last & 63) + 1)) - 1;
+      }
+      if (bits) {
+        hot_covered_bits_[word].fetch_or(bits, std::memory_order_relaxed);
+      }
     }
   }
 
-  uint32_t dirty_blocks_mask = 0;
-  uint64_t* valid_flags = active_valid_flags_.load(std::memory_order_relaxed);
-  for (uint32_t i = block_first; i <= block_last; ++i) {
-    uint64_t invalidate_bits = UINT64_MAX;
-    if (i == block_first) {
-      invalidate_bits &= ~((uint64_t(1) << (page_first & 63)) - 1);
-    }
-    if (i == block_last && (page_last & 63) != 63) {
-      invalidate_bits &= (uint64_t(1) << ((page_last & 63) + 1)) - 1;
-    }
-    if (valid_flags) {
-      valid_flags[i] &= ~invalidate_bits;
-    }
-    system_page_flags_valid_and_gpu_written_[i] &= ~invalidate_bits;
-    dirty_blocks_mask |= uint32_t(1) << (i >> 6);
-  }
-  gpu_written_data_dirty_.store(true, std::memory_order_relaxed);
-  dirty_blocks_.fetch_or(dirty_blocks_mask, std::memory_order_relaxed);
-
-  // Step 2 shadow: only while the census is on (switching it on clears it).
-  if (census_enabled_.load(std::memory_order_relaxed) &&
-      census_.shadow[0].size() == num_system_page_flags_) {
-    for (auto& shadow : census_.shadow) {
-      wc::ClearPages(shadow.data(), page_first, page_last);
-    }
-  }
+  InvalidatePageRangeLocked(page_first, page_last);
 
   ++g_watch_stats.invalidate_calls;
   g_watch_stats.invalidate_pages += page_last - page_first + 1;
@@ -1757,17 +1847,57 @@ void SharedMemory::HotExitPage(uint32_t page, shm_hot::ExitReason reason) {
   const bool refused = reason == shm_hot::ExitReason::kWatch ||
                        reason == shm_hot::ExitReason::kGpu ||
                        reason == shm_hot::ExitReason::kSource;
+  // M11 l121 (KI-090): what the old path did for the writes since the page's
+  // last compare, decided before the shadow is freed.
+  bool fire_page = false;
+  if (had_shadow && hot_options_.mode != shm_hot::Mode::kOff) {
+    if (reason == shm_hot::ExitReason::kGpu) {
+      // F2: GPU data supersedes the CPU bytes. The non-hot path makes exactly
+      // the callbacks of RangeWrittenByGpu (watches fired with
+      // invalidated_by_gpu = true, after the resolve set its scaled bits), so
+      // the exit fires nothing: a CPU-style fire here would clear the scaled
+      // bits of a resolve that has just set them.
+      if (HotScaled(page, page)) {
+        ++hot_counters_.gpu_exit_after_mark;
+        HotBad(shm_hot::BadKind::kGpuExitAfterMark, page, "");
+      }
+    } else {
+      const uint8_t* guest = memory().TranslatePhysical(page << page_size_log2_);
+      const bool verify = hot_options_.mode == shm_hot::Mode::kVerify;
+      if (hot_options_.span) {
+        // The l120 behaviour: a conservative global fire for the page.
+        if (verify) {
+          HotVerifyWouldEmulate(page);
+          HotResolveFaultRecord(page);
+        } else {
+          fire_page = true;
+        }
+      } else if (!hot_.PageEqual(page, guest)) {
+        // F3: the page changed since its last compare: the old path took a
+        // write fault for it. On: the same invalidation and callbacks, made at
+        // the next vertex / index request or frame end (an exit can happen
+        // inside WatchMemoryRange or a texture request, where no watch may
+        // fire).
+        if (verify) {
+          HotVerifyWouldEmulate(page);
+        } else {
+          hot_emul_deferred_.push_back(page);
+        }
+      } else if (verify) {
+        HotResolveFaultRecord(page);
+      }
+    }
+  }
   hot_.Exit(page, refused ? hot_options_.cooldown_refused : hot_options_.cooldown);
   HotSetBit(hot_bits_, page, false);
   HotSetBit(hot_stale_bits_, page, false);
-  HotSetBit(hot_faulted_bits_, page, false);
+  HotSetBit(hot_shadow_bits_, page, false);
+  HotClearVerifyRecord(page);
   ++hot_counters_.exits[uint32_t(reason)];
   hot_total_.store(hot_.hot_or_pending(), std::memory_order_relaxed);
   // On: the page is invalid and unarmed now, so its next request uploads and
-  // arms it as any cold page. Writes since its last compare were not seen by
-  // the global watches: fire them for the page (conservative; range watches
-  // never overlap a hot page).
-  if (had_shadow && hot_options_.mode == shm_hot::Mode::kOn) {
+  // arms it as any cold page.
+  if (fire_page) {
     hot_changed_pages_.push_back(page);
     HotFireGlobalWatches();
   }
@@ -1839,7 +1969,8 @@ bool SharedMemory::HotTakeShadow(uint32_t page, const uint8_t* guest) {
   if (first) {
     ++hot_counters_.shadows_taken;
   }
-  HotSetBit(hot_faulted_bits_, page, false);
+  HotSetBit(hot_shadow_bits_, page, true);
+  HotClearVerifyRecord(page);
   const uint64_t bytes = hot_.shadow_bytes();
   if (bytes > hot_counters_.shadow_bytes_peak) {
     hot_counters_.shadow_bytes_peak = bytes;
@@ -1847,39 +1978,56 @@ bool SharedMemory::HotTakeShadow(uint32_t page, const uint8_t* guest) {
   return true;
 }
 
-bool SharedMemory::HotCompare(uint32_t page, const uint8_t* guest,
-                              const std::pair<uint32_t, uint32_t>* merged, size_t merged_count,
-                              bool* any_span) {
-  bool equal = true;
-  *any_span = false;
+SharedMemory::HotCompareResult SharedMemory::HotCompare(uint32_t page, const uint8_t* guest,
+                                                        const std::pair<uint32_t, uint32_t>* merged,
+                                                        size_t merged_count, bool need_span,
+                                                        bool need_page) {
+  HotCompareResult r;
   const uint64_t begin = rex::perf::ReadTsc();
   for (size_t i = 0; i < merged_count; ++i) {
     const shm_hot::PageSpan span = shm_hot::RequestedSpan(page, merged[i].first, merged[i].second);
     if (!span.length) {
       continue;
     }
-    *any_span = true;
-    hot_counters_.cmp_bytes += span.length;
-    if (!hot_.CompareEqual(page, guest, span.offset, span.length)) {
-      equal = false;
+    if (!r.any_span) {
+      r.span_offset = span.offset;
+      r.span_length = span.length;
+    }
+    r.any_span = true;
+    r.span_bytes += span.length;
+    if (need_span) {
+      hot_counters_.cmp_bytes += span.length;
+      if (r.span_equal && !hot_.SpanEqual(page, guest, span.offset, span.length)) {
+        r.span_equal = false;
+      }
     }
   }
+  if (need_page) {
+    hot_counters_.cmp_bytes += shm_hot::kPageSize;
+    r.page_equal = hot_.PageEqual(page, guest);
+  }
   hot_counters_.cmp_ticks += rex::perf::ReadTsc() - begin;
-  if (*any_span) {
+  r.equal = hot_options_.span ? r.span_equal : r.page_equal;
+  // The span mode compares requested pages only; the whole-page mode also the
+  // pages an upload-ahead run covers.
+  if (r.any_span || !hot_options_.span) {
+    hot_.CountCompare(page, r.equal);
     ++hot_counters_.cmp;
-    if (equal) {
+    if (r.equal) {
       ++hot_counters_.cmp_same;
     } else {
       ++hot_counters_.cmp_diff;
     }
   }
-  return equal;
+  return r;
 }
 
 void SharedMemory::HotSplitAndCompare(const std::pair<uint32_t, uint32_t>* merged,
-                                      size_t merged_count) {
+                                      size_t merged_count, uint32_t source) {
   hot_cold_runs_.clear();
   hot_changed_pages_.clear();
+  const bool span_mode = hot_options_.span;
+  std::vector<uint32_t>& emulate = hot_emul_deferred_;
   uint32_t previous_copy = UINT32_MAX;
   for (const auto& run : upload_ranges_) {
     uint32_t cold_first = UINT32_MAX;
@@ -1893,15 +2041,15 @@ void SharedMemory::HotSplitAndCompare(const std::pair<uint32_t, uint32_t>* merge
       if (hot) {
         const uint8_t* guest = memory().TranslatePhysical(page << page_size_log2_);
         const uint8_t* copy_source = nullptr;
+        bool requested = false;
+        for (size_t i = 0; i < merged_count && !requested; ++i) {
+          requested = shm_hot::RequestedSpan(page, merged[i].first, merged[i].second).length != 0;
+        }
         if (hot_.state(page) == shm_hot::State::kPending) {
-          // Not requested (an upload-ahead page): stays as it is.
-          bool any_span = false;
-          for (size_t i = 0; i < merged_count && !any_span; ++i) {
-            any_span = shm_hot::RequestedSpan(page, merged[i].first, merged[i].second).length != 0;
-          }
-          if (!any_span) {
-            hot = true;
-          } else {
+          // Span mode (l120): an upload-ahead page that was not requested stays
+          // as it is. Whole-page mode: every page of the runs ends up equal to
+          // guest memory, as in the old path.
+          if (requested || !span_mode) {
             const uint64_t begin = rex::perf::ReadTsc();
             if (HotTakeShadow(page, guest)) {
               copy_source = hot_.Shadow(page);
@@ -1911,16 +2059,25 @@ void SharedMemory::HotSplitAndCompare(const std::pair<uint32_t, uint32_t>* merge
             }
             hot_counters_.copy_ticks += rex::perf::ReadTsc() - begin;
           }
-        } else {
-          bool any_span = false;
-          const bool equal = HotCompare(page, guest, merged, merged_count, &any_span);
-          if (any_span && !equal) {
+        } else if (requested || !span_mode) {
+          const HotCompareResult r =
+              HotCompare(page, guest, merged, merged_count, span_mode, !span_mode);
+          if (r.any_span) {
+            HotNoteWindowPage(page, source, r.span_bytes, !r.equal);
+          }
+          if (!r.equal) {
             // guest -> shadow (one snapshot), then the upload FROM the shadow.
             const uint64_t begin = rex::perf::ReadTsc();
             copy_source = hot_.CopyToShadow(page, guest);
             hot_counters_.copy_ticks += rex::perf::ReadTsc() - begin;
             hot_.NoteActivity(page);
-            hot_changed_pages_.push_back(page);
+            if (span_mode) {
+              hot_changed_pages_.push_back(page);
+            } else {
+              // F3: the change is the write fault the old path would have
+              // taken: the same invalidation and callbacks after the split.
+              emulate.push_back(page);
+            }
           }
         }
         if (copy_source) {
@@ -1948,7 +2105,13 @@ void SharedMemory::HotSplitAndCompare(const std::pair<uint32_t, uint32_t>* merge
     }
   }
   upload_ranges_.swap(hot_cold_runs_);
-  HotFireGlobalWatches();
+  if (span_mode) {
+    HotFireGlobalWatches();
+  }
+  // The emulated faults: after the run building, before the upload is
+  // recorded (the cold runs are final; an invalidation of a cold neighbour
+  // only makes its next request upload it again).
+  HotDrainDeferred();
 }
 
 void SharedMemory::HotFireGlobalWatches() {
@@ -1999,14 +2162,86 @@ void SharedMemory::HotVerifyAfterRequest(const std::pair<uint32_t, uint32_t>* me
       }
     }
   }
+  const bool span_mode = hot_options_.span;
+  // One hot page: the compare as the on mode makes it (both compares here),
+  // its classification against the old path, and the F4 records.
+  const auto verify_page = [&](uint32_t page, bool up, const HotCompareResult& r,
+                               const uint8_t* guest) {
+    const bool valid_after = IsRangeValidLockFree(page << page_size_log2_, 1u << page_size_log2_);
+    const bool faulted = HotBit(hot_faulted_bits_, page);
+    if (r.any_span) {
+      HotNoteWindowPage(page, source, r.span_bytes, !r.equal);
+    }
+    if (r.any_span && r.span_equal && !r.page_equal) {
+      // What the l120 span compare would have left stale in the host buffer.
+      ++hot_counters_.cmp_page_diff_span_same;
+      if (hot_counters_.info_lines < shm_hot::kBadLinesPerSession) {
+        ++hot_counters_.info_lines;
+        const uint8_t* shadow = hot_.Shadow(page);
+        uint32_t first_diff = 0;
+        while (first_diff < shm_hot::kPageSize && guest[first_diff] == shadow[first_diff]) {
+          ++first_diff;
+        }
+        REXGPU_INFO("{}",
+                    shm_hot::FormatSpanInfoLine(
+                        hot_counters_.info_lines, page, r.span_offset, r.span_length, first_diff,
+                        source < shm::kSourceCount ? shm::kSourceNames[source] : "other",
+                        source == uint32_t(RequestSource::kVertex) ? hot_request_slot_ : -1,
+                        hot_options_.mode, hot_.frame()));
+      }
+    }
+    if (r.equal) {
+      if (up || !valid_after) {
+        ++hot_counters_.cmp_same_invalid;
+        if (faulted) {
+          ++hot_counters_.cmp_same_but_faulted;
+        }
+      } else {
+        ++hot_counters_.cmp_same_valid;
+      }
+    } else {
+      ++hot_counters_.copies;  // the on mode would copy here
+      hot_.NoteActivity(page);
+      if (!up && valid_after) {
+        ++hot_counters_.cmp_diff_valid;
+        if (hot_bad_kind_lines_[uint32_t(shm_hot::BadKind::kDiffValid)] <
+            shm_hot::kBadLinesPerSession) {
+          ++hot_bad_kind_lines_[uint32_t(shm_hot::BadKind::kDiffValid)];
+          ++hot_counters_.bad_lines;
+          REXGPU_WARN("{}", shm_hot::FormatBadLine(
+                                hot_counters_.bad_lines, page, r.span_offset, r.span_length,
+                                source < shm::kSourceCount ? shm::kSourceNames[source] : "other",
+                                hot_options_.mode, hot_.frame()));
+        }
+      } else {
+        ++hot_counters_.cmp_diff_invalid;
+      }
+      // F4: the on mode would fire here (whole page: the emulated fault; span:
+      // the l120 page fire).
+      HotVerifyWouldEmulate(page);
+    }
+    // The range watches the old path fired for this page's faults: the whole
+    // page lever fires them when it finds a change; otherwise (or in span
+    // mode, which never fires range watches) they are missed.
+    if (r.equal || span_mode) {
+      HotResolveFaultRecord(page);
+    } else {
+      HotClearVerifyRecord(page);
+    }
+    // The shadow follows the bytes the old path holds in the host buffer:
+    // refreshed whenever it uploaded the page (and after a reported miss).
+    if (up || (!r.equal && valid_after)) {
+      HotTakeShadow(page, guest);
+    }
+  };
   uint32_t last_page = UINT32_MAX;
-  for (size_t r = 0; r < merged_count; ++r) {
-    if (!merged[r].second) {
+  for (size_t m = 0; m < merged_count; ++m) {
+    if (!merged[m].second) {
       continue;
     }
-    const uint32_t page_first = merged[r].first >> page_size_log2_;
+    const uint32_t page_first = merged[m].first >> page_size_log2_;
     const uint32_t page_last =
-        uint32_t((uint64_t(merged[r].first) + merged[r].second - 1) >> page_size_log2_);
+        uint32_t((uint64_t(merged[m].first) + merged[m].second - 1) >> page_size_log2_);
     for (uint32_t page = page_first; page <= page_last && page < hot_.page_count(); ++page) {
       if (page == last_page || !hot_.IsHotOrPending(page)) {
         continue;
@@ -2021,44 +2256,39 @@ void SharedMemory::HotVerifyAfterRequest(const std::pair<uint32_t, uint32_t>* me
         }
         continue;
       }
-      bool any_span = false;
-      const bool equal = HotCompare(page, guest, merged, merged_count, &any_span);
-      if (!any_span) {
+      const HotCompareResult r = HotCompare(page, guest, merged, merged_count, true, true);
+      if (!r.any_span) {
         continue;
       }
-      const bool valid_after = IsRangeValidLockFree(page << page_size_log2_, 1u << page_size_log2_);
-      const bool faulted = HotBit(hot_faulted_bits_, page);
-      if (equal) {
-        if (up || !valid_after) {
-          ++hot_counters_.cmp_same_invalid;
-          if (faulted) {
-            ++hot_counters_.cmp_same_but_faulted;
-          }
-        } else {
-          ++hot_counters_.cmp_same_valid;
+      verify_page(page, up, r, guest);
+    }
+  }
+  // Whole-page mode: the hot pages an upload-ahead run covered without a
+  // request (the on mode compares them too; the old path uploaded them).
+  if (!span_mode) {
+    for (const auto& run : upload_ranges_) {
+      for (uint32_t page = run.first; page < run.first + run.second && page < hot_.page_count();
+           ++page) {
+        if (!hot_.IsHotOrPending(page)) {
+          continue;
         }
-      } else {
-        ++hot_counters_.copies;  // the on mode would copy here
-        hot_.NoteActivity(page);
-        if (!up && valid_after) {
-          ++hot_counters_.cmp_diff_valid;
-          if (hot_counters_.bad_lines < shm_hot::kBadLinesPerSession) {
-            ++hot_counters_.bad_lines;
-            const shm_hot::PageSpan span =
-                shm_hot::RequestedSpan(page, merged[r].first, merged[r].second);
-            REXGPU_WARN("{}", shm_hot::FormatBadLine(
-                                  hot_counters_.bad_lines, page, span.offset, span.length,
-                                  source < shm::kSourceCount ? shm::kSourceNames[source] : "other",
-                                  hot_options_.mode, hot_.frame()));
-          }
-        } else {
-          ++hot_counters_.cmp_diff_invalid;
+        bool requested = false;
+        for (size_t m = 0; m < merged_count && !requested; ++m) {
+          requested = shm_hot::RequestedSpan(page, merged[m].first, merged[m].second).length != 0;
         }
-      }
-      // The shadow follows the bytes the old path holds in the host buffer:
-      // refreshed whenever it uploaded the page (and after a reported miss).
-      if (up || (!equal && valid_after)) {
-        HotTakeShadow(page, guest);
+        if (requested) {
+          continue;
+        }
+        const uint8_t* guest = memory().TranslatePhysical(page << page_size_log2_);
+        if (hot_.state(page) == shm_hot::State::kPending) {
+          if (HotTakeShadow(page, guest)) {
+            ++hot_counters_.copies;
+            hot_.NoteActivity(page);
+          }
+          continue;
+        }
+        const HotCompareResult r = HotCompare(page, guest, merged, merged_count, false, true);
+        verify_page(page, true, r, guest);
       }
     }
   }
@@ -2092,6 +2322,7 @@ void SharedMemory::HotFrameEnd() {
   o.enter_k = shm_hot::SanitizeK(REXCVAR_GET(shared_memory_hot_compare_k));
   o.exit_equal = shm_hot::SanitizeExitEqual(REXCVAR_GET(shared_memory_hot_compare_exit_equal));
   o.max_mb = shm_hot::SanitizeMaxMb(REXCVAR_GET(shared_memory_hot_compare_max_mb));
+  o.span = REXCVAR_GET(shared_memory_hot_compare_span);
   if (page_size_log2_ != shm_hot::kPageSizeLog2 || !hot_words_) {
     o.mode = shm_hot::Mode::kOff;
   }
@@ -2100,9 +2331,11 @@ void SharedMemory::HotFrameEnd() {
   }
   const bool changed = !hot_options_latched_ || o.mode != hot_options_.mode ||
                        o.enter_k != hot_options_.enter_k ||
-                       o.exit_equal != hot_options_.exit_equal || o.max_mb != hot_options_.max_mb;
+                       o.exit_equal != hot_options_.exit_equal || o.max_mb != hot_options_.max_mb ||
+                       o.span != hot_options_.span;
   if (changed) {
-    if (o.mode != hot_options_.mode) {
+    // Exits under the options that were in force (HotExitPage reads them).
+    if (o.mode != hot_options_.mode || o.span != hot_options_.span) {
       HotExitAll(shm_hot::ExitReason::kMode);
     }
     if (o.mode != shm_hot::Mode::kOff && !hot_.page_count()) {
@@ -2116,6 +2349,7 @@ void SharedMemory::HotFrameEnd() {
   hot_options_ = o;
   hot_mode_shared_.store(uint8_t(o.mode), std::memory_order_relaxed);
   if (o.mode == shm_hot::Mode::kOff) {
+    HotDrainDeferred();  // the emulated faults of the pages the switch-off took out
     return;
   }
   ++hot_counters_.frames;
@@ -2162,6 +2396,187 @@ void SharedMemory::HotFrameEnd() {
   }
   hot_total_.store(hot_.hot_or_pending(), std::memory_order_relaxed);
   hot_counters_.hot_page_frames += hot_.hot_count();
+  HotDrainDeferred();
+}
+
+// ---------------------------------------------------------------------------
+// M11 l121 (KI-090): the whole-page lever's parity with the old path, and the
+// extended verify (docs/evidence/M11-l121-sdk-hot-compare-fixes-20261122.md).
+// ---------------------------------------------------------------------------
+
+bool SharedMemory::HotScaled(uint32_t page_first, uint32_t page_last) const {
+  return hot_scaled_probe_ &&
+         hot_scaled_probe_(hot_scaled_probe_context_, page_first << page_size_log2_,
+                           (page_last - page_first + 1) << page_size_log2_);
+}
+
+uint32_t SharedMemory::HotCountRangeWatchesLocked(uint32_t page_first, uint32_t page_last,
+                                                  uint32_t* first_watch_page) const {
+  // As FireWatches selects them; a range linked into several buckets is
+  // counted in the first bucket of the walk that holds it.
+  const uint32_t bucket_first = (page_first << page_size_log2_) >> kWatchBucketSizeLog2;
+  const uint32_t bucket_last =
+      ((page_last << page_size_log2_) + ((1u << page_size_log2_) - 1)) >> kWatchBucketSizeLog2;
+  uint32_t count = 0;
+  for (uint32_t i = bucket_first; i <= bucket_last && i < kWatchBucketCount; ++i) {
+    for (const WatchNode* node = watch_buckets_[i]; node != nullptr;
+         node = node->bucket_node_next) {
+      const WatchRange* range = node->range;
+      if (page_first > range->page_last || page_last < range->page_first) {
+        continue;
+      }
+      const uint32_t range_bucket = (range->page_first << page_size_log2_) >> kWatchBucketSizeLog2;
+      if (i != std::max(bucket_first, range_bucket)) {
+        continue;
+      }
+      if (!count) {
+        *first_watch_page = range->page_first;
+      }
+      ++count;
+    }
+  }
+  return count;
+}
+
+void SharedMemory::HotEmulateFault(uint32_t page) {
+  // F3 (on, whole-page mode): exactly what MemoryInvalidationCallback does for
+  // a write fault on the page (the widened invalidation, the global and range
+  // watches with invalidated_by_gpu = false), without the protection change:
+  // the hot page was never armed, an armed cold neighbour stays armed (its
+  // next upload re-validates it; arming an armed page is no call).
+  uint32_t page_first = page;
+  uint32_t page_last = page;
+  uint32_t fired = 0;
+  bool cleared = false;
+  {
+    auto global_lock = global_critical_region_.Acquire();
+    WidenInvalidationLocked(page_first, page_last);
+    InvalidatePageRangeLocked(page_first, page_last);
+    cleared = HotScaled(page_first, page_last);
+    hot_counters_.global_fires += global_watches_.size();
+    fired = FireWatches(page_first, page_last, false);
+  }
+  ++hot_counters_.emul_faults;
+  hot_counters_.emul_pages += page_last - page_first + 1;
+  hot_counters_.emul_tex += fired;
+  if (cleared) {
+    ++hot_counters_.global_fire_cleared;
+    HotBad(shm_hot::BadKind::kGlobalFireCleared, page,
+           fmt::format("first=0x{:08X} last=0x{:08X}", page_first << page_size_log2_,
+                       ((page_last + 1) << page_size_log2_) - 1));
+  }
+}
+
+void SharedMemory::HotDrainDeferred() {
+  if (hot_emul_deferred_.empty()) {
+    return;
+  }
+  std::vector<uint32_t> pages;
+  pages.swap(hot_emul_deferred_);
+  for (uint32_t page : pages) {
+    HotEmulateFault(page);
+  }
+  if (hot_emul_deferred_.empty()) {
+    pages.clear();
+    hot_emul_deferred_.swap(pages);  // keep the capacity
+  }
+}
+
+void SharedMemory::HotVerifyWouldEmulate(uint32_t page) {
+  // Verify: the fire the on mode would make now (whole page: the widened
+  // emulated fault; span: the l120 fire for the page alone), against what
+  // the old path did.
+  uint32_t page_first = page;
+  uint32_t page_last = page;
+  if (!hot_options_.span) {
+    auto global_lock = global_critical_region_.Acquire();
+    WidenInvalidationLocked(page_first, page_last);
+    ++hot_counters_.emul_faults;
+    hot_counters_.emul_pages += page_last - page_first + 1;
+  }
+  if (HotScaled(page_first, page_last)) {
+    ++hot_counters_.global_fire_cleared;
+    HotBad(shm_hot::BadKind::kGlobalFireCleared, page,
+           fmt::format("first=0x{:08X} last=0x{:08X}", page_first << page_size_log2_,
+                       ((page_last + 1) << page_size_log2_) - 1));
+  }
+  if (!HotBit(hot_covered_bits_, page)) {
+    ++hot_counters_.global_fire_extra;
+    HotBad(shm_hot::BadKind::kGlobalFireExtra, page,
+           fmt::format("compare={} faulted={}", hot_options_.span ? "span" : "page",
+                       HotBit(hot_faulted_bits_, page) ? 1 : 0));
+  }
+}
+
+void SharedMemory::HotResolveFaultRecord(uint32_t page) {
+  // Verify: the range watches the old path fired from this page's faults
+  // since its shadow, which the lever does not fire (the page compares equal,
+  // or span mode).
+  if (!hot_words_ || (page >> 6) >= hot_words_) {
+    return;
+  }
+  const uint32_t watches = hot_fault_watches_[page].exchange(0, std::memory_order_relaxed);
+  const uint32_t watch_page =
+      hot_fault_watch_page_[page].exchange(UINT32_MAX, std::memory_order_relaxed);
+  if (!watches) {
+    return;
+  }
+  hot_counters_.tex_watch_missed += watches;
+  HotBad(shm_hot::BadKind::kTexWatchMissed, page,
+         fmt::format("watches={} watch=0x{:08X} compare={}", watches,
+                     watch_page == UINT32_MAX ? 0u : (watch_page << page_size_log2_),
+                     hot_options_.span ? "span" : "page"));
+}
+
+void SharedMemory::HotClearVerifyRecord(uint32_t page) {
+  if (!hot_words_ || (page >> 6) >= hot_words_) {
+    return;
+  }
+  HotSetBit(hot_covered_bits_, page, false);
+  HotSetBit(hot_faulted_bits_, page, false);
+  hot_fault_watches_[page].store(0, std::memory_order_relaxed);
+  hot_fault_watch_page_[page].store(UINT32_MAX, std::memory_order_relaxed);
+}
+
+void SharedMemory::HotBad(shm_hot::BadKind kind, uint32_t page, std::string_view detail) {
+  uint32_t& lines = hot_bad_kind_lines_[uint32_t(kind)];
+  if (lines >= shm_hot::kBadLinesPerSession) {
+    return;
+  }
+  ++lines;
+  ++hot_counters_.bad_lines;
+  REXGPU_WARN("{}", shm_hot::FormatBadEventLine(hot_counters_.bad_lines, kind, page, detail,
+                                                hot_options_.mode, hot_.frame()));
+}
+
+void SharedMemory::HotNoteWindowPage(uint32_t page, uint32_t source, uint64_t bytes, bool diff) {
+  for (shm_hot::WindowPage& w : hot_window_pages_) {
+    if (w.page == page) {
+      ++w.requests;
+      w.bytes += bytes;
+      w.diffs += diff ? 1 : 0;
+      return;
+    }
+  }
+  if (hot_window_pages_.size() >= shm_hot::kWindowPages) {
+    ++hot_window_more_;
+    return;
+  }
+  shm_hot::WindowPage w;
+  w.page = page;
+  w.source = uint8_t(source < shm::kSourceCount ? source : 0);
+  w.slot = source == uint32_t(RequestSource::kVertex) ? hot_request_slot_ : -1;
+  w.requests = 1;
+  w.bytes = bytes;
+  w.diffs = diff ? 1 : 0;
+  hot_window_pages_.push_back(w);
+}
+
+void SharedMemory::HotTakeWindowPages(std::vector<shm_hot::WindowPage>& pages, uint64_t* more) {
+  pages.clear();
+  pages.swap(hot_window_pages_);
+  *more = hot_window_more_;
+  hot_window_more_ = 0;
 }
 
 shm_hot::Counters SharedMemory::HotSnapshot() const {

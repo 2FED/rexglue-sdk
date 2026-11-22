@@ -36,6 +36,8 @@ REXCVAR_DECLARE(bool, shared_memory_hot_compare_verify);
 REXCVAR_DECLARE(int32_t, shared_memory_hot_compare_k);
 REXCVAR_DECLARE(int32_t, shared_memory_hot_compare_exit_equal);
 REXCVAR_DECLARE(int32_t, shared_memory_hot_compare_max_mb);
+// M11 l121 (KI-090): true = the l120 span-only compare (A/B).
+REXCVAR_DECLARE(bool, shared_memory_hot_compare_span);
 
 namespace rex::graphics {
 
@@ -109,6 +111,22 @@ class SharedMemory {
   // processor thread.
   shm_hot::Counters HotSnapshot() const;
   const shm_hot::Options& HotOptions() const { return hot_options_; }
+  // M11 l121: the first shm_hot::kWindowPages hot pages requested since the
+  // last call, and how many more distinct entries did not fit (cleared).
+  // Command processor thread.
+  void HotTakeWindowPages(std::vector<shm_hot::WindowPage>& pages, uint64_t* more);
+  // M11 l121: the vertex fetch slot of the next vertex request (command
+  // processor thread; -1: none), for the MCLA_SHM_HOT_PAGES consumer list.
+  void SetHotRequestSlot(int32_t slot) { hot_request_slot_ = slot; }
+  // M11 l121: whether a range holds scaled-resolve pages (the texture cache
+  // registers it while the draw resolution is scaled), for the
+  // global_fire_cleared and gpu_exit_after_mark counters. Command processor
+  // thread or under the global lock.
+  typedef bool (*HotScaledProbe)(void* context, uint32_t start, uint32_t length);
+  void SetHotScaledProbe(HotScaledProbe probe, void* context) {
+    hot_scaled_probe_context_ = context;
+    hot_scaled_probe_ = probe;
+  }
 
   virtual ~SharedMemory();
   // Call in the implementation-specific ClearCache.
@@ -408,6 +426,43 @@ class SharedMemory {
   std::vector<const uint8_t*> hot_copy_sources_;
   std::vector<uint32_t> hot_changed_pages_;
   std::vector<std::pair<uint32_t, uint32_t>> hot_cold_runs_;
+  // M11 l121 (KI-090). hot_shadow_bits_ = hot with a shadow (written by the
+  // command processor; read by the fault path). Verify only (any thread under
+  // the global lock, read by the command processor): hot_covered_bits_ = a CPU
+  // invalidation covered the page since its shadow; hot_fault_watches_ = the
+  // range watches the old path fired from write faults on the page since its
+  // shadow, hot_fault_watch_page_ = the first page of the first of them.
+  std::unique_ptr<std::atomic<uint64_t>[]> hot_shadow_bits_;
+  std::unique_ptr<std::atomic<uint64_t>[]> hot_covered_bits_;
+  std::unique_ptr<std::atomic<uint32_t>[]> hot_fault_watches_;
+  std::unique_ptr<std::atomic<uint32_t>[]> hot_fault_watch_page_;
+  // On: hot pages that left with a whole-page difference; their emulated
+  // fault is made at the next vertex / index request or frame end (never
+  // inside WatchMemoryRange or a texture request).
+  std::vector<uint32_t> hot_emul_deferred_;
+  std::vector<shm_hot::WindowPage> hot_window_pages_;
+  uint64_t hot_window_more_ = 0;
+  int32_t hot_request_slot_ = -1;
+  uint32_t hot_bad_kind_lines_[shm_hot::kBadKindCount] = {};
+  HotScaledProbe hot_scaled_probe_ = nullptr;
+  void* hot_scaled_probe_context_ = nullptr;
+  // The widening of a non-exact (write-fault) invalidation to the 256 KiB
+  // block (stops at GPU-written pages); shared by MemoryInvalidationCallback
+  // and the emulated faults. Under the global lock.
+  void WidenInvalidationLocked(uint32_t& page_first, uint32_t& page_last) const;
+  // Clears the valid and GPU-written bits of the pages (the invalidation
+  // itself). Under the global lock.
+  void InvalidatePageRangeLocked(uint32_t page_first, uint32_t page_last);
+  bool HotScaled(uint32_t page_first, uint32_t page_last) const;
+  void HotEmulateFault(uint32_t page);
+  void HotVerifyWouldEmulate(uint32_t page);
+  void HotResolveFaultRecord(uint32_t page);
+  void HotClearVerifyRecord(uint32_t page);
+  void HotDrainDeferred();
+  void HotNoteWindowPage(uint32_t page, uint32_t source, uint64_t bytes, bool diff);
+  void HotBad(shm_hot::BadKind kind, uint32_t page, std::string_view detail);
+  uint32_t HotCountRangeWatchesLocked(uint32_t page_first, uint32_t page_last,
+                                      uint32_t* first_watch_page) const;
   bool HotBit(const std::unique_ptr<std::atomic<uint64_t>[]>& bits, uint32_t page) const {
     return (page >> 6) < hot_words_ &&
            ((bits[page >> 6].load(std::memory_order_relaxed) >> (page & 63)) & 1) != 0;
@@ -421,9 +476,23 @@ class SharedMemory {
   void HotExitAll(shm_hot::ExitReason reason);
   bool HotEligibleLocked(uint32_t page, shm_hot::Refusal* refusal) const;
   bool HotTakeShadow(uint32_t page, const uint8_t* guest);
-  bool HotCompare(uint32_t page, const uint8_t* guest, const std::pair<uint32_t, uint32_t>* merged,
-                  size_t merged_count, bool* any_span);
-  void HotSplitAndCompare(const std::pair<uint32_t, uint32_t>* merged, size_t merged_count);
+  // M11 l121: the compare of one hot page against its shadow: the requested
+  // bytes (the l120 span compare) and / or the whole page; `equal` is the one
+  // that decides (whole page unless shared_memory_hot_compare_span).
+  struct HotCompareResult {
+    bool any_span = false;
+    bool span_equal = true;
+    bool page_equal = true;
+    bool equal = true;
+    uint32_t span_offset = 0;  // the first requested span in the page
+    uint32_t span_length = 0;
+    uint32_t span_bytes = 0;  // all requested bytes of the page
+  };
+  HotCompareResult HotCompare(uint32_t page, const uint8_t* guest,
+                              const std::pair<uint32_t, uint32_t>* merged, size_t merged_count,
+                              bool need_span, bool need_page);
+  void HotSplitAndCompare(const std::pair<uint32_t, uint32_t>* merged, size_t merged_count,
+                          uint32_t source);
   void HotVerifyAfterRequest(const std::pair<uint32_t, uint32_t>* merged, size_t merged_count,
                              uint32_t source);
   void HotNoteColdUploads(uint32_t source);
@@ -515,7 +584,8 @@ class SharedMemory {
   WatchNode* watch_node_first_free_ = nullptr;
   // Triggers the watches (global and per-range), removing triggered range
   // watches.
-  void FireWatches(uint32_t page_first, uint32_t page_last, bool invalidated_by_gpu);
+  // M11 l121: returns the number of range-watch callbacks fired.
+  uint32_t FireWatches(uint32_t page_first, uint32_t page_last, bool invalidated_by_gpu);
   // Unlinks and frees the range and its nodes. Call this in the global critical
   // region.
   void UnlinkWatchRange(WatchRange* range);

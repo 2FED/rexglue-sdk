@@ -64,6 +64,11 @@ constexpr Mode ModeFromCvars(bool on, bool verify) {
 
 struct Options {
   Mode mode = Mode::kOff;
+  // M11 l121: false (default) = whole-page compare, the page's write is
+  // treated as the fault it replaces (F1, F3); true = the l120 behaviour
+  // (only the requested bytes are compared; a change fires the global watches
+  // for the page only), kept for an A/B of KI-090 (shared_memory_hot_compare_span).
+  bool span = false;
   uint32_t enter_k = 6;            // uploaded / changed in at least this many of the last 8 frames
   uint32_t exit_k = 2;             // hysteresis: a hot page leaves at this many or fewer
   uint32_t exit_equal = 32;        // consecutive equal compares: static data leaves
@@ -144,6 +149,29 @@ struct Counters {
   uint64_t stale_marks = 0;   // hot pages made valid by another path (on)
   uint64_t faults_hot[kThreadClassCount] = {};  // write faults on a hot page (atomic, folded in)
   uint64_t bad_lines = 0;
+  // M11 l121 (KI-090, docs/evidence/M11-l121-sdk-hot-compare-fixes-20261122.md).
+  // Verify: the whole page differs from the shadow although the requested
+  // bytes are equal (the l120 span compare would have left stale bytes).
+  uint64_t cmp_page_diff_span_same = 0;
+  // Verify, MUST BE 0: range-watch callbacks the old path fired from a write
+  // fault on a hot page that the lever would not have fired (the page's next
+  // compare found the page equal: a same-bytes write).
+  uint64_t tex_watch_missed = 0;
+  // Verify, MUST BE 0: fires the lever would make although the old path made
+  // no CPU invalidation over the page since its shadow.
+  uint64_t global_fire_extra = 0;
+  // MUST BE 0: lever fires (on: made; verify: would make) whose range holds
+  // scaled-resolve pages (a fire with by_gpu=false clears them).
+  uint64_t global_fire_cleared = 0;
+  // MUST BE 0: kGpu take-outs of a hot page that already has scaled bits.
+  uint64_t gpu_exit_after_mark = 0;
+  // Emulated write faults (on: made; verify: would make): a whole-page
+  // difference of a hot page is invalidated and fired as the write fault it
+  // replaces (widened to the 256 KiB block as MemoryInvalidationCallback).
+  uint64_t emul_faults = 0;
+  uint64_t emul_pages = 0;  // pages of the widened ranges
+  uint64_t emul_tex = 0;    // range-watch callbacks fired by them (on)
+  uint64_t info_lines = 0;
   // Current values (not deltas).
   uint64_t hot_pages = 0;
   uint64_t pending_pages = 0;
@@ -290,6 +318,24 @@ class HotPageTable {
       equal_run_[page] = 0;
     }
     return equal;
+  }
+
+  // M11 l121: compares that do not count the equal run (the caller counts the
+  // compare that decides with CountCompare).
+  bool SpanEqual(uint32_t page, const uint8_t* guest_page, uint32_t offset, uint32_t length) const {
+    return std::memcmp(guest_page + offset, Shadow(page) + offset, length) == 0;
+  }
+  bool PageEqual(uint32_t page, const uint8_t* guest_page) const {
+    return std::memcmp(guest_page, Shadow(page), kPageSize) == 0;
+  }
+  void CountCompare(uint32_t page, bool equal) {
+    if (equal) {
+      if (equal_run_[page] < 255) {
+        ++equal_run_[page];
+      }
+    } else {
+      equal_run_[page] = 0;
+    }
   }
 
   // The copy of a changed hot page: guest -> shadow (one snapshot of the whole
@@ -456,9 +502,9 @@ constexpr PageSpan RequestedSpan(uint32_t page, uint32_t start, uint32_t length)
 inline std::string FormatConfigLine(const Options& o, uint64_t frame) {
   return fmt::format(
       "MCLA_SHM_HOT v={} kind=config mode={} k={} m={} exit_k={} exit_equal={} max_mb={} "
-      "cooldown={} frame={}",
+      "cooldown={} frame={} compare={}",
       kVersion, ModeName(o.mode), o.enter_k, kHistoryFrames, o.exit_k, o.exit_equal, o.max_mb,
-      o.cooldown, frame);
+      o.cooldown, frame, o.span ? "span" : "page");
 }
 
 inline std::string FormatLine(std::string_view reason, uint64_t seq, const Counters& p,
@@ -507,6 +553,84 @@ inline std::string FormatLine(std::string_view reason, uint64_t seq, const Count
                    d(c.faults_hot[t], p.faults_hot[t]));
   }
   fmt::format_to(std::back_inserter(out), " bad={}", d(c.bad_lines, p.bad_lines));
+  // M11 l121 (appended: the l120 fields above keep their order).
+  fmt::format_to(
+      std::back_inserter(out),
+      " compare={} cmp_page_diff_span_same={} tex_watch_missed={} "
+      "global_fire_extra={} global_fire_cleared={} gpu_exit_after_mark={} emul={} "
+      "emul_pages={} emul_tex={} info={}",
+      o.span ? "span" : "page", d(c.cmp_page_diff_span_same, p.cmp_page_diff_span_same),
+      d(c.tex_watch_missed, p.tex_watch_missed), d(c.global_fire_extra, p.global_fire_extra),
+      d(c.global_fire_cleared, p.global_fire_cleared),
+      d(c.gpu_exit_after_mark, p.gpu_exit_after_mark), d(c.emul_faults, p.emul_faults),
+      d(c.emul_pages, p.emul_pages), d(c.emul_tex, p.emul_tex), d(c.info_lines, p.info_lines));
+  return out;
+}
+
+// M11 l121: the kinds of MCLA_SHM_HOT_BAD lines (each with its own budget of
+// kBadLinesPerSession lines) and the informational MCLA_SHM_HOT_INFO kind.
+enum class BadKind : uint8_t {
+  kDiffValid,
+  kTexWatchMissed,
+  kGlobalFireExtra,
+  kGlobalFireCleared,
+  kGpuExitAfterMark,
+};
+inline constexpr uint32_t kBadKindCount = 5;
+inline constexpr std::string_view kBadKindNames[kBadKindCount] = {
+    "diff_valid", "tex_watch_missed", "global_fire_extra", "global_fire_cleared",
+    "gpu_exit_after_mark"};
+
+// One MCLA_SHM_HOT_BAD line of a kind other than diff_valid (detail: the
+// kind's own fields, already formatted as "name=value ...").
+inline std::string FormatBadEventLine(uint64_t n, BadKind kind, uint32_t page,
+                                      std::string_view detail, Mode mode, uint64_t frame) {
+  return fmt::format("MCLA_SHM_HOT_BAD v={} n={} kind={} page=0x{:08X}{}{} mode={} frame={}",
+                     kVersion, n, kBadKindNames[uint32_t(kind)], page << kPageSizeLog2,
+                     detail.empty() ? "" : " ", detail, ModeName(mode), frame);
+}
+
+// One of the first kBadLinesPerSession MCLA_SHM_HOT_INFO lines: the whole page
+// differs while the requested bytes are equal (verify; what the l120 span
+// compare would have missed; the l121 whole-page compare copies it).
+inline std::string FormatSpanInfoLine(uint64_t n, uint32_t page, uint32_t offset, uint32_t length,
+                                      uint32_t first_diff, std::string_view source, int32_t slot,
+                                      Mode mode, uint64_t frame) {
+  return fmt::format(
+      "MCLA_SHM_HOT_INFO v={} n={} kind=page_diff_span_same page=0x{:08X} off={} len={} "
+      "first_diff={} src={} slot={} mode={} frame={}",
+      kVersion, n, page << kPageSizeLog2, offset, length, first_diff, source, slot, ModeName(mode),
+      frame);
+}
+
+// M11 l121: the first kWindowPages hot pages requested in a perf-split
+// window, so hot pages can be matched to their consumers.
+inline constexpr uint32_t kWindowPages = 16;
+struct WindowPage {
+  uint32_t page = 0;
+  uint8_t source = 0;  // shm::kSourceNames index
+  int32_t slot = -1;   // vertex fetch slot (vb), else -1
+  uint32_t requests = 0;
+  uint64_t bytes = 0;  // requested bytes of the page in the window
+  uint32_t diffs = 0;  // compares that found the page changed
+};
+inline std::string FormatWindowPagesLine(std::string_view reason, uint64_t seq,
+                                         const std::vector<WindowPage>& pages, uint64_t more,
+                                         const std::string_view* source_names,
+                                         uint32_t source_count) {
+  std::string out =
+      fmt::format("MCLA_SHM_HOT_PAGES v={} reason={} seq={} n={} more={} pages=", kVersion,
+                  rex::perf::SanitizePerfSplitReason(reason), seq, pages.size(), more);
+  for (size_t i = 0; i < pages.size(); ++i) {
+    const WindowPage& w = pages[i];
+    fmt::format_to(std::back_inserter(out), "{}0x{:08X}:{}:{}:{}:{}:{}", i ? "," : "",
+                   w.page << kPageSizeLog2,
+                   w.source < source_count ? source_names[w.source] : std::string_view("other"),
+                   w.slot, w.requests, w.bytes, w.diffs);
+  }
+  if (pages.empty()) {
+    out += "-";
+  }
   return out;
 }
 
