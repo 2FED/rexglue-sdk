@@ -194,6 +194,57 @@ const D3D12RenderTargetCache::ResolveCopyShaderCode
          shaders::resolve_full_128bpp_scaled_cs, sizeof(shaders::resolve_full_128bpp_scaled_cs)},
 };
 
+// MCLA-R l122 (extended EDRAM): the resolve copy shaders built from
+// shaders/xenia_xesl with XE_EDRAM_EXTENDED (build_edram_extended_dxbc.py;
+// Xenia cbbaae8 sources with the Xenia Canary 4ae7c9f5 runtime wrap, BSD-3).
+// Same identifiers as the standard set, hence the separate namespace. Used
+// only when edram_tile_count() is xenos::kEdramTileCountExtended. The
+// resolve_clear_*bpp headers of that set are not referenced: they are the ROV
+// path's, which refuses the extended mode.
+namespace shaders_edram_extended {
+#include "../shaders/bytecode/d3d12_5_1_edram_extended/resolve_fast_32bpp_1x2xmsaa_cs.h"
+#include "../shaders/bytecode/d3d12_5_1_edram_extended/resolve_fast_32bpp_1x2xmsaa_scaled_cs.h"
+#include "../shaders/bytecode/d3d12_5_1_edram_extended/resolve_fast_32bpp_4xmsaa_cs.h"
+#include "../shaders/bytecode/d3d12_5_1_edram_extended/resolve_fast_32bpp_4xmsaa_scaled_cs.h"
+#include "../shaders/bytecode/d3d12_5_1_edram_extended/resolve_fast_64bpp_1x2xmsaa_cs.h"
+#include "../shaders/bytecode/d3d12_5_1_edram_extended/resolve_fast_64bpp_1x2xmsaa_scaled_cs.h"
+#include "../shaders/bytecode/d3d12_5_1_edram_extended/resolve_fast_64bpp_4xmsaa_cs.h"
+#include "../shaders/bytecode/d3d12_5_1_edram_extended/resolve_fast_64bpp_4xmsaa_scaled_cs.h"
+#include "../shaders/bytecode/d3d12_5_1_edram_extended/resolve_full_128bpp_cs.h"
+#include "../shaders/bytecode/d3d12_5_1_edram_extended/resolve_full_128bpp_scaled_cs.h"
+#include "../shaders/bytecode/d3d12_5_1_edram_extended/resolve_full_16bpp_cs.h"
+#include "../shaders/bytecode/d3d12_5_1_edram_extended/resolve_full_16bpp_scaled_cs.h"
+#include "../shaders/bytecode/d3d12_5_1_edram_extended/resolve_full_32bpp_cs.h"
+#include "../shaders/bytecode/d3d12_5_1_edram_extended/resolve_full_32bpp_scaled_cs.h"
+#include "../shaders/bytecode/d3d12_5_1_edram_extended/resolve_full_64bpp_cs.h"
+#include "../shaders/bytecode/d3d12_5_1_edram_extended/resolve_full_64bpp_scaled_cs.h"
+#include "../shaders/bytecode/d3d12_5_1_edram_extended/resolve_full_8bpp_cs.h"
+#include "../shaders/bytecode/d3d12_5_1_edram_extended/resolve_full_8bpp_scaled_cs.h"
+}  // namespace shaders_edram_extended
+
+const D3D12RenderTargetCache::ResolveCopyShaderCode
+    D3D12RenderTargetCache::kResolveCopyShadersEdramExtended[size_t(
+        draw_util::ResolveCopyShaderIndex::kCount)] = {
+        {shaders_edram_extended::resolve_fast_32bpp_1x2xmsaa_cs, sizeof(shaders_edram_extended::resolve_fast_32bpp_1x2xmsaa_cs), shaders_edram_extended::resolve_fast_32bpp_1x2xmsaa_scaled_cs,
+         sizeof(shaders_edram_extended::resolve_fast_32bpp_1x2xmsaa_scaled_cs)},
+        {shaders_edram_extended::resolve_fast_32bpp_4xmsaa_cs, sizeof(shaders_edram_extended::resolve_fast_32bpp_4xmsaa_cs), shaders_edram_extended::resolve_fast_32bpp_4xmsaa_scaled_cs,
+         sizeof(shaders_edram_extended::resolve_fast_32bpp_4xmsaa_scaled_cs)},
+        {shaders_edram_extended::resolve_fast_64bpp_1x2xmsaa_cs, sizeof(shaders_edram_extended::resolve_fast_64bpp_1x2xmsaa_cs), shaders_edram_extended::resolve_fast_64bpp_1x2xmsaa_scaled_cs,
+         sizeof(shaders_edram_extended::resolve_fast_64bpp_1x2xmsaa_scaled_cs)},
+        {shaders_edram_extended::resolve_fast_64bpp_4xmsaa_cs, sizeof(shaders_edram_extended::resolve_fast_64bpp_4xmsaa_cs), shaders_edram_extended::resolve_fast_64bpp_4xmsaa_scaled_cs,
+         sizeof(shaders_edram_extended::resolve_fast_64bpp_4xmsaa_scaled_cs)},
+        {shaders_edram_extended::resolve_full_8bpp_cs, sizeof(shaders_edram_extended::resolve_full_8bpp_cs), shaders_edram_extended::resolve_full_8bpp_scaled_cs,
+         sizeof(shaders_edram_extended::resolve_full_8bpp_scaled_cs)},
+        {shaders_edram_extended::resolve_full_16bpp_cs, sizeof(shaders_edram_extended::resolve_full_16bpp_cs), shaders_edram_extended::resolve_full_16bpp_scaled_cs,
+         sizeof(shaders_edram_extended::resolve_full_16bpp_scaled_cs)},
+        {shaders_edram_extended::resolve_full_32bpp_cs, sizeof(shaders_edram_extended::resolve_full_32bpp_cs), shaders_edram_extended::resolve_full_32bpp_scaled_cs,
+         sizeof(shaders_edram_extended::resolve_full_32bpp_scaled_cs)},
+        {shaders_edram_extended::resolve_full_64bpp_cs, sizeof(shaders_edram_extended::resolve_full_64bpp_cs), shaders_edram_extended::resolve_full_64bpp_scaled_cs,
+         sizeof(shaders_edram_extended::resolve_full_64bpp_scaled_cs)},
+        {shaders_edram_extended::resolve_full_128bpp_cs, sizeof(shaders_edram_extended::resolve_full_128bpp_cs), shaders_edram_extended::resolve_full_128bpp_scaled_cs,
+         sizeof(shaders_edram_extended::resolve_full_128bpp_scaled_cs)},
+};
+
 const uint32_t D3D12RenderTargetCache::kTransferUsedRootParameters[size_t(
     TransferRootSignatureIndex::kCount)] = {
     // kColor
@@ -289,9 +340,26 @@ bool D3D12RenderTargetCache::Initialize() {
     path_ = Path::kHostRenderTargets;
   }
 
+  // MCLA-R l122 (gpu_edram_extended, read once here): the extended EDRAM is
+  // implemented for the host render target path only. The ROV path addresses
+  // the EDRAM buffer from the translated pixel shaders with 11-bit bases, so
+  // it refuses the extended mode and stays standard (logged on MCLA_EDRAM).
+  edram_extended_requested_ = REXCVAR_GET(gpu_edram_extended);
+  edram_extended_refusal_ = "";
+  bool edram_extended = edram_extended_requested_;
+  if (edram_extended && path_ != Path::kHostRenderTargets) {
+    edram_extended = false;
+    edram_extended_refusal_ = "rov";
+    REXGPU_WARN(
+        "D3D12RenderTargetCache: gpu_edram_extended is not supported with the ROV render "
+        "target path; using the standard 2048-tile EDRAM");
+  }
+  ConfigureEdramTileCount(edram_extended);
+
   // Create the buffer for reinterpreting EDRAM contents.
+  // MCLA-R l122: of the runtime tile count (20 MiB x scale when extended).
   uint32_t edram_buffer_size =
-      xenos::kEdramSizeBytes * (draw_resolution_scale_x() * draw_resolution_scale_y());
+      edram_size_bytes() * (draw_resolution_scale_x() * draw_resolution_scale_y());
   D3D12_RESOURCE_DESC edram_buffer_desc;
   ui::d3d12::util::FillBufferResourceDesc(edram_buffer_desc, edram_buffer_size,
                                           D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS);
@@ -432,7 +500,10 @@ bool D3D12RenderTargetCache::Initialize() {
   for (size_t i = 0; i < size_t(draw_util::ResolveCopyShaderIndex::kCount); ++i) {
     const draw_util::ResolveCopyShaderInfo& resolve_copy_shader_info =
         draw_util::resolve_copy_shader_info[i];
-    const ResolveCopyShaderCode& resolve_copy_shader_code = kResolveCopyShaders[i];
+    // MCLA-R l122: the extended set reads base bit 11 and wraps at the
+    // runtime tile count (ResolveCoordinateInfo::edram_tile_count_log2).
+    const ResolveCopyShaderCode& resolve_copy_shader_code =
+        IsEdramExtended() ? kResolveCopyShadersEdramExtended[i] : kResolveCopyShaders[i];
     // Somewhat verification whether resolve_copy_shaders_ is up to date.
     assert_true(resolve_copy_shader_code.unscaled && resolve_copy_shader_code.unscaled_size &&
                 resolve_copy_shader_code.scaled && resolve_copy_shader_code.scaled_size);
@@ -501,8 +572,10 @@ bool D3D12RenderTargetCache::Initialize() {
 
   // M11 l108: the occlusion queries of d3d12_transfer_elide_full_overwrite_verify.
   elide_verify_enabled_ = false;
+  // MCLA-R l122: forced off with the extended EDRAM (the proof's tile ranges
+  // are 11-bit; MCLA_EDRAM levers_forced_off).
   if (REXCVAR_GET(d3d12_transfer_elide_full_overwrite_verify) &&
-      path_ == Path::kHostRenderTargets) {
+      path_ == Path::kHostRenderTargets && !IsEdramExtended()) {
     D3D12_QUERY_HEAP_DESC elide_heap_desc = {};
     elide_heap_desc.Type = D3D12_QUERY_HEAP_TYPE_OCCLUSION;
     elide_heap_desc.Count = kElideVerifyCapacity;
@@ -528,7 +601,10 @@ bool D3D12RenderTargetCache::Initialize() {
 
   // M11 l110: the occlusion queries of d3d12_draw_extent_from_rect_verify.
   extent_verify_enabled_ = false;
-  if (REXCVAR_GET(d3d12_draw_extent_from_rect_verify) && path_ == Path::kHostRenderTargets) {
+  // MCLA-R l122: forced off with the extended EDRAM (draw_extent_rect.h and
+  // extent_below_audit.h are 2048-tile; MCLA_EDRAM levers_forced_off).
+  if (REXCVAR_GET(d3d12_draw_extent_from_rect_verify) && path_ == Path::kHostRenderTargets &&
+      !IsEdramExtended()) {
     D3D12_QUERY_HEAP_DESC extent_heap_desc = {};
     extent_heap_desc.Type = D3D12_QUERY_HEAP_TYPE_OCCLUSION;
     extent_heap_desc.Count = kExtentVerifyCapacity;
@@ -751,7 +827,7 @@ bool D3D12RenderTargetCache::Initialize() {
     transfer_vertex_buffer_pool_ = std::make_unique<ui::d3d12::D3D12UploadBufferPool>(
         provider, std::max(ui::d3d12::D3D12UploadBufferPool::kDefaultPageSize,
                            sizeof(float) * 2 * 6 * Transfer::kMaxCutoutBorderRectangles *
-                               xenos::kEdramTileCount));
+                               edram_tile_count()));
 
     // Transfer root signatures.
     D3D12_DESCRIPTOR_RANGE transfer_root_color_srv_range;
@@ -1309,11 +1385,29 @@ void D3D12RenderTargetCache::CompletedSubmissionUpdated() {
   ExtentVerifyCollect();
 }
 
+std::string D3D12RenderTargetCache::EdramLeversForcedOff() const {
+  // MCLA-R l122: the levers the extended EDRAM forces off in this cache (the
+  // command processor adds rt_update_memo2). Listed whatever their cvars.
+  if (!IsEdramExtended()) {
+    return "none";
+  }
+  return "transfer_elide,transfer_elide_verify,extent_from_rect,extent_from_rect_verify,"
+         "extent_deferred_claims";
+}
+
 bool D3D12RenderTargetCache::ElideActive() const {
+  // MCLA-R l122: forced off with the extended EDRAM.
+  if (IsEdramExtended()) {
+    return false;
+  }
   return elide_verify_enabled_ || REXCVAR_GET(d3d12_transfer_elide_full_overwrite);
 }
 
 bool D3D12RenderTargetCache::ExtentActive() const {
+  // MCLA-R l122: forced off with the extended EDRAM.
+  if (IsEdramExtended()) {
+    return false;
+  }
   return extent_verify_enabled_ || REXCVAR_GET(d3d12_draw_extent_from_rect);
 }
 
@@ -1594,7 +1688,8 @@ void D3D12RenderTargetCache::FlushDeferredClaimTransfers() {
 
 uint32_t D3D12RenderTargetCache::ExtentDeferredMode() const {
   // M11 l114: 0 off, 1 resolve-only, 2 exact; the l113 switch false = 0.
-  if (!REXCVAR_GET(d3d12_draw_extent_deferred_claims)) {
+  // MCLA-R l122: forced off with the extended EDRAM.
+  if (!REXCVAR_GET(d3d12_draw_extent_deferred_claims) || IsEdramExtended()) {
     return 0;
   }
   return uint32_t(std::clamp(REXCVAR_GET(d3d12_draw_extent_deferred_mode), 0, 2));
@@ -1775,7 +1870,7 @@ uint32_t D3D12RenderTargetCache::GetXferSourceRects(const Transfer& transfer,
                                                     XferRect* rects_out) const {
   // Up to 2 x kMaxRectanglesWithoutCutout rectangles.
   RenderTargetKey source_key = transfer.source->key();
-  uint32_t source_base = source_key.base_tiles;
+  uint32_t source_base = source_key.GetBaseTiles();
   uint32_t source_pitch = source_key.GetPitchTiles();
   bool source_is_64bpp = source_key.Is64bpp();
   Transfer::Rectangle rects[2 * Transfer::kMaxRectanglesWithoutCutout];
@@ -1783,13 +1878,13 @@ uint32_t D3D12RenderTargetCache::GetXferSourceRects(const Transfer& transfer,
   if (transfer.start_tiles < source_base && transfer.end_tiles > source_base) {
     count +=
         Transfer::GetRangeRectangles(transfer.start_tiles, source_base, source_base, source_pitch,
-                                     source_key.msaa_samples, source_is_64bpp, rects + count);
+                                     source_key.msaa_samples, source_is_64bpp, edram_tile_count(), rects + count);
     count +=
         Transfer::GetRangeRectangles(source_base, transfer.end_tiles, source_base, source_pitch,
-                                     source_key.msaa_samples, source_is_64bpp, rects + count);
+                                     source_key.msaa_samples, source_is_64bpp, edram_tile_count(), rects + count);
   } else {
     count += Transfer::GetRangeRectangles(transfer.start_tiles, transfer.end_tiles, source_base,
-                                          source_pitch, source_key.msaa_samples, source_is_64bpp,
+                                          source_pitch, source_key.msaa_samples, source_is_64bpp, edram_tile_count(),
                                           rects + count);
   }
   for (uint32_t i = 0; i < count; ++i) {
@@ -2025,7 +2120,8 @@ bool D3D12RenderTargetCache::Resolve(const memory::Memory& memory, D3D12SharedMe
   draw_util::ResolveInfo resolve_info;
   bool fixed_16_truncated_to_minus_1_to_1 = IsFixed16TruncatedToMinus1To1();
   if (!draw_util::GetResolveInfo(register_file(), memory, trace_writer_, draw_resolution_scale_x(),
-                                 draw_resolution_scale_y(), fixed_16_truncated_to_minus_1_to_1,
+                                 draw_resolution_scale_y(), edram_tile_count(),
+                                 fixed_16_truncated_to_minus_1_to_1,
                                  fixed_16_truncated_to_minus_1_to_1, resolve_info)) {
     if (render_audit_enabled_) {
       ++render_audit_resolve_info_fail_;
@@ -2417,6 +2513,11 @@ bool D3D12RenderTargetCache::InitializeTraceSubmitDownloads() {
     // No 1:1 mapping.
     return false;
   }
+  if (IsEdramExtended()) {
+    // MCLA-R l122: the trace format holds a 10 MiB EDRAM snapshot; tracing is
+    // refused in the extended mode (D3D12CommandProcessor), this is a guard.
+    return false;
+  }
   if (!edram_snapshot_download_buffer_) {
     D3D12_RESOURCE_DESC edram_snapshot_download_buffer_desc;
     ui::d3d12::util::FillBufferResourceDesc(edram_snapshot_download_buffer_desc,
@@ -2482,6 +2583,14 @@ void D3D12RenderTargetCache::RestoreEdramSnapshot(const void* snapshot) {
   xfer_round_trips_.Reset();
   if (IsDrawResolutionScaled()) {
     // No 1:1 mapping.
+    return;
+  }
+  if (IsEdramExtended()) {
+    // MCLA-R l122: a trace's snapshot is the 2048-tile EDRAM; not restored
+    // into the extended EDRAM (trace playback is unsupported in that mode).
+    REXGPU_WARN(
+        "D3D12RenderTargetCache: EDRAM snapshot not restored with gpu_edram_extended "
+        "(trace playback is not supported in the extended EDRAM mode)");
     return;
   }
 
@@ -3990,8 +4099,11 @@ ID3D12PipelineState* const* D3D12RenderTargetCache::GetOrCreateTransferPipelines
   a.OpIAdd(dxbc::Dest::R(1, 0b1000), dxbc::Src::R(0, dxbc::Src::kZZZZ),
            dxbc::Src::R(1, dxbc::Src::kWWWW));
   // r1.w = 32bpp tile index within the source
+  // MCLA-R l122: wrapped at the runtime tile count (source_to_dest is then the
+  // representative modulo the count, see edram_ext::TransferSourceToDest; the
+  // 12-bit field width above is the fixed width of TransferAddressConstant).
   a.OpAnd(dxbc::Dest::R(1, 0b1000), dxbc::Src::R(1, dxbc::Src::kWWWW),
-          dxbc::Src::LU(xenos::kEdramTileCount - 1));
+          dxbc::Src::LU(edram_tile_count() - 1));
   // r2.x = source pitch in 32bpp tiles
   a.OpUBFE(dxbc::Dest::R(2, 0b0001), dxbc::Src::LU(xenos::kEdramPitchTilesBits),
            dxbc::Src::LU(xenos::kEdramPitchTilesBits),
@@ -4578,8 +4690,9 @@ ID3D12PipelineState* const* D3D12RenderTargetCache::GetOrCreateTransferPipelines
               a.OpIAdd(dxbc::Dest::R(0, 0b0100), dxbc::Src::R(0, dxbc::Src::kZZZZ),
                        dxbc::Src::R(0, dxbc::Src::kWWWW));
               // r0.z = tile index relative to the host depth source base
+              // MCLA-R l122: wrapped at the runtime tile count.
               a.OpAnd(dxbc::Dest::R(0, 0b0100), dxbc::Src::R(0, dxbc::Src::kZZZZ),
-                      dxbc::Src::LU(xenos::kEdramTileCount - 1));
+                      dxbc::Src::LU(edram_tile_count() - 1));
               // Convert position and sample index from within the destination
               // tile to within the host depth source tile, like for the guest
               // render target, but for 32bpp -> 32bpp only.
@@ -5134,7 +5247,7 @@ void D3D12RenderTargetCache::PerformTransfersAndResolveClears(
       }
       Transfer::Rectangle transfer_rectangles[Transfer::kMaxRectanglesWithCutout];
       uint32_t transfer_rectangle_count = transfer.GetRectangles(
-          dest_rt_key.base_tiles, dest_rt_key.pitch_tiles_at_32bpp, dest_rt_key.msaa_samples, false,
+          dest_rt_key.GetBaseTiles(), dest_rt_key.pitch_tiles_at_32bpp, dest_rt_key.msaa_samples, false, edram_tile_count(),
           transfer_rectangles, resolve_clear_rectangle);
       assert_not_zero(transfer_rectangle_count);
       HostDepthStoreRectangleConstant host_depth_store_rectangle_constant;
@@ -5405,7 +5518,7 @@ void D3D12RenderTargetCache::PerformTransfersAndResolveClears(
           record.host_depth = transfer.host_depth_source != nullptr;
           Transfer::Rectangle census_rects[Transfer::kMaxRectanglesWithCutout];
           uint32_t census_rect_count = transfer.GetRectangles(
-              dest_rt_key.base_tiles, dest_pitch_tiles, dest_rt_key.msaa_samples, dest_is_64bpp,
+              dest_rt_key.GetBaseTiles(), dest_pitch_tiles, dest_rt_key.msaa_samples, dest_is_64bpp, edram_tile_count(),
               census_rects, resolve_clear_rectangle);
           uint64_t census_pixels = 0;
           for (uint32_t k = 0; k < census_rect_count; ++k) {
@@ -5515,8 +5628,8 @@ void D3D12RenderTargetCache::PerformTransfersAndResolveClears(
           const Transfer& transfer = current_transfers[k];
           Transfer::Rectangle extent_rects[Transfer::kMaxRectanglesWithCutout];
           uint32_t extent_rect_count =
-              transfer.GetRectangles(dest_rt_key.base_tiles, dest_pitch_tiles,
-                                     dest_rt_key.msaa_samples, dest_is_64bpp, extent_rects);
+              transfer.GetRectangles(dest_rt_key.GetBaseTiles(), dest_pitch_tiles,
+                                     dest_rt_key.msaa_samples, dest_is_64bpp, edram_tile_count(), extent_rects);
           uint64_t extent_pixels = 0;
           for (uint32_t r = 0; r < extent_rect_count; ++r) {
             extent_pixels += uint64_t(extent_rects[r].width_pixels) * extent_rects[r].height_pixels;
@@ -5527,14 +5640,14 @@ void D3D12RenderTargetCache::PerformTransfersAndResolveClears(
             continue;
           }
           const ExtentBeyond beyond =
-              ExtentTilesBeyond(transfer.start_tiles, transfer.end_tiles, dest_rt_key.base_tiles,
+              ExtentTilesBeyond(transfer.start_tiles, transfer.end_tiles, dest_rt_key.GetBaseTiles(),
                                 extent_bounded_length);
           if (!beyond.tiles) {
             continue;
           }
           extent_rect_count = Transfer::GetRangeRectangles(
-              beyond.start, beyond.start + beyond.tiles, dest_rt_key.base_tiles, dest_pitch_tiles,
-              dest_rt_key.msaa_samples, dest_is_64bpp, extent_rects);
+              beyond.start, beyond.start + beyond.tiles, dest_rt_key.GetBaseTiles(), dest_pitch_tiles,
+              dest_rt_key.msaa_samples, dest_is_64bpp, edram_tile_count(), extent_rects);
           uint64_t saved_pixels = 0;
           for (uint32_t r = 0; r < extent_rect_count; ++r) {
             saved_pixels += uint64_t(extent_rects[r].width_pixels) * extent_rects[r].height_pixels;
@@ -5579,8 +5692,8 @@ void D3D12RenderTargetCache::PerformTransfersAndResolveClears(
         auto rect_pixels = [&](const Transfer& transfer, const Transfer::Rectangle* cutout) {
           Transfer::Rectangle rects[Transfer::kMaxRectanglesWithCutout];
           const uint32_t count =
-              transfer.GetRectangles(dest_rt_key.base_tiles, dest_pitch_tiles,
-                                     dest_rt_key.msaa_samples, dest_is_64bpp, rects, cutout);
+              transfer.GetRectangles(dest_rt_key.GetBaseTiles(), dest_pitch_tiles,
+                                     dest_rt_key.msaa_samples, dest_is_64bpp, edram_tile_count(), rects, cutout);
           uint64_t pixels = 0;
           for (uint32_t k = 0; k < count; ++k) {
             pixels += uint64_t(rects[k].width_pixels) * rects[k].height_pixels;
@@ -5623,7 +5736,7 @@ void D3D12RenderTargetCache::PerformTransfersAndResolveClears(
             }
           }
         }
-        if (elide_any_cut && !elide_verify_enabled_ &&
+        if (elide_any_cut && !elide_verify_enabled_ && !IsEdramExtended() &&
             REXCVAR_GET(d3d12_transfer_elide_full_overwrite)) {
           if (cuts.main) {
             cut_main = &elide_rect;
@@ -5692,7 +5805,7 @@ void D3D12RenderTargetCache::PerformTransfersAndResolveClears(
                                                : TransferMode::kColorToStencilBit;
             // M11 l108: nothing left of the stencil after the cut.
             const uint32_t stencil_rectangles = transfer.GetRectangles(
-                dest_rt_key.base_tiles, dest_pitch_tiles, dest_rt_key.msaa_samples, dest_is_64bpp,
+                dest_rt_key.GetBaseTiles(), dest_pitch_tiles, dest_rt_key.msaa_samples, dest_is_64bpp, edram_tile_count(),
                 nullptr, cut_stencil);
             if (!stencil_rectangles) {
               continue;
@@ -5741,8 +5854,8 @@ void D3D12RenderTargetCache::PerformTransfersAndResolveClears(
           }
           // M11 l108: nothing left of the colour / depth copy after the cut.
           if (cut_main != resolve_clear_rectangle &&
-              !transfer.GetRectangles(dest_rt_key.base_tiles, dest_pitch_tiles,
-                                      dest_rt_key.msaa_samples, dest_is_64bpp, nullptr, cut_main)) {
+              !transfer.GetRectangles(dest_rt_key.GetBaseTiles(), dest_pitch_tiles,
+                                      dest_rt_key.msaa_samples, dest_is_64bpp, edram_tile_count(), nullptr, cut_main)) {
             continue;
           }
           current_transfer_invocations_.emplace_back(transfer, new_transfer_shader_key);
@@ -5771,7 +5884,7 @@ void D3D12RenderTargetCache::PerformTransfersAndResolveClears(
         for (size_t k = 0; k < current_transfers.size(); ++k) {
           if (current_stencil_plans_[k].clear_value == stencil_clear_value) {
             stencil_clear_value_rectangle_count += current_transfers[k].GetRectangles(
-                dest_rt_key.base_tiles, dest_pitch_tiles, dest_rt_key.msaa_samples, dest_is_64bpp,
+                dest_rt_key.GetBaseTiles(), dest_pitch_tiles, dest_rt_key.msaa_samples, dest_is_64bpp, edram_tile_count(),
                 nullptr, cut_stencil);
           }
         }
@@ -5790,7 +5903,7 @@ void D3D12RenderTargetCache::PerformTransfersAndResolveClears(
           const Transfer& transfer = current_transfers[k];
           Transfer::Rectangle transfer_stencil_clear_rectangles[Transfer::kMaxRectanglesWithCutout];
           uint32_t transfer_stencil_clear_rectangle_count = transfer.GetRectangles(
-              dest_rt_key.base_tiles, dest_pitch_tiles, dest_rt_key.msaa_samples, dest_is_64bpp,
+              dest_rt_key.GetBaseTiles(), dest_pitch_tiles, dest_rt_key.msaa_samples, dest_is_64bpp, edram_tile_count(),
               transfer_stencil_clear_rectangles, cut_stencil);
           for (uint32_t j = 0; j < transfer_stencil_clear_rectangle_count; ++j) {
             const Transfer::Rectangle& stencil_clear_rectangle =
@@ -5841,7 +5954,7 @@ void D3D12RenderTargetCache::PerformTransfersAndResolveClears(
         // Will be merging transfers from the same source into one mesh.
         auto it_merged_first = it, it_merged_last = it;
         uint32_t transfer_rectangle_count = transfer_invocation_first.transfer.GetRectangles(
-            dest_rt_key.base_tiles, dest_pitch_tiles, dest_rt_key.msaa_samples, dest_is_64bpp,
+            dest_rt_key.GetBaseTiles(), dest_pitch_tiles, dest_rt_key.msaa_samples, dest_is_64bpp, edram_tile_count(),
             nullptr, invocation_cutout(transfer_invocation_first));
         for (auto it_merge = std::next(it_merged_first);
              it_merge != current_transfer_invocations_.cend(); ++it_merge) {
@@ -5849,7 +5962,7 @@ void D3D12RenderTargetCache::PerformTransfersAndResolveClears(
             break;
           }
           transfer_rectangle_count += it_merge->transfer.GetRectangles(
-              dest_rt_key.base_tiles, dest_pitch_tiles, dest_rt_key.msaa_samples, dest_is_64bpp,
+              dest_rt_key.GetBaseTiles(), dest_pitch_tiles, dest_rt_key.msaa_samples, dest_is_64bpp, edram_tile_count(),
               nullptr, invocation_cutout(*it_merge));
           it_merged_last = it_merge;
         }
@@ -5924,7 +6037,7 @@ void D3D12RenderTargetCache::PerformTransfersAndResolveClears(
         for (auto it_merged = it_merged_first; it_merged <= it_merged_last; ++it_merged) {
           Transfer::Rectangle transfer_invocation_rectangles[Transfer::kMaxRectanglesWithCutout];
           uint32_t transfer_invocation_rectangle_count = it_merged->transfer.GetRectangles(
-              dest_rt_key.base_tiles, dest_pitch_tiles, dest_rt_key.msaa_samples, dest_is_64bpp,
+              dest_rt_key.GetBaseTiles(), dest_pitch_tiles, dest_rt_key.msaa_samples, dest_is_64bpp, edram_tile_count(),
               transfer_invocation_rectangles, invocation_cutout(*it_merged));
           assert_not_zero(transfer_invocation_rectangle_count);
           for (uint32_t j = 0; j < transfer_invocation_rectangle_count; ++j) {
@@ -6032,8 +6145,11 @@ void D3D12RenderTargetCache::PerformTransfersAndResolveClears(
           TransferAddressConstant address_constant;
           address_constant.dest_pitch = dest_pitch_tiles;
           address_constant.source_pitch = source_rt_key.GetPitchTiles();
-          address_constant.source_to_dest =
-              int32_t(dest_rt_key.base_tiles) - int32_t(source_rt_key.base_tiles);
+          // MCLA-R l122: the 12-bit field holds the plain difference in the
+          // standard mode; in the extended mode the representative modulo
+          // 4096 in [-2048, 2047] (the shader masks the sum with the count).
+          address_constant.source_to_dest = edram_ext::TransferSourceToDest(
+              dest_rt_key.GetBaseTiles(), source_rt_key.GetBaseTiles(), edram_tile_count());
           if (last_address_constant != address_constant) {
             last_address_constant = address_constant;
             transfer_root_parameters_set &= ~kTransferUsedRootParameterAddressConstantBit;
@@ -6045,8 +6161,9 @@ void D3D12RenderTargetCache::PerformTransfersAndResolveClears(
           TransferAddressConstant host_depth_address_constant;
           host_depth_address_constant.dest_pitch = dest_pitch_tiles;
           host_depth_address_constant.source_pitch = host_depth_source_rt_key.GetPitchTiles();
-          host_depth_address_constant.source_to_dest =
-              int32_t(dest_rt_key.base_tiles) - int32_t(host_depth_source_rt_key.base_tiles);
+          host_depth_address_constant.source_to_dest = edram_ext::TransferSourceToDest(
+              dest_rt_key.GetBaseTiles(), host_depth_source_rt_key.GetBaseTiles(),
+              edram_tile_count());
           if (last_host_depth_address_constant != host_depth_address_constant) {
             last_host_depth_address_constant = host_depth_address_constant;
             transfer_root_parameters_set &= ~kTransferUsedRootParameterHostDepthAddressConstantBit;
@@ -6137,7 +6254,7 @@ void D3D12RenderTargetCache::PerformTransfersAndResolveClears(
                   : nullptr;
           Transfer::Rectangle verify_rectangles[Transfer::kMaxRectanglesWithCutout];
           uint32_t verify_rectangle_count = it->transfer.GetRectangles(
-              dest_rt_key.base_tiles, dest_pitch_tiles, dest_rt_key.msaa_samples, dest_is_64bpp,
+              dest_rt_key.GetBaseTiles(), dest_pitch_tiles, dest_rt_key.msaa_samples, dest_is_64bpp, edram_tile_count(),
               verify_rectangles, cut_stencil);
           uint64_t verify_pixels = 0;
           for (uint32_t k = 0; k < verify_rectangle_count; ++k) {
@@ -6826,7 +6943,10 @@ ID3D12PipelineState* D3D12RenderTargetCache::GetOrCreateDumpPipeline(DumpPipelin
   // r0.y = Y sample position within the tile
   // r0.z = first EDRAM tile index in the dispatch
   // r0.w = tile index relative to the dump rectangle base
-  a.OpUBFE(dxbc::Dest::R(0, 0b0100), dxbc::Src::LU(xenos::kEdramBaseTilesBits + 1),
+  // MCLA-R l122: the DumpOffsets widths at the runtime base width (the
+  // packing is edram_ext::PackDumpOffsets; 12 + 11 bits in the standard mode).
+  const uint32_t dump_base_tiles_bits = edram_base_tiles_bits();
+  a.OpUBFE(dxbc::Dest::R(0, 0b0100), dxbc::Src::LU(dump_base_tiles_bits + 1),
            dxbc::Src::LU(0),
            dxbc::Src::CB(kDumpCbufferOffsets, kDumpCbufferOffsets, 0, dxbc::Src::kXXXX));
   // Add the base tile in the dispatch to the dispatch-local tile index to r0.w,
@@ -6844,7 +6964,7 @@ ID3D12PipelineState* D3D12RenderTargetCache::GetOrCreateDumpPipeline(DumpPipelin
   // r0.z = wrapped tile index in the EDRAM
   // r0.w = non-wrapped tile index in the EDRAM
   a.OpAnd(dxbc::Dest::R(0, 0b0100), dxbc::Src::R(0, dxbc::Src::kWWWW),
-          dxbc::Src::LU(xenos::kEdramTileCount - 1));
+          dxbc::Src::LU(edram_tile_count() - 1));
   // Convert the tile index to samples and add the X sample index to it to r0.z.
   // r0.x = X sample position within the tile
   // r0.y = Y sample position within the tile
@@ -6898,8 +7018,8 @@ ID3D12PipelineState* D3D12RenderTargetCache::GetOrCreateDumpPipeline(DumpPipelin
   // r0.z = sample offset in the EDRAM
   // r0.w = non-wrapped tile index in the EDRAM
   // r1.x = source texture base tile index
-  a.OpUBFE(dxbc::Dest::R(1, 0b0001), dxbc::Src::LU(xenos::kEdramBaseTilesBits),
-           dxbc::Src::LU(xenos::kEdramBaseTilesBits + 1),
+  a.OpUBFE(dxbc::Dest::R(1, 0b0001), dxbc::Src::LU(dump_base_tiles_bits),
+           dxbc::Src::LU(dump_base_tiles_bits + 1),
            dxbc::Src::CB(kDumpCbufferOffsets, kDumpCbufferOffsets, 0, dxbc::Src::kXXXX));
   // Get the linear tile index within the source texture to r0.w.
   // r0.x = X sample position within the tile
@@ -7484,13 +7604,15 @@ bool D3D12RenderTargetCache::DumpRenderTargets(uint32_t dump_base, uint32_t dump
     }
 
     constexpr uint32_t kDumpRootParameterOffsetsBit = uint32_t(1) << kDumpRootParameterOffsets;
+    // MCLA-R l122: packed at the runtime base width (the standard packing is
+    // the DumpOffsets bitfield layout; see edram_ext::PackDumpOffsets).
     DumpOffsets offsets;
-    offsets.source_base_tiles = rt_key.base_tiles;
     ResolveCopyDumpRectangle::Dispatch dispatches[ResolveCopyDumpRectangle::kMaxDispatches];
     uint32_t dispatch_count = rectangle.GetDispatches(dump_pitch, dump_row_length_used, dispatches);
     for (uint32_t i = 0; i < dispatch_count; ++i) {
       const ResolveCopyDumpRectangle::Dispatch& dispatch = dispatches[i];
-      offsets.dispatch_first_tile = dump_base + dispatch.offset;
+      offsets.offsets = edram_ext::PackDumpOffsets(
+          dump_base + dispatch.offset, rt_key.GetBaseTiles(), edram_base_tiles_bits());
       if (last_offsets != offsets) {
         last_offsets = offsets;
         root_parameters_set &= ~kDumpRootParameterOffsetsBit;

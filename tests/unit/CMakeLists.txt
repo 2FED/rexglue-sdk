@@ -78,6 +78,7 @@ add_executable(unit_tests
     graphics/texture_churn_test.cpp
     graphics/placed_heap_allocator_test.cpp
     graphics/blend_min_max_test.cpp
+    graphics/edram_extended_test.cpp
     core/sha256_test.cpp
     core/stream_test.cpp
     core/byte_order_test.cpp
@@ -102,6 +103,7 @@ add_executable(unit_tests
     ui/imgui_dialog_test.cpp
     ui/sdl_event_observer_test.cpp
     ui/low_latency_test.cpp
+    ui/d3d12_adapter_selection_test.cpp
 )
 
 add_executable(sdl_wheel_probe

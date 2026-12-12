@@ -19,6 +19,16 @@ REXCVAR_DEFINE_BOOL(gpu_render_audit, false, "GPU",
                     "Emit bounded privacy-safe GPU rendering audit markers")
     .lifecycle(rex::cvar::Lifecycle::kInitOnly);
 REXCVAR_DEFINE_BOOL(native_2x_msaa, true, "GPU", "Enable native 2x MSAA");
+REXCVAR_DEFINE_BOOL(
+    gpu_edram_extended, false, "GPU",
+    "MCLA-R l122: emulate an extended 4096-tile (20 MiB) EDRAM with 12-bit render target "
+    "bases (bit 11 of RB_COLOR_INFO / RB_DEPTH_INFO base), so a guest surface pair may "
+    "extend past tile 2047 without wrapping (one-tile 1280x720 2x MSAA scene: 2944 tiles). "
+    "D3D12 host render target path only (refused with ROV and Vulkan); the transfer elision, "
+    "draw extent bound (with its deferred claims) and second-level RT update memo levers are "
+    "forced off; tracing is disabled. Port of Xenia Canary 4ae7c9f5 (BSD-3). Read once at "
+    "start-up; logs MCLA_EDRAM v=1")
+    .lifecycle(rex::cvar::Lifecycle::kInitOnly);
 REXCVAR_DEFINE_BOOL(depth_float24_round, false, "GPU", "Round float24 depth values");
 REXCVAR_DEFINE_BOOL(depth_float24_convert_in_pixel_shader, false, "GPU",
                     "Convert float24 depth in pixel shader");

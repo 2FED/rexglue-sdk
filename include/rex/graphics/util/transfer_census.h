@@ -56,13 +56,14 @@ namespace rex::graphics {
 
 // A render-target key in plain fields (the RenderTargetKey bit fields).
 struct XferRtDesc {
-  uint32_t base_tiles = 0;            // 11 bits
+  uint32_t base_tiles = 0;            // 11 bits (12 in the l122 extended EDRAM)
   uint32_t pitch_tiles_at_32bpp = 0;  // 8 bits
   uint32_t msaa_log2 = 0;             // 2 bits (0 = 1x, 1 = 2x, 2 = 4x)
   uint32_t is_depth = 0;              // 1 bit
   uint32_t format = 0;                // 4 bits (Depth- or ColorRenderTargetFormat)
 
-  // The RenderTargetKey layout: 26 bits.
+  // The RenderTargetKey layout: 26 bits (base bits 0-10 only; MCLA-R l122:
+  // XferSignatureKey carries base bit 11 of the extended EDRAM separately).
   constexpr uint32_t Pack() const {
     return (base_tiles & 0x7FF) | ((pitch_tiles_at_32bpp & 0xFF) << 11) | ((msaa_log2 & 3) << 19) |
            ((is_depth & 1) << 21) | ((format & 0xF) << 22);
@@ -308,8 +309,13 @@ struct XferRecord {
 };
 
 constexpr uint64_t XferSignatureKey(const XferRecord& r) {
+  // MCLA-R l122: bits 57 / 58 hold base bit 11 of the source / destination
+  // (extended EDRAM only; 0 in the standard mode, so standard keys and their
+  // order are unchanged).
   return uint64_t(r.source.Pack()) | (uint64_t(r.dest.Pack()) << 26) | (uint64_t(r.trigger) << 52) |
-         (uint64_t(r.host_depth) << 55) | (uint64_t(1) << 56);
+         (uint64_t(r.host_depth) << 55) | (uint64_t(1) << 56) |
+         (uint64_t((r.source.base_tiles >> 11) & 1) << 57) |
+         (uint64_t((r.dest.base_tiles >> 11) & 1) << 58);
 }
 
 struct XferSigStats {
@@ -451,8 +457,10 @@ class XferCensus {
 
 // "<cause>.<trigger>[.hd].<source>><dest>"
 inline std::string FormatXferSignature(uint64_t key) {
-  const XferRtDesc s = XferRtDesc::Unpack(uint32_t(key & 0x3FFFFFF));
-  const XferRtDesc d = XferRtDesc::Unpack(uint32_t((key >> 26) & 0x3FFFFFF));
+  XferRtDesc s = XferRtDesc::Unpack(uint32_t(key & 0x3FFFFFF));
+  XferRtDesc d = XferRtDesc::Unpack(uint32_t((key >> 26) & 0x3FFFFFF));
+  s.base_tiles |= uint32_t((key >> 57) & 1) << 11;  // MCLA-R l122
+  d.base_tiles |= uint32_t((key >> 58) & 1) << 11;
   const uint32_t trigger = uint32_t((key >> 52) & 7);
   const bool hd = ((key >> 55) & 1) != 0;
   return fmt::format("{}.{}{}.{}>{}", kXferCauseNames[size_t(ClassifyXferCause(s, d))],

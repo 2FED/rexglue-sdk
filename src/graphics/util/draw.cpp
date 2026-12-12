@@ -20,6 +20,7 @@
 #include <rex/graphics/pipeline/texture/util.h>
 #include <rex/graphics/registers.h>
 #include <rex/graphics/util/draw.h>
+#include <rex/graphics/util/edram_extended.h>
 #include <rex/graphics/xenos.h>
 #include <rex/logging.h>
 #include <rex/math.h>
@@ -752,7 +753,8 @@ void GetResolveEdramTileSpan(ResolveEdramInfo edram_info, ResolveCoordinateInfo 
   uint32_t y1 = (((coordinate_info.edram_offset_y_div_8 + height_div_8) << y_scale_log2) +
                  (xenos::kEdramTileHeightSamples - 1)) /
                 xenos::kEdramTileHeightSamples;
-  base_out = edram_info.base_tiles + y0 * edram_info.pitch_tiles + x0;
+  // MCLA-R l122: GetBaseTiles = base_tiles in the standard mode (bit 11 is 0).
+  base_out = edram_info.GetBaseTiles() + y0 * edram_info.pitch_tiles + x0;
   row_length_used_out = x1 - x0;
   rows_out = y1 - y0;
 }
@@ -771,8 +773,10 @@ const ResolveCopyShaderInfo resolve_copy_shader_info[size_t(ResolveCopyShaderInd
 
 bool GetResolveInfo(const RegisterFile& regs, const memory::Memory& memory,
                     TraceWriter& trace_writer, uint32_t draw_resolution_scale_x,
-                    uint32_t draw_resolution_scale_y, bool fixed_rg16_truncated_to_minus_1_to_1,
+                    uint32_t draw_resolution_scale_y, uint32_t edram_tile_count,
+                    bool fixed_rg16_truncated_to_minus_1_to_1,
                     bool fixed_rgba16_truncated_to_minus_1_to_1, ResolveInfo& info_out) {
+  assert_true(edram_ext::IsSupportedTileCount(edram_tile_count));
   // Don't pass uninitialized values to shaders, not to leak data to frame
   // captures. Also initialize an invalid resolve to empty.
   info_out.coordinate_info.packed = 0;
@@ -903,6 +907,11 @@ bool GetResolveInfo(const RegisterFile& regs, const memory::Memory& memory,
   assert_true(draw_resolution_scale_y <= 7);
   info_out.coordinate_info.draw_resolution_scale_x = draw_resolution_scale_x;
   info_out.coordinate_info.draw_resolution_scale_y = draw_resolution_scale_y;
+  // MCLA-R l122: the extended resolve shaders wrap at 1 << this; 0 (not
+  // written) in the standard mode, so the standard packing is unchanged.
+  if (edram_ext::IsExtended(edram_tile_count)) {
+    info_out.coordinate_info.edram_tile_count_log2 = edram_ext::TileCountLog2(edram_tile_count);
+  }
 
   // Handle the destination.
   bool is_depth = rb_copy_control.copy_src_select >= xenos::kMaxColorRenderTargets;
@@ -1054,12 +1063,16 @@ bool GetResolveInfo(const RegisterFile& regs, const memory::Memory& memory,
     depth_edram_info.msaa_samples = rb_surface_info.msaa_samples;
     depth_edram_info.is_depth = 1;
     // If wrapping happens, it's fine, it doesn't matter how many times and
-    // where modulo xenos::kEdramTileCount is applied in this context.
-    depth_edram_info.base_tiles = rb_depth_info.depth_base + edram_base_offset_tiles;
+    // where modulo the EDRAM tile count is applied in this context.
+    // MCLA-R l122: standard: GetDepthBase = depth_base and the 11-bit field
+    // assignment truncated mod 2048 before, as the wrap below does now.
+    const uint32_t depth_base = rb_depth_info.GetDepthBase(edram_tile_count);
+    depth_edram_info.SetBaseTiles(
+        edram_ext::WrapTiles(depth_base + edram_base_offset_tiles, edram_tile_count));
     depth_edram_info.format = uint32_t(rb_depth_info.depth_format);
     depth_edram_info.format_is_64bpp = 0;
     depth_edram_info.fill_half_pixel_offset = uint32_t(fill_half_pixel_offset);
-    info_out.depth_original_base = rb_depth_info.depth_base;
+    info_out.depth_original_base = depth_base;
   } else {
     info_out.depth_original_base = 0;
   }
@@ -1075,8 +1088,11 @@ bool GetResolveInfo(const RegisterFile& regs, const memory::Memory& memory,
     color_edram_info.msaa_samples = rb_surface_info.msaa_samples;
     color_edram_info.is_depth = 0;
     // If wrapping happens, it's fine, it doesn't matter how many times and
-    // where modulo xenos::kEdramTileCount is applied in this context.
-    color_edram_info.base_tiles = color_info.color_base + (edram_base_offset_tiles << is_64bpp);
+    // where modulo the EDRAM tile count is applied in this context.
+    // MCLA-R l122: as for depth above.
+    const uint32_t color_base = color_info.GetColorBase(edram_tile_count);
+    color_edram_info.SetBaseTiles(edram_ext::WrapTiles(
+        color_base + (edram_base_offset_tiles << is_64bpp), edram_tile_count));
     color_edram_info.format = uint32_t(color_info.color_format);
     color_edram_info.format_is_64bpp = is_64bpp;
     color_edram_info.fill_half_pixel_offset = uint32_t(fill_half_pixel_offset);
@@ -1090,7 +1106,7 @@ bool GetResolveInfo(const RegisterFile& regs, const memory::Memory& memory,
       // to create a new copy info structure with one more bit just for this).
       exp_bias = std::min(exp_bias + int32_t(5), int32_t(31));
     }
-    info_out.color_original_base = color_info.color_base;
+    info_out.color_original_base = color_base;
   } else {
     info_out.color_original_base = 0;
   }

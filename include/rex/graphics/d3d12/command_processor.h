@@ -88,6 +88,9 @@ class D3D12CommandProcessor : public CommandProcessor {
                                bool blocking) override;
 
   void RequestFrameTrace(const std::filesystem::path& root_path) override;
+  // MCLA-R l122: refused (logged) with the extended EDRAM, whose 20 MiB
+  // snapshot the trace format cannot hold.
+  void BeginTracing(const std::filesystem::path& root_path) override;
   void RequestRenderAuditCheckpoint() {
     render_audit_checkpoint_requested_.store(true, std::memory_order_release);
   }

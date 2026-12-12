@@ -680,7 +680,24 @@ void D3D12CommandProcessor::RequestFrameTrace(const std::filesystem::path& root_
     pix_capture_requested_.store(true, std::memory_order_relaxed);
     return;
   }
+  // MCLA-R l122: the trace format holds a 2048-tile (10 MiB) EDRAM snapshot.
+  // The cvar (not the cache) is checked: trace_gpu_stream may begin tracing
+  // before SetupContext creates the render target cache; refused also when
+  // the ROV path fell back to the standard EDRAM (conservative).
+  if (REXCVAR_GET(gpu_edram_extended)) {
+    REXGPU_WARN("MCLA_EDRAM trace refused: frame tracing is disabled with gpu_edram_extended");
+    return;
+  }
   CommandProcessor::RequestFrameTrace(root_path);
+}
+
+void D3D12CommandProcessor::BeginTracing(const std::filesystem::path& root_path) {
+  // MCLA-R l122: as RequestFrameTrace.
+  if (REXCVAR_GET(gpu_edram_extended)) {
+    REXGPU_WARN("MCLA_EDRAM trace refused: stream tracing is disabled with gpu_edram_extended");
+    return;
+  }
+  CommandProcessor::BeginTracing(root_path);
 }
 
 void D3D12CommandProcessor::TracePlaybackWroteMemory(uint32_t base_ptr, uint32_t length) {
@@ -1536,6 +1553,18 @@ bool D3D12CommandProcessor::SetupContext() {
     REXGPU_ERROR("Failed to initialize the render target cache");
     return false;
   }
+  // MCLA-R l122: the EDRAM mode, once at start-up (cvar gpu_edram_extended).
+  REXGPU_INFO(
+      "MCLA_EDRAM v=1 mode={} tiles={} base_bits={} requested={} refused={} levers_forced_off={}",
+      render_target_cache_->IsEdramExtended() ? "extended" : "standard",
+      render_target_cache_->edram_tile_count(), render_target_cache_->edram_base_tiles_bits(),
+      render_target_cache_->edram_extended_requested() ? 1 : 0,
+      render_target_cache_->edram_extended_refusal()[0]
+          ? render_target_cache_->edram_extended_refusal()
+          : "none",
+      render_target_cache_->IsEdramExtended()
+          ? render_target_cache_->EdramLeversForcedOff() + ",rt_update_memo2"
+          : std::string("none"));
 
   // Initialize resource binding.
   constant_buffer_pool_ = std::make_unique<ui::d3d12::D3D12UploadBufferPool>(
@@ -2574,9 +2603,12 @@ void D3D12CommandProcessor::LatchL101Options() {
   }
   RtMemoOptions rt;
   RtMemo2Options rt2;
-  rt2.memo2 = REXCVAR_GET(d3d12_rt_update_memo2);
+  // MCLA-R l122: the second level projects bases to 11 bits (rt_memo2.h), so
+  // it is forced off with the extended EDRAM (MCLA_EDRAM levers_forced_off);
+  // the l101 memo it implies compares raw registers and stays.
+  rt2.memo2 = REXCVAR_GET(d3d12_rt_update_memo2) && !render_target_cache_->IsEdramExtended();
   // M11 l118: the second level implies the l101 memo.
-  rt.memo = REXCVAR_GET(d3d12_rt_update_memo) || rt2.memo2;
+  rt.memo = REXCVAR_GET(d3d12_rt_update_memo) || REXCVAR_GET(d3d12_rt_update_memo2);
   rt.verify = REXCVAR_GET(d3d12_rt_update_memo_verify);
   rt2.census = rt2.memo2 || rt.verify;
   if (!rt_memo_latched_ || rt.memo != rt_memo_options_.memo ||

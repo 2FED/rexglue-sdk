@@ -10,11 +10,16 @@
  */
 
 #include <cstdlib>
+#include <optional>
+#include <string>
+#include <string_view>
+#include <vector>
 
 #include <rex/cvar.h>
 #include <rex/graphics/util/gpu_category_timing.h>
 #include <rex/logging.h>
 #include <rex/math.h>
+#include <rex/ui/d3d12/d3d12_adapter_selection.h>
 #include <rex/ui/d3d12/d3d12_immediate_drawer.h>
 #include <rex/ui/d3d12/d3d12_presenter.h>
 #include <rex/ui/d3d12/d3d12_provider.h>
@@ -32,7 +37,15 @@ REXCVAR_DEFINE_BOOL(d3d12_break_on_warning, false, "UI/D3D12",
                     "Break on Direct3D 12 validation warnings");
 
 REXCVAR_DEFINE_INT32(d3d12_adapter, -1, "UI/D3D12",
-                     "Index of the DXGI adapter to use (-1 for any physical, -2 for WARP)")
+                     "Index of the DXGI adapter to use (-1 for any physical, -2 for WARP); "
+                     "ignored when d3d12_adapter_luid is set")
+    .lifecycle(rex::cvar::Lifecycle::kInitOnly);
+
+// l122 (MCLA KI-097): process-independent adapter identity.
+REXCVAR_DEFINE_STRING(d3d12_adapter_luid, "", "UI/D3D12",
+                      "LUID of the DXGI adapter to use as HHHHHHHH:LLLLLLLL (hex HighPart:LowPart "
+                      "of DXGI_ADAPTER_DESC1::AdapterLuid); wins over d3d12_adapter; no fallback "
+                      "when no D3D12 adapter has it; empty = use d3d12_adapter")
     .lifecycle(rex::cvar::Lifecycle::kInitOnly);
 
 REXCVAR_DEFINE_INT32(d3d12_queue_priority, 1, "UI/D3D12",
@@ -53,6 +66,19 @@ bool D3D12Provider::IsD3D12APIAvailable() {
 std::unique_ptr<D3D12Provider> D3D12Provider::Create() {
   std::unique_ptr<D3D12Provider> provider(new D3D12Provider);
   if (!provider->Initialize()) {
+    if (!provider->initialize_error_.empty()) {
+      // l122 (MCLA KI-097): an explicit adapter request that cannot be met
+      // stops here instead of running on another GPU.
+      rex::FatalError(
+          "Unable to initialize Direct3D 12 graphics subsystem.\n"
+          "\n"
+          "The requested graphics adapter is not available: " +
+          provider->initialize_error_ +
+          ".\n"
+          "\n"
+          "Choose the GPU again in the launcher and start the game again.");
+      return nullptr;
+    }
     rex::FatalError(
         "Unable to initialize Direct3D 12 graphics subsystem.\n"
         "\n"
@@ -256,40 +282,88 @@ bool D3D12Provider::Initialize() {
     return false;
   }
 
-  // Choose the adapter.
-  uint32_t adapter_index = 0;
-  IDXGIAdapter1* adapter = nullptr;
-  while (dxgi_factory->EnumAdapters1(adapter_index, &adapter) == S_OK) {
-    DXGI_ADAPTER_DESC1 adapter_desc;
-    if (SUCCEEDED(adapter->GetDesc1(&adapter_desc))) {
-      if (SUCCEEDED(pfn_d3d12_create_device_(adapter, D3D_FEATURE_LEVEL_11_0, _uuidof(ID3D12Device),
-                                             nullptr))) {
-        if (REXCVAR_GET(d3d12_adapter) >= 0) {
-          if (adapter_index == REXCVAR_GET(d3d12_adapter)) {
-            break;
-          }
-        } else if (REXCVAR_GET(d3d12_adapter) == -2) {
-          if (adapter_desc.Flags & DXGI_ADAPTER_FLAG_SOFTWARE) {
-            break;
-          }
-        } else {
-          if (!(adapter_desc.Flags & DXGI_ADAPTER_FLAG_SOFTWARE)) {
-            break;
-          }
-        }
-      }
-    }
-    adapter->Release();
-    adapter = nullptr;
-    ++adapter_index;
-  }
-  if (adapter == nullptr) {
-    REXLOG_ERROR(
-        "Failed to get an adapter supporting Direct3D 12 with the feature "
-        "level of at least 11_0");
+  // Choose the adapter. l122 (MCLA KI-097): d3d12_adapter is a raw
+  // EnumAdapters1 ordinal of the *launching* process, and two processes on one
+  // hybrid-GPU machine were seen to enumerate the adapters in different orders.
+  // d3d12_adapter_luid (process-independent) wins over the index when set and
+  // never falls back to another adapter. The decision is the pure
+  // SelectAdapter (d3d12_adapter_selection.h); every adapter is probed first.
+  std::string request_error;
+  const std::optional<AdapterRequest> request = MakeAdapterRequest(
+      REXCVAR_GET(d3d12_adapter), std::string_view(REXCVAR_GET(d3d12_adapter_luid)),
+      request_error);
+  if (!request) {
+    REXLOG_ERROR("MCLA_ADAPTER v=1 requested=index={} luid=invalid opened=none match=0 reason=\"{}\"",
+                 REXCVAR_GET(d3d12_adapter), request_error);
+    initialize_error_ = request_error;
     dxgi_factory->Release();
     return false;
   }
+  struct Enumerated {
+    Microsoft::WRL::ComPtr<IDXGIAdapter1> adapter;
+    std::string name;
+    uint32_t vendor_id = 0;
+    uint32_t device_id = 0;
+  };
+  std::vector<Enumerated> enumerated;
+  std::vector<AdapterCandidate> candidates;
+  for (UINT adapter_index = 0; adapter_index < 256; ++adapter_index) {
+    Enumerated entry;
+    if (dxgi_factory->EnumAdapters1(adapter_index, &entry.adapter) != S_OK) {
+      break;
+    }
+    AdapterCandidate candidate;
+    candidate.index = adapter_index;
+    DXGI_ADAPTER_DESC1 desc1;
+    if (SUCCEEDED(entry.adapter->GetDesc1(&desc1))) {
+      candidate.luid = AdapterLuid{uint32_t(desc1.AdapterLuid.HighPart),
+                                   uint32_t(desc1.AdapterLuid.LowPart)};
+      candidate.software = (desc1.Flags & DXGI_ADAPTER_FLAG_SOFTWARE) != 0;
+      candidate.d3d12_capable =
+          SUCCEEDED(pfn_d3d12_create_device_(entry.adapter.Get(), D3D_FEATURE_LEVEL_11_0,
+                                             _uuidof(ID3D12Device), nullptr));
+      entry.vendor_id = desc1.VendorId;
+      entry.device_id = desc1.DeviceId;
+      int size = WideCharToMultiByte(CP_UTF8, 0, desc1.Description, -1, nullptr, 0, nullptr,
+                                     nullptr);
+      if (size > 1) {
+        entry.name.resize(size_t(size));
+        if (WideCharToMultiByte(CP_UTF8, 0, desc1.Description, -1, entry.name.data(), size,
+                                nullptr, nullptr) != 0) {
+          entry.name.resize(size_t(size - 1));  // drop the terminator
+        } else {
+          entry.name.clear();
+        }
+      }
+      for (char& c : entry.name) {
+        if (c == '"') c = '\'';
+      }
+    }
+    // A failed GetDesc1 leaves the candidate incapable: never selected.
+    candidates.push_back(candidate);
+    enumerated.push_back(std::move(entry));
+  }
+  const std::string requested = DescribeAdapterRequest(*request);
+  const AdapterSelection selection = SelectAdapter(*request, candidates);
+  if (!selection.position) {
+    for (size_t i = 0; i < candidates.size(); ++i) {
+      REXLOG_ERROR(
+          "MCLA_ADAPTER_SEEN index={} name=\"{}\" vendor=0x{:04X} device=0x{:04X} luid={} "
+          "software={} d3d12={}",
+          candidates[i].index, enumerated[i].name, enumerated[i].vendor_id,
+          enumerated[i].device_id, FormatAdapterLuid(candidates[i].luid),
+          candidates[i].software ? 1 : 0, candidates[i].d3d12_capable ? 1 : 0);
+    }
+    REXLOG_ERROR("MCLA_ADAPTER v=1 requested={} opened=none match=0 reason=\"{}\"", requested,
+                 selection.error);
+    initialize_error_ = selection.error;
+    dxgi_factory->Release();
+    return false;
+  }
+  const size_t chosen = *selection.position;
+  IDXGIAdapter1* adapter = enumerated[chosen].adapter.Detach();
+  const std::string chosen_name = enumerated[chosen].name;
+  enumerated.clear();
   DXGI_ADAPTER_DESC adapter_desc;
   if (FAILED(adapter->GetDesc(&adapter_desc))) {
     REXLOG_ERROR("Failed to get the DXGI adapter description");
@@ -298,16 +372,15 @@ bool D3D12Provider::Initialize() {
     return false;
   }
   adapter_vendor_id_ = GpuVendorID(adapter_desc.VendorId);
-  int adapter_name_mb_size =
-      WideCharToMultiByte(CP_UTF8, 0, adapter_desc.Description, -1, nullptr, 0, nullptr, nullptr);
-  if (adapter_name_mb_size != 0) {
-    char* adapter_name_mb = reinterpret_cast<char*>(alloca(adapter_name_mb_size));
-    if (WideCharToMultiByte(CP_UTF8, 0, adapter_desc.Description, -1, adapter_name_mb,
-                            adapter_name_mb_size, nullptr, nullptr) != 0) {
-      REXGPU_INFO("DXGI adapter: {} (vendor 0x{:04X}, device 0x{:04X})", adapter_name_mb,
-                  adapter_desc.VendorId, adapter_desc.DeviceId);
-    }
-  }
+  REXGPU_INFO("DXGI adapter: {} (vendor 0x{:04X}, device 0x{:04X})", chosen_name,
+              adapter_desc.VendorId, adapter_desc.DeviceId);
+  REXGPU_INFO(
+      "MCLA_ADAPTER v=1 requested={} opened_index={} name=\"{}\" vendor=0x{:04X} "
+      "device=0x{:04X} luid={} match=1",
+      requested, candidates[chosen].index, chosen_name, adapter_desc.VendorId,
+      adapter_desc.DeviceId,
+      FormatAdapterLuid(AdapterLuid{uint32_t(adapter_desc.AdapterLuid.HighPart),
+                                    uint32_t(adapter_desc.AdapterLuid.LowPart)}));
 
   // Create the Direct3D 12 device.
   ID3D12Device* device;

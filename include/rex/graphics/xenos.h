@@ -420,6 +420,22 @@ constexpr uint32_t kEdramPitchPixelsBits = 14;
 // usable on the Xenos, which has periodic 11-bit EDRAM tile addressing.
 constexpr uint32_t kEdramBaseTilesBits = 11;
 
+// MCLA-R l122 extended EDRAM (opt-in, cvar gpu_edram_extended; idea and the
+// shader change ported from Xenia Canary 4ae7c9f538a1e0dc758be29d1d8f8df69e47cb37
+// "[GPU] Extended 40MB EDRAM path", BSD-3-Clause): 4096 tiles (20 MiB), bases
+// read with 12 bits (bit 11 of RB_COLOR_INFO::color_base / RB_DEPTH_INFO::
+// depth_base, the full R400 field). kEdramTileCount, kEdramSizeBytes and
+// kEdramBaseTilesBits above stay the Xenos (standard) values; everything sized
+// at run time takes the count from RenderTargetCache::edram_tile_count().
+constexpr uint32_t kEdramTileCountExtended = 4096;
+constexpr uint32_t kEdramBaseTilesBitsExtended = 12;
+constexpr uint32_t kEdramTileCountMax = kEdramTileCountExtended;
+constexpr uint32_t kEdramTileSizeBytes =
+    kEdramTileHeightSamples * kEdramTileWidthSamples * sizeof(uint32_t);
+static_assert(kEdramTileCount == (uint32_t(1) << kEdramBaseTilesBits));
+static_assert(kEdramTileCountExtended == (uint32_t(1) << kEdramBaseTilesBitsExtended));
+static_assert(kEdramSizeBytes == kEdramTileCount * kEdramTileSizeBytes);
+
 constexpr uint32_t GetSurfacePitchTiles(uint32_t pitch_pixels, MsaaSamples msaa_samples,
                                         bool is_64bpp) {
   uint32_t pitch_samples = pitch_pixels << uint32_t(msaa_samples >= MsaaSamples::k4X);

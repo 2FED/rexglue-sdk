@@ -26,6 +26,7 @@
 #include <rex/graphics/registers.h>
 #include <rex/graphics/util/draw.h>
 #include <rex/graphics/util/draw_extent_estimator.h>
+#include <rex/graphics/util/edram_extended.h>
 #include <rex/graphics/util/extent_below_audit.h>
 #include <rex/graphics/xenos.h>
 
@@ -207,6 +208,19 @@ class RenderTargetCache {
   // downloads. The command processor compares it with the value read after
   // the previous Update.
   uint64_t update_epoch() const { return update_epoch_; }
+
+  // MCLA-R l122 (extended EDRAM, cvar gpu_edram_extended, read once by the
+  // implementation's Initialize): the EDRAM tile count (xenos::kEdramTileCount
+  // = 2048 standard, xenos::kEdramTileCountExtended = 4096 extended) and the
+  // base width in bits (11 / 12). Fixed for the lifetime of the cache.
+  uint32_t edram_tile_count() const { return edram_tile_count_; }
+  uint32_t edram_base_tiles_bits() const { return edram_ext::BaseTilesBits(edram_tile_count_); }
+  bool IsEdramExtended() const { return edram_ext::IsExtended(edram_tile_count_); }
+  uint32_t edram_size_bytes() const { return edram_ext::SizeBytes(edram_tile_count_); }
+  // The base of a render target as read from RB_COLOR_INFO / RB_DEPTH_INFO.
+  uint32_t WrapEdramTiles(uint32_t tiles) const {
+    return edram_ext::WrapTiles(tiles, edram_tile_count_);
+  }
   // Whether the last Update produced no ownership transfer (host render
   // targets).
   bool LastUpdateTransfersEmpty() const {
@@ -238,6 +252,16 @@ class RenderTargetCache {
   }
 
   const RegisterFile& register_file() const { return register_file_; }
+
+  // MCLA-R l122: the implementation calls this in Initialize, before
+  // InitializeCommon and before sizing anything by the tile count, with
+  // whether gpu_edram_extended is requested and supported by its path (the
+  // D3D12 host render target path only). Returns the tile count chosen.
+  uint32_t ConfigureEdramTileCount(bool extended) {
+    assert_true(ownership_ranges_.empty());
+    edram_tile_count_ = extended ? xenos::kEdramTileCountExtended : xenos::kEdramTileCount;
+    return edram_tile_count_;
+  }
 
   virtual bool IsGammaFormatHostStorageSeparate() const = 0;
 
@@ -271,7 +295,9 @@ class RenderTargetCache {
   union RenderTargetKey {
     uint32_t key;
     struct {
-      uint32_t base_tiles : xenos::kEdramBaseTilesBits;  // 11
+      // MCLA-R l122: bits 0-10 of the base (renamed from base_tiles so that
+      // every reader goes through GetBaseTiles); bit 11 is base_tiles_bit_11.
+      uint32_t base_tiles_low : xenos::kEdramBaseTilesBits;  // 11
       // At 4x MSAA (2 horizontal samples), max. align(8192 * 2, 80) / 80 = 205.
       // For pitch at 64bpp, multiply by 2 (or use GetPitchTiles).
       uint32_t pitch_tiles_at_32bpp : 8;                          // 19
@@ -279,7 +305,20 @@ class RenderTargetCache {
       uint32_t is_depth : 1;                                      // 22
       // Ignoring the blending precision and sRGB.
       uint32_t resource_format : xenos::kRenderTargetFormatBits;  // 26
+      // MCLA-R l122 (extended EDRAM): bit 11 of the base, at bit 26 so that
+      // standard-mode keys (where it is always 0) keep the l121 values,
+      // hashes and the raw layout extent_below_audit.h decodes.
+      uint32_t base_tiles_bit_11 : 1;  // 27
     };
+
+    uint32_t GetBaseTiles() const {
+      return uint32_t(base_tiles_low) | (uint32_t(base_tiles_bit_11) << xenos::kEdramBaseTilesBits);
+    }
+    // The base must already be wrapped to the EDRAM tile count.
+    void SetBaseTiles(uint32_t base) {
+      base_tiles_low = base & ((uint32_t(1) << xenos::kEdramBaseTilesBits) - 1);
+      base_tiles_bit_11 = (base >> xenos::kEdramBaseTilesBits) & 1;
+    }
 
     RenderTargetKey() : key(0) { static_assert_size(*this, sizeof(key)); }
 
@@ -325,7 +364,7 @@ class RenderTargetCache {
     uint32_t GetWidth() const { return GetWidth(pitch_tiles_at_32bpp, msaa_samples); }
 
     std::string GetDebugName() const {
-      return fmt::format("RT @ {}t, <{}t>, {}xMSAA, {}", base_tiles, GetPitchTiles(),
+      return fmt::format("RT @ {}t, <{}t>, {}xMSAA, {}", GetBaseTiles(), GetPitchTiles(),
                          uint32_t(1) << uint32_t(msaa_samples), GetFormatName());
     }
   };
@@ -372,16 +411,19 @@ class RenderTargetCache {
         kMaxRectanglesWithoutCutout * kMaxCutoutBorderRectangles;
     // Cutout can be specified for resolve clears - not to transfer areas that
     // will be cleared to a single value anyway.
+    // MCLA-R l122: edram_tile_count is RenderTargetCache::edram_tile_count()
+    // (mandatory: the wrap of the range relative to the base).
     static uint32_t GetRangeRectangles(uint32_t start_tiles, uint32_t end_tiles,
                                        uint32_t base_tiles, uint32_t pitch_tiles,
                                        xenos::MsaaSamples msaa_samples, bool is_64bpp,
-                                       Rectangle* rectangles_out,
+                                       uint32_t edram_tile_count, Rectangle* rectangles_out,
                                        const Rectangle* cutout = nullptr);
     uint32_t GetRectangles(uint32_t base_tiles, uint32_t pitch_tiles,
                            xenos::MsaaSamples msaa_samples, bool is_64bpp,
-                           Rectangle* rectangles_out, const Rectangle* cutout = nullptr) const {
+                           uint32_t edram_tile_count, Rectangle* rectangles_out,
+                           const Rectangle* cutout = nullptr) const {
       return GetRangeRectangles(start_tiles, end_tiles, base_tiles, pitch_tiles, msaa_samples,
-                                is_64bpp, rectangles_out, cutout);
+                                is_64bpp, edram_tile_count, rectangles_out, cutout);
     }
     bool AreSourcesSame(const Transfer& other_transfer) const {
       return source == other_transfer.source &&
@@ -665,6 +707,8 @@ class RenderTargetCache {
 
  private:
   const RegisterFile& register_file_;
+  // MCLA-R l122: see edram_tile_count().
+  uint32_t edram_tile_count_ = xenos::kEdramTileCount;
   uint32_t draw_resolution_scale_x_;
   uint32_t draw_resolution_scale_y_;
 

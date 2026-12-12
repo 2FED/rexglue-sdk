@@ -745,6 +745,13 @@ union alignas(uint32_t) RB_COLOR_INFO {
     int32_t color_exp_bias : 6;                       // +20
     uint32_t _pad_26 : 6;                             // +26
   };
+  // MCLA-R l122 (extended EDRAM): the base in tiles for an EDRAM of
+  // edram_tile_count tiles: xenos::kEdramTileCount gives color_base (bit 11
+  // ignored, as on the Xenos and as everywhere before l122);
+  // xenos::kEdramTileCountExtended gives bits 0-11.
+  uint32_t GetColorBase(uint32_t edram_tile_count) const {
+    return (uint32_t(color_base) | (uint32_t(color_base_bit_11) << 11)) & (edram_tile_count - 1);
+  }
   static constexpr Register register_index = XE_GPU_REG_RB_COLOR_INFO;
   // RB_COLOR[1-3]_INFO also use this format.
   static const Register rt_register_indices[4];
@@ -843,6 +850,10 @@ union alignas(uint32_t) RB_DEPTH_INFO {
     xenos::DepthRenderTargetFormat depth_format : 1;  // +16
     uint32_t _pad_17 : 15;                            // +17
   };
+  // MCLA-R l122 (extended EDRAM): as RB_COLOR_INFO::GetColorBase.
+  uint32_t GetDepthBase(uint32_t edram_tile_count) const {
+    return (uint32_t(depth_base) | (uint32_t(depth_base_bit_11) << 11)) & (edram_tile_count - 1);
+  }
   static constexpr Register register_index = XE_GPU_REG_RB_DEPTH_INFO;
 };
 static_assert_size(RB_DEPTH_INFO, sizeof(uint32_t));

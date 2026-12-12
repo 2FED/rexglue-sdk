@@ -347,15 +347,27 @@ union ResolveEdramInfo {
     xenos::MsaaSamples msaa_samples : xenos::kMsaaSamplesBits;
     uint32_t is_depth : 1;
     // With offset to the region that edram_offset_x/y_div_8 are relative to.
-    uint32_t base_tiles : xenos::kEdramBaseTilesBits;
+    uint32_t base_tiles_low : xenos::kEdramBaseTilesBits;  // MCLA-R l122: bits 0-10 (renamed)
     uint32_t format : xenos::kRenderTargetFormatBits;
     uint32_t format_is_64bpp : 1;
     // Whether to fill the half-pixel offset gap on the left and the top sides
     // of the resolve region with the contents of the first surely covered
     // column / row with resolution scaling.
     uint32_t fill_half_pixel_offset : 1;
+    // MCLA-R l122 (extended EDRAM): bit 11 of the base (bit 30; always 0 in
+    // the standard mode, so the standard packing is unchanged). Read only by
+    // the resolve shaders built with XE_EDRAM_EXTENDED.
+    uint32_t base_tiles_bit_11 : 1;
   };
   ResolveEdramInfo() : packed(0) { static_assert_size(*this, sizeof(packed)); }
+  uint32_t GetBaseTiles() const {
+    return uint32_t(base_tiles_low) | (uint32_t(base_tiles_bit_11) << xenos::kEdramBaseTilesBits);
+  }
+  // base_tiles must already be wrapped to the EDRAM tile count.
+  void SetBaseTiles(uint32_t base) {
+    base_tiles_low = base & ((uint32_t(1) << xenos::kEdramBaseTilesBits) - 1);
+    base_tiles_bit_11 = (base >> xenos::kEdramBaseTilesBits) & 1;
+  }
 };
 
 union ResolveCoordinateInfo {
@@ -375,6 +387,11 @@ union ResolveCoordinateInfo {
     // 1 to 7.
     uint32_t draw_resolution_scale_x : 3;
     uint32_t draw_resolution_scale_y : 3;
+
+    // MCLA-R l122 (extended EDRAM): log2 of the EDRAM tile count the resolve
+    // addressing wraps at (bits 22-25), set only in the extended mode (0 in
+    // the standard mode, whose shaders wrap at 2048 and never read it).
+    uint32_t edram_tile_count_log2 : 4;
   };
   ResolveCoordinateInfo() : packed(0) { static_assert_size(*this, sizeof(packed)); }
 };
@@ -604,9 +621,12 @@ constexpr bool ResolveFillHalfPixelOffset(bool resolution_scaled, bool fill_cvar
   return fill && !suppressed_out;
 }
 
+// MCLA-R l122: edram_tile_count is RenderTargetCache::edram_tile_count()
+// (xenos::kEdramTileCount in the standard mode: the l121 result bit for bit).
 bool GetResolveInfo(const RegisterFile& regs, const memory::Memory& memory,
                     TraceWriter& trace_writer, uint32_t draw_resolution_scale_x,
-                    uint32_t draw_resolution_scale_y, bool fixed_rg16_truncated_to_minus_1_to_1,
+                    uint32_t draw_resolution_scale_y, uint32_t edram_tile_count,
+                    bool fixed_rg16_truncated_to_minus_1_to_1,
                     bool fixed_rgba16_truncated_to_minus_1_to_1, ResolveInfo& info_out);
 
 }  // namespace rex::graphics::draw_util

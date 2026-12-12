@@ -65,6 +65,13 @@ class D3D12RenderTargetCache final : public RenderTargetCache {
   // destruction) and the EDRAM buffer.
   uint64_t HostRenderTargetBytes() const;
   uint64_t EdramBufferBytes() const { return edram_buffer_bytes_; }
+  // MCLA-R l122 (gpu_edram_extended): whether the extended EDRAM was requested
+  // at start-up, why it was refused ("" when not refused or not requested),
+  // and the levers this cache forces off in the extended mode (comma list,
+  // "none" in the standard mode). For the MCLA_EDRAM v=1 start-up line.
+  bool edram_extended_requested() const { return edram_extended_requested_; }
+  const char* edram_extended_refusal() const { return edram_extended_refusal_; }
+  std::string EdramLeversForcedOff() const;
 
   void CompletedSubmissionUpdated();
   void BeginSubmission();
@@ -301,6 +308,11 @@ class D3D12RenderTargetCache final : public RenderTargetCache {
   };
   static const ResolveCopyShaderCode
       kResolveCopyShaders[size_t(draw_util::ResolveCopyShaderIndex::kCount)];
+  // MCLA-R l122: the same shaders built with XE_EDRAM_EXTENDED (base bit 11 and
+  // the wrap period read from the resolve constants), used only in the
+  // extended EDRAM mode (shaders/bytecode/d3d12_5_1_edram_extended).
+  static const ResolveCopyShaderCode
+      kResolveCopyShadersEdramExtended[size_t(draw_util::ResolveCopyShaderIndex::kCount)];
   ID3D12PipelineState* resolve_copy_pipelines_[size_t(draw_util::ResolveCopyShaderIndex::kCount)] =
       {};
 
@@ -649,6 +661,10 @@ class D3D12RenderTargetCache final : public RenderTargetCache {
     struct {
       // May be beyond the EDRAM tile count in case of EDRAM addressing
       // wrapping, thus + 1 bit.
+      // MCLA-R l122: the standard-mode layout only; DumpRenderTargets packs
+      // `offsets` with edram_ext::PackDumpOffsets at edram_base_tiles_bits()
+      // (12 + 11 bits standard = this layout, 13 + 12 extended), and the dump
+      // shader extracts the same widths.
       uint32_t dispatch_first_tile : xenos::kEdramBaseTilesBits + 1;
       uint32_t source_base_tiles : xenos::kEdramBaseTilesBits;
     };
@@ -917,7 +933,7 @@ class D3D12RenderTargetCache final : public RenderTargetCache {
   uint32_t GetXferSourceRects(const Transfer& transfer, XferRect* rects_out) const;
   static XferRtDesc XferDescOf(RenderTargetKey key) {
     XferRtDesc d;
-    d.base_tiles = key.base_tiles;
+    d.base_tiles = key.GetBaseTiles();
     d.pitch_tiles_at_32bpp = key.pitch_tiles_at_32bpp;
     d.msaa_log2 = uint32_t(key.msaa_samples);
     d.is_depth = key.is_depth;
@@ -970,6 +986,9 @@ class D3D12RenderTargetCache final : public RenderTargetCache {
   ElideCounters elide_counters_;
   // d3d12_transfer_elide_full_overwrite_verify (latched at initialization).
   bool elide_verify_enabled_ = false;
+  // MCLA-R l122: see edram_extended_requested().
+  bool edram_extended_requested_ = false;
+  const char* edram_extended_refusal_ = "";
   static constexpr uint32_t kElideVerifyCapacity = 1024;
   static constexpr uint32_t kElideVerifyLogLimit = 16;
   Microsoft::WRL::ComPtr<ID3D12QueryHeap> elide_verify_heap_;
