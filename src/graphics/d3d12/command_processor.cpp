@@ -1554,17 +1554,22 @@ bool D3D12CommandProcessor::SetupContext() {
     return false;
   }
   // MCLA-R l122: the EDRAM mode, once at start-up (cvar gpu_edram_extended).
+  // MCLA-R l123: levers_forced_off is "none" in both modes now (every l122
+  // forced-off lever works at the runtime tile count); rt_height says how host
+  // render targets are sized: standard = the 2048-tile height, tall_on_demand
+  // = the standard height unless a surface's claims need the 4096-tile one
+  // (MCLA_EDRAM_USE lines report when that happens).
   REXGPU_INFO(
-      "MCLA_EDRAM v=1 mode={} tiles={} base_bits={} requested={} refused={} levers_forced_off={}",
+      "MCLA_EDRAM v=1 mode={} tiles={} base_bits={} requested={} refused={} levers_forced_off={} "
+      "rt_height={}",
       render_target_cache_->IsEdramExtended() ? "extended" : "standard",
       render_target_cache_->edram_tile_count(), render_target_cache_->edram_base_tiles_bits(),
       render_target_cache_->edram_extended_requested() ? 1 : 0,
       render_target_cache_->edram_extended_refusal()[0]
           ? render_target_cache_->edram_extended_refusal()
           : "none",
-      render_target_cache_->IsEdramExtended()
-          ? render_target_cache_->EdramLeversForcedOff() + ",rt_update_memo2"
-          : std::string("none"));
+      render_target_cache_->EdramLeversForcedOff(),
+      render_target_cache_->IsEdramExtended() ? "tall_on_demand" : "standard");
 
   // Initialize resource binding.
   constant_buffer_pool_ = std::make_unique<ui::d3d12::D3D12UploadBufferPool>(
@@ -2603,10 +2608,10 @@ void D3D12CommandProcessor::LatchL101Options() {
   }
   RtMemoOptions rt;
   RtMemo2Options rt2;
-  // MCLA-R l122: the second level projects bases to 11 bits (rt_memo2.h), so
-  // it is forced off with the extended EDRAM (MCLA_EDRAM levers_forced_off);
-  // the l101 memo it implies compares raw registers and stays.
-  rt2.memo2 = REXCVAR_GET(d3d12_rt_update_memo2) && !render_target_cache_->IsEdramExtended();
+  // MCLA-R l123: the second level keeps base bit 11 in the extended EDRAM
+  // (rt_memo2.h keep_base_bit_11), so it is no longer forced off there (l122
+  // projected bases to 11 bits and forced it off).
+  rt2.memo2 = REXCVAR_GET(d3d12_rt_update_memo2);
   // M11 l118: the second level implies the l101 memo.
   rt.memo = REXCVAR_GET(d3d12_rt_update_memo) || REXCVAR_GET(d3d12_rt_update_memo2);
   rt.verify = REXCVAR_GET(d3d12_rt_update_memo_verify);
@@ -2716,9 +2721,12 @@ bool D3D12CommandProcessor::UpdateRenderTargetsMemo(bool is_rasterization_done,
   // the second level compares the projected inputs (rt_memo2.h).
   const RtMemo2Options options2 = rt_memo2_options_;
   if (options2.census && rt_census_last_valid_) {
-    CountRtInputCensus(rt_census_last_, raw, rt_census_counters_);
+    CountRtInputCensus(rt_census_last_, raw, rt_census_counters_,
+                       render_target_cache_->IsEdramExtended());
   }
-  const RtUpdateInputs in = options2.memo2 ? ProjectRtUpdateInputs(raw) : raw;
+  // MCLA-R l123: with the 12-bit bases of the extended EDRAM.
+  const RtUpdateInputs in =
+      options2.memo2 ? ProjectRtUpdateInputs(raw, render_target_cache_->IsEdramExtended()) : raw;
   const bool hit = rt_update_memo_.Decide(in, RtUpdateContextNow(), rt_memo_counters_);
   if (hit && !options.verify) {
     // Update would be a no-op (cp_l101_levers.h, section 2).

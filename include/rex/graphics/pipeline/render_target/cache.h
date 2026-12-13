@@ -260,6 +260,8 @@ class RenderTargetCache {
   uint32_t ConfigureEdramTileCount(bool extended) {
     assert_true(ownership_ranges_.empty());
     edram_tile_count_ = extended ? xenos::kEdramTileCountExtended : xenos::kEdramTileCount;
+    // MCLA-R l123: the below audit wraps at the same count.
+    below_audit_.SetTileCount(edram_tile_count_);
     return edram_tile_count_;
   }
 
@@ -309,6 +311,14 @@ class RenderTargetCache {
       // standard-mode keys (where it is always 0) keep the l121 values,
       // hashes and the raw layout extent_below_audit.h decodes.
       uint32_t base_tiles_bit_11 : 1;  // 27
+      // MCLA-R l123 (extended EDRAM only, edram_extended.h
+      // kRenderTargetKeyTallBit): the host render target has the height of
+      // the whole extended period (RenderTargetTileRows at 4096) instead of
+      // the standard one (at 2048). Set only by Update / the resolve clear
+      // when a claim needs it (NeedsTallRenderTarget) or a tall render target
+      // of the surface exists; always 0 in the standard mode, so standard
+      // keys keep their l121 values.
+      uint32_t edram_tall : 1;  // 28
     };
 
     uint32_t GetBaseTiles() const {
@@ -364,8 +374,9 @@ class RenderTargetCache {
     uint32_t GetWidth() const { return GetWidth(pitch_tiles_at_32bpp, msaa_samples); }
 
     std::string GetDebugName() const {
-      return fmt::format("RT @ {}t, <{}t>, {}xMSAA, {}", GetBaseTiles(), GetPitchTiles(),
-                         uint32_t(1) << uint32_t(msaa_samples), GetFormatName());
+      return fmt::format("RT @ {}t, <{}t>, {}xMSAA, {}{}", GetBaseTiles(), GetPitchTiles(),
+                         uint32_t(1) << uint32_t(msaa_samples), GetFormatName(),
+                         edram_tall ? ", tall" : "");
     }
   };
 
@@ -559,8 +570,19 @@ class RenderTargetCache {
   // other ones use the newly available space without restarting the whole
   // render pass (on Vulkan, the actually used height is specified in
   // VkFramebuffer).
+  // MCLA-R l122: of the runtime tile count. MCLA-R l123: this is the largest
+  // height (the tall one in the extended mode); a render target's own height
+  // is GetRenderTargetHeight(key).
   uint32_t GetRenderTargetHeight(uint32_t pitch_tiles_at_32bpp,
                                  xenos::MsaaSamples msaa_samples) const;
+  // MCLA-R l123: the height of the host render target of a key: the standard
+  // height (as for 2048 tiles) unless key.edram_tall. In the standard mode
+  // equal to GetRenderTargetHeight(pitch, msaa).
+  uint32_t GetRenderTargetHeight(RenderTargetKey key) const;
+  // MCLA-R l123: the clamped tile rows of a render target addressing
+  // tile_count tiles (GetRenderTargetHeight in tile rows).
+  uint32_t GetRenderTargetTileRows(uint32_t pitch_tiles_at_32bpp, xenos::MsaaSamples msaa_samples,
+                                   uint32_t tile_count) const;
 
   virtual RenderTarget* CreateRenderTarget(RenderTargetKey key) = 0;
 
@@ -709,6 +731,23 @@ class RenderTargetCache {
   const RegisterFile& register_file_;
   // MCLA-R l122: see edram_tile_count().
   uint32_t edram_tile_count_ = xenos::kEdramTileCount;
+  // MCLA-R l123 (MCLA_EDRAM_USE v=1, NoteEdramUse): the highest EDRAM tile any
+  // claim has covered this session, the claims reaching tile 2048 or above,
+  // the tall render targets created, and the bucket / tall count last logged.
+  uint32_t edram_use_highest_tile_ = 0;
+  uint64_t edram_use_claims_beyond_standard_ = 0;
+  uint64_t edram_use_tall_created_ = 0;
+  uint32_t edram_use_logged_bucket_ = UINT32_MAX;
+  uint64_t edram_use_logged_tall_ = 0;
+  void NoteEdramUse(const char* reason);
+  // MCLA-R l123: whether, in the extended mode, a claim ending
+  // end_tiles_base_relative (in the key's tiles) after the key's base needs
+  // the tall render target (edram_ext::NeedsTallRenderTarget); and whether a
+  // tall render target of the surface (the key with the tall bit) exists:
+  // then the surface keeps using it (sticky, so a surface does not move back
+  // and forth between two render targets). Both false in the standard mode.
+  bool KeyNeedsEdramTall(RenderTargetKey key, uint32_t end_tiles_base_relative) const;
+  bool EdramTallRenderTargetExists(RenderTargetKey key) const;
   uint32_t draw_resolution_scale_x_;
   uint32_t draw_resolution_scale_y_;
 

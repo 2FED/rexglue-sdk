@@ -572,10 +572,12 @@ bool D3D12RenderTargetCache::Initialize() {
 
   // M11 l108: the occlusion queries of d3d12_transfer_elide_full_overwrite_verify.
   elide_verify_enabled_ = false;
-  // MCLA-R l122: forced off with the extended EDRAM (the proof's tile ranges
-  // are 11-bit; MCLA_EDRAM levers_forced_off).
+  // MCLA-R l123: also with the extended EDRAM (l122 forced it off). The proof
+  // is a rectangle in the destination render target's pixels and the
+  // transfer rectangles it is cut from come from GetRectangles at the
+  // runtime tile count; nothing in it depends on the EDRAM size.
   if (REXCVAR_GET(d3d12_transfer_elide_full_overwrite_verify) &&
-      path_ == Path::kHostRenderTargets && !IsEdramExtended()) {
+      path_ == Path::kHostRenderTargets) {
     D3D12_QUERY_HEAP_DESC elide_heap_desc = {};
     elide_heap_desc.Type = D3D12_QUERY_HEAP_TYPE_OCCLUSION;
     elide_heap_desc.Count = kElideVerifyCapacity;
@@ -601,10 +603,9 @@ bool D3D12RenderTargetCache::Initialize() {
 
   // M11 l110: the occlusion queries of d3d12_draw_extent_from_rect_verify.
   extent_verify_enabled_ = false;
-  // MCLA-R l122: forced off with the extended EDRAM (draw_extent_rect.h and
-  // extent_below_audit.h are 2048-tile; MCLA_EDRAM levers_forced_off).
-  if (REXCVAR_GET(d3d12_draw_extent_from_rect_verify) && path_ == Path::kHostRenderTargets &&
-      !IsEdramExtended()) {
+  // MCLA-R l123: also with the extended EDRAM (l122 forced it off):
+  // ExtentTilesBeyond and the below audit take the runtime tile count.
+  if (REXCVAR_GET(d3d12_draw_extent_from_rect_verify) && path_ == Path::kHostRenderTargets) {
     D3D12_QUERY_HEAP_DESC extent_heap_desc = {};
     extent_heap_desc.Type = D3D12_QUERY_HEAP_TYPE_OCCLUSION;
     extent_heap_desc.Count = kExtentVerifyCapacity;
@@ -1386,28 +1387,21 @@ void D3D12RenderTargetCache::CompletedSubmissionUpdated() {
 }
 
 std::string D3D12RenderTargetCache::EdramLeversForcedOff() const {
-  // MCLA-R l122: the levers the extended EDRAM forces off in this cache (the
-  // command processor adds rt_update_memo2). Listed whatever their cvars.
-  if (!IsEdramExtended()) {
-    return "none";
-  }
-  return "transfer_elide,transfer_elide_verify,extent_from_rect,extent_from_rect_verify,"
-         "extent_deferred_claims";
+  // MCLA-R l122: the levers the extended EDRAM forces off (comma list, "none"
+  // when none), whatever their cvars. MCLA-R l123: every lever l122 forced
+  // off (transfer_elide and its verify, extent_from_rect and its verify,
+  // the deferred claims, rt_update_memo2) works at the runtime tile count,
+  // so none is forced off in either mode.
+  return "none";
 }
 
 bool D3D12RenderTargetCache::ElideActive() const {
-  // MCLA-R l122: forced off with the extended EDRAM.
-  if (IsEdramExtended()) {
-    return false;
-  }
+  // MCLA-R l123: also with the extended EDRAM (l122 forced it off).
   return elide_verify_enabled_ || REXCVAR_GET(d3d12_transfer_elide_full_overwrite);
 }
 
 bool D3D12RenderTargetCache::ExtentActive() const {
-  // MCLA-R l122: forced off with the extended EDRAM.
-  if (IsEdramExtended()) {
-    return false;
-  }
+  // MCLA-R l123: also with the extended EDRAM (l122 forced it off).
   return extent_verify_enabled_ || REXCVAR_GET(d3d12_draw_extent_from_rect);
 }
 
@@ -1688,8 +1682,10 @@ void D3D12RenderTargetCache::FlushDeferredClaimTransfers() {
 
 uint32_t D3D12RenderTargetCache::ExtentDeferredMode() const {
   // M11 l114: 0 off, 1 resolve-only, 2 exact; the l113 switch false = 0.
-  // MCLA-R l122: forced off with the extended EDRAM.
-  if (!REXCVAR_GET(d3d12_draw_extent_deferred_claims) || IsEdramExtended()) {
+  // MCLA-R l123: also with the extended EDRAM (l122 forced it off; the below
+  // audit wraps at the runtime tile count and the clearer's render target
+  // covers its whole estimated range, cache.cpp Update).
+  if (!REXCVAR_GET(d3d12_draw_extent_deferred_claims)) {
     return 0;
   }
   return uint32_t(std::clamp(REXCVAR_GET(d3d12_draw_extent_deferred_mode), 0, 2));
@@ -2836,8 +2832,8 @@ RenderTargetCache::RenderTarget* D3D12RenderTargetCache::CreateRenderTarget(Rend
   resource_desc.Dimension = D3D12_RESOURCE_DIMENSION_TEXTURE2D;
   resource_desc.Alignment = 0;
   resource_desc.Width = key.GetWidth() * draw_resolution_scale_x();
-  resource_desc.Height =
-      GetRenderTargetHeight(key.pitch_tiles_at_32bpp, key.msaa_samples) * draw_resolution_scale_y();
+  // MCLA-R l123: the key's height (standard unless the tall bit is set).
+  resource_desc.Height = GetRenderTargetHeight(key) * draw_resolution_scale_y();
   resource_desc.DepthOrArraySize = 1;
   resource_desc.MipLevels = 1;
   if (key.is_depth) {
@@ -5641,7 +5637,7 @@ void D3D12RenderTargetCache::PerformTransfersAndResolveClears(
           }
           const ExtentBeyond beyond =
               ExtentTilesBeyond(transfer.start_tiles, transfer.end_tiles, dest_rt_key.GetBaseTiles(),
-                                extent_bounded_length);
+                                extent_bounded_length, edram_tile_count());
           if (!beyond.tiles) {
             continue;
           }
@@ -5736,7 +5732,7 @@ void D3D12RenderTargetCache::PerformTransfersAndResolveClears(
             }
           }
         }
-        if (elide_any_cut && !elide_verify_enabled_ && !IsEdramExtended() &&
+        if (elide_any_cut && !elide_verify_enabled_ &&
             REXCVAR_GET(d3d12_transfer_elide_full_overwrite)) {
           if (cuts.main) {
             cut_main = &elide_rect;
@@ -6398,8 +6394,7 @@ void D3D12RenderTargetCache::PerformTransfersAndResolveClears(
         cleared.height = resolve_clear_rectangle->height_pixels;
         dest_d3d12_rt.stencil_uniform().OnClear(
             XferRectClip(
-                cleared, dest_rt_key.GetWidth(),
-                GetRenderTargetHeight(dest_rt_key.pitch_tiles_at_32bpp, dest_rt_key.msaa_samples)),
+                cleared, dest_rt_key.GetWidth(), GetRenderTargetHeight(dest_rt_key)),
             uint8_t(clear_value & 0xFF), stencil_uniform_epoch_);
       } else {
         float color_clear_value[4] = {};

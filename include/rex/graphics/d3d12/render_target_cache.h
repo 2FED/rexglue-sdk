@@ -69,6 +69,7 @@ class D3D12RenderTargetCache final : public RenderTargetCache {
   // at start-up, why it was refused ("" when not refused or not requested),
   // and the levers this cache forces off in the extended mode (comma list,
   // "none" in the standard mode). For the MCLA_EDRAM v=1 start-up line.
+  // MCLA-R l123: "none" in both modes (no lever is forced off any more).
   bool edram_extended_requested() const { return edram_extended_requested_; }
   const char* edram_extended_refusal() const { return edram_extended_refusal_; }
   std::string EdramLeversForcedOff() const;

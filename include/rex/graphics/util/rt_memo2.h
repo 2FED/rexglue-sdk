@@ -73,6 +73,17 @@
 // produces no transfer; the D3D12 part then binds the same render targets.
 // d3d12_rt_update_memo_verify (the existing verify) checks every such hit by
 // running the full Update and comparing the state before and after it.
+//
+// MCLA-R l123 (extended EDRAM, gpu_edram_extended): Update then reads 12-bit
+// bases (RB_COLOR_INFO::GetColorBase / RB_DEPTH_INFO::GetDepthBase at 4096
+// tiles), so the projection keeps color_base_bit_11 / depth_base_bit_11 too
+// (keep_base_bit_11, true exactly in the extended mode). With false (the
+// standard mode) the projection is bit-identical to l118. The l123 tall
+// render-target choice in Update depends on the claim lengths (computed from
+// the projected inputs) and on whether a tall render target of the same
+// surface exists; render-target creation and destruction bump the update
+// epoch, which the hit condition compares, so equal projections still mean
+// the same keys.
 
 #include <array>
 #include <cstddef>
@@ -89,7 +100,8 @@
 
 namespace rex::graphics {
 
-inline RtUpdateInputs ProjectRtUpdateInputs(const RtUpdateInputs& in) {
+inline RtUpdateInputs ProjectRtUpdateInputs(const RtUpdateInputs& in,
+                                            bool keep_base_bit_11 = false) {
   reg::PA_CL_CLIP_CNTL clip;
   clip.value = in[RtInput::kPaClClipCntl];
   if (clip.clip_disable) {
@@ -133,6 +145,9 @@ inline RtUpdateInputs ProjectRtUpdateInputs(const RtUpdateInputs& in) {
     reg::RB_DEPTH_INFO depth_p;
     depth_p.value = 0;
     depth_p.depth_base = depth.depth_base;
+    if (keep_base_bit_11) {
+      depth_p.depth_base_bit_11 = depth.depth_base_bit_11;
+    }
     depth_p.depth_format = depth.depth_format;
     p[RtInput::kRbDepthInfo] = depth_p.value;
   }
@@ -146,6 +161,9 @@ inline RtUpdateInputs ProjectRtUpdateInputs(const RtUpdateInputs& in) {
     reg::RB_COLOR_INFO color_p;
     color_p.value = 0;
     color_p.color_base = color.color_base;
+    if (keep_base_bit_11) {
+      color_p.color_base_bit_11 = color.color_base_bit_11;
+    }
     color_p.color_format = color.color_format;
     p[slot] = color_p.value;
   }
@@ -238,13 +256,13 @@ struct RtCensusCounters {
 // Counts one lookup against the inputs of the last recorded Update (raw, as
 // gathered). Nothing is counted when the raw inputs are equal.
 inline void CountRtInputCensus(const RtUpdateInputs& previous, const RtUpdateInputs& current,
-                               RtCensusCounters& c) {
+                               RtCensusCounters& c, bool keep_base_bit_11 = false) {
   if (current == previous) {
     return;
   }
   ++c.compared;
-  const RtUpdateInputs pp = ProjectRtUpdateInputs(previous);
-  const RtUpdateInputs pc = ProjectRtUpdateInputs(current);
+  const RtUpdateInputs pp = ProjectRtUpdateInputs(previous, keep_base_bit_11);
+  const RtUpdateInputs pc = ProjectRtUpdateInputs(current, keep_base_bit_11);
   for (size_t i = 0; i < kRtInputCount; ++i) {
     c.raw[i] += previous.values[i] != current.values[i] ? 1 : 0;
     c.relevant[i] += pp.values[i] != pc.values[i] ? 1 : 0;

@@ -59,6 +59,14 @@
  * pitch in 32bpp tiles 8, MSAA log2 2, depth 1, resource format 4), formatted
  * as in MCLA_XFER signatures: c0m1p2b945 = colour format 0, 1x, pitch 2,
  * base 945. Pure: no SDK types, unit-tested in extent_below_audit_test.cpp.
+ *
+ * MCLA-R l123 (extended EDRAM, gpu_edram_extended): the tile count is a
+ * member (SetTileCount, 2048 by default and in the standard mode, 4096
+ * extended): ranges live in [0, tile_count) and wrap there. Keys may carry
+ * base bit 11 at bit 26 and the tall-render-target bit at bit 27 (both 0 in
+ * the standard mode); MakeBelowKey writes bit 11 there, FormatBelowKey prints
+ * the 12-bit base and a 't' suffix for a tall key. Equality, the kind mask
+ * (bits 19-25) and every standard-mode value and string are unchanged.
  */
 
 #include <algorithm>
@@ -111,10 +119,21 @@ inline constexpr uint32_t kBelowKeyPitchBits = 8;
 inline constexpr uint32_t kBelowKeyMsaaBits = 2;
 inline constexpr uint32_t kBelowKeyFormatBits = 4;
 
+// MCLA-R l123: base bit 11 (extended EDRAM) and the tall render target
+// (edram_extended.h kRenderTargetKeyTallBit) in the raw key.
+inline constexpr uint32_t kBelowKeyBaseBit11Shift = 26;
+inline constexpr uint32_t kBelowKeyTallShift = 27;
+
+// The base of a raw key (12 bits; bit 11 is 0 in the standard mode).
+inline uint32_t BelowKeyBase(uint32_t key) {
+  return (key & 0x7FF) | (((key >> kBelowKeyBaseBit11Shift) & 1) << 11);
+}
+
 inline uint32_t MakeBelowKey(uint32_t base, uint32_t pitch_tiles_at_32bpp, uint32_t msaa_log2,
                              bool is_depth, uint32_t format) {
   return (base & 0x7FF) | ((pitch_tiles_at_32bpp & 0xFF) << 11) | ((msaa_log2 & 3) << 19) |
-         (uint32_t(is_depth) << 21) | ((format & 0xF) << 22);
+         (uint32_t(is_depth) << 21) | ((format & 0xF) << 22) |
+         (((base >> 11) & 1) << kBelowKeyBaseBit11Shift);
 }
 
 // The kind of a key: MSAA samples, depth or colour, resource format.
@@ -135,23 +154,32 @@ inline bool BelowChainExact(uint32_t clearer, uint32_t owner, uint32_t reader) {
 // key bits) or, in l112 lines, only by EDRAM base.
 inline constexpr uint32_t kBelowResolveReader = 0x80000000u;
 
+// The resolve reader of a resolve without detail: only its base, in the key's
+// base bits (MCLA-R l123: bit 11 at bit 26).
+inline uint32_t MakeBelowBaseReader(uint32_t base) {
+  return kBelowResolveReader | (base & 0x7FF) | (((base >> 11) & 1) << kBelowKeyBaseBit11Shift);
+}
+// A resolve's source key as a reader (the key bits without the reader flag).
+inline constexpr uint32_t kBelowReaderSourceMask = 0x0FFFFFFFu;
+
 inline std::string FormatBelowKey(uint32_t key) {
   if (key & kBelowResolveReader) {
     const uint32_t source = key & ~kBelowResolveReader;
-    if (!(source & ~0x7FFu)) {
-      return fmt::format("res@b{}", source & 0x7FF);
+    if (!(source & ~(0x7FFu | (1u << kBelowKeyBaseBit11Shift)))) {
+      return fmt::format("res@b{}", BelowKeyBase(source));
     }
     return "res@" + FormatBelowKey(source);
   }
   if (!key) {
     return "-";
   }
-  return fmt::format("{}{}m{}p{}b{}", ((key >> 21) & 1) ? 'd' : 'c', (key >> 22) & 0xF,
-                     1u << ((key >> 19) & 3), (key >> 11) & 0xFF, key & 0x7FF);
+  return fmt::format("{}{}m{}p{}b{}{}", ((key >> 21) & 1) ? 'd' : 'c', (key >> 22) & 0xF,
+                     1u << ((key >> 19) & 3), (key >> 11) & 0xFF, BelowKeyBase(key),
+                     ((key >> kBelowKeyTallShift) & 1) ? "t" : "");
 }
 
 struct BelowEntry {
-  uint32_t start;  // global tiles, [start, end) inside [0, kBelowEdramTiles)
+  uint32_t start;  // global tiles, [start, end) inside [0, tile count) (l123: runtime)
   uint32_t end;
   uint32_t clearer;   // the bounded render target
   uint32_t owner;     // the owner the bound left in place
@@ -236,6 +264,12 @@ class ExtentBelowAudit {
   static constexpr size_t kSigCapacity = 64;
   static constexpr size_t kResolveSigCapacity = 32;
   static constexpr size_t kEventCapacity = 32;
+
+  // MCLA-R l123: the EDRAM tile count the ranges wrap at (2048 or 4096, a
+  // power of two; RenderTargetCache::ConfigureEdramTileCount). Set while
+  // empty; Reset keeps it.
+  void SetTileCount(uint32_t tile_count) { tile_count_ = tile_count; }
+  uint32_t tile_count() const { return tile_count_; }
 
   bool empty() const { return entries_.empty(); }
   size_t size() const { return entries_.size(); }
@@ -381,8 +415,11 @@ class ExtentBelowAudit {
     if (entries_.empty() || !row_length || !rows) {
       return;
     }
+    // MCLA-R l123: the source key keeps bits 26-27 and the base-only reader
+    // base bit 11 (both 0 in the standard mode: the l114 values).
     const uint32_t reader =
-        kBelowResolveReader | (detail_.valid ? (detail_.source & 0x03FFFFFFu) : (base & 0x7FFu));
+        detail_.valid ? (kBelowResolveReader | (detail_.source & kBelowReaderSourceMask))
+                      : MakeBelowBaseReader(base & (tile_count_ - 1));
     // entry start -> first, last end, tiles read
     std::map<uint32_t, std::tuple<uint32_t, uint32_t, uint32_t>> hits;
     for (uint32_t r = 0; r < rows; ++r) {
@@ -489,14 +526,15 @@ class ExtentBelowAudit {
   }
 
  private:
+  // MCLA-R l123: at the runtime tile count (kBelowEdramTiles before).
   template <typename F>
-  static void ForEachPart(uint32_t start, uint32_t length, F&& f) {
-    start &= kBelowEdramTiles - 1;
-    length = std::min(length, kBelowEdramTiles);
+  void ForEachPart(uint32_t start, uint32_t length, F&& f) const {
+    start &= tile_count_ - 1;
+    length = std::min(length, tile_count_);
     const uint32_t end = start + length;
-    f(start, std::min(end, kBelowEdramTiles));
-    if (end > kBelowEdramTiles) {
-      f(0, end - kBelowEdramTiles);
+    f(start, std::min(end, tile_count_));
+    if (end > tile_count_) {
+      f(0, end - tile_count_);
     }
   }
 
@@ -573,6 +611,7 @@ class ExtentBelowAudit {
     }
   }
 
+  uint32_t tile_count_ = kBelowEdramTiles;
   std::map<uint32_t, BelowEntry> entries_;
   BelowWindow window_;
   std::vector<BelowReadEvent> events_;

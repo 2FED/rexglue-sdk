@@ -79,6 +79,7 @@ add_executable(unit_tests
     graphics/placed_heap_allocator_test.cpp
     graphics/blend_min_max_test.cpp
     graphics/edram_extended_test.cpp
+    graphics/edram_extended_levers_test.cpp
     core/sha256_test.cpp
     core/stream_test.cpp
     core/byte_order_test.cpp

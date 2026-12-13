@@ -191,19 +191,22 @@ constexpr uint32_t ExtentLengthTilesAt32bpp(uint32_t height_pixels, uint32_t msa
 // end of the EDRAM) that lies at or beyond `length` tiles of the range
 // starting at `base` (the range wraps around the end of the EDRAM): the tiles
 // a shorter ownership change would not transfer; start is the first such tile
-// (absolute).
+// (absolute). MCLA-R l123: tile_count is the runtime EDRAM tile count
+// (RenderTargetCache::edram_tile_count(), a power of two: 2048 standard,
+// 4096 extended); the default keeps the l110 value.
 struct ExtentBeyond {
   uint32_t start = 0;
   uint32_t tiles = 0;
 };
 constexpr ExtentBeyond ExtentTilesBeyond(uint32_t start, uint32_t end, uint32_t base,
-                                         uint32_t length) {
+                                         uint32_t length,
+                                         uint32_t tile_count = kExtentEdramTiles) {
   ExtentBeyond r;
   if (end <= start) {
     return r;
   }
   const uint32_t rel_start =
-      (start + kExtentEdramTiles - (base & (kExtentEdramTiles - 1))) & (kExtentEdramTiles - 1);
+      (start + tile_count - (base & (tile_count - 1))) & (tile_count - 1);
   const uint32_t rel_end = rel_start + (end - start);
   const uint32_t from = std::max(rel_start, length);
   if (rel_end <= from) {

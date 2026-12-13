@@ -337,6 +337,15 @@ RenderTargetCache::~RenderTargetCache() {
 
 void RenderTargetCache::InitializeCommon() {
   assert_true(ownership_ranges_.empty());
+  // MCLA-R l123: the raw RenderTargetKey bits the below audit and
+  // edram_extended.h name (debug builds).
+  RenderTargetKey key_layout_probe;
+  key_layout_probe.edram_tall = 1;
+  assert_true(key_layout_probe.key == (uint32_t(1) << edram_ext::kRenderTargetKeyTallBit));
+  key_layout_probe.edram_tall = 0;
+  key_layout_probe.SetBaseTiles(uint32_t(1) << xenos::kEdramBaseTilesBits);
+  assert_true(key_layout_probe.key == (uint32_t(1) << kBelowKeyBaseBit11Shift));
+  (void)key_layout_probe;
   BumpUpdateEpoch();
   ownership_ranges_.emplace(std::piecewise_construct, std::forward_as_tuple(uint32_t(0)),
                             std::forward_as_tuple(edram_tile_count_, RenderTargetKey(),
@@ -433,6 +442,13 @@ static_assert(xenos::kEdramBaseTilesBits == kBelowKeyBaseBits &&
                   xenos::kRenderTargetFormatBits == kBelowKeyFormatBits &&
                   xenos::kEdramTileCount == kBelowEdramTiles,
               "the below audit's key layout");
+// MCLA-R l123: base bit 11 (l122) and the tall bit in the raw key; the
+// layout itself is checked in InitializeCommon (bit-field positions).
+static_assert(kBelowKeyBaseBit11Shift == kBelowKeyBaseBits + kBelowKeyPitchBits +
+                                             kBelowKeyMsaaBits + 1 + kBelowKeyFormatBits &&
+                  kBelowKeyTallShift == kBelowKeyBaseBit11Shift + 1 &&
+                  kBelowKeyTallShift == edram_ext::kRenderTargetKeyTallBit,
+              "the l123 key bits");
 
 bool RenderTargetCache::Update(bool is_rasterization_done,
                                reg::RB_DEPTHCONTROL normalized_depth_control,
@@ -702,6 +718,13 @@ bool RenderTargetCache::Update(bool is_rasterization_done,
        (xenos::kEdramTileHeightSamples - 1)) /
       xenos::kEdramTileHeightSamples * pitch_tiles_at_32bpp;
   below_pending_.clear();
+  // MCLA-R l123: the lengths first, then the keys and the render targets: in
+  // the extended mode the lengths decide whether the draw's render targets
+  // are the tall ones (edram_extended.h NeedsTallRenderTarget). In the
+  // standard mode the keys, lengths and render-target creation order are
+  // those of l122 (draw_edram_tall stays false, nothing is clamped).
+  uint32_t rt_estimated_tiles[1 + xenos::kMaxColorRenderTargets] = {};
+  const bool extent_below_gather = extent_bound_rows != UINT32_MAX && !interlock_barrier_only;
   for (uint32_t i = 0; i < edram_bases_sorted_count; ++i) {
     const std::pair<uint32_t, uint32_t>& rt_base_index = edram_bases_sorted[i];
     uint32_t rt_base = rt_base_index.first;
@@ -712,13 +735,6 @@ bool RenderTargetCache::Update(bool is_rasterization_done,
     rt_key.msaa_samples = msaa_samples;
     rt_key.is_depth = rt_bit_index == 0;
     rt_key.resource_format = resource_formats[rt_bit_index];
-    if (!interlock_barrier_only) {
-      RenderTarget* render_target = GetOrCreateRenderTarget(rt_key);
-      if (!render_target) {
-        return false;
-      }
-      rts[rt_bit_index] = render_target;
-    }
     uint32_t rt_is_64bpp = (rts_are_64bpp >> rt_bit_index) & 1;
     // The last render target can occupy the EDRAM until the base of the first
     // render target (itself in case of 1 render target) with EDRAM addressing
@@ -729,6 +745,72 @@ bool RenderTargetCache::Update(bool is_rasterization_done,
                                         ? edram_bases_sorted[i + 1].first
                                         : (edram_tile_count_ + edram_bases_sorted[0].first)) -
                                        rt_base);
+    // M11 l112 (KI-084, extent_below_audit.h): the estimated (unbounded)
+    // length, for the tiles the bound leaves (gathered below).
+    if (extent_below_gather) {
+      rt_estimated_tiles[i] =
+          std::min(std::min(length_estimated_tiles_at_32bpp << rt_is_64bpp,
+                            rt_max_distance_tiles_at_64bpp >> (rt_is_64bpp ^ 1)),
+                   ((i + 1 < edram_bases_sorted_count)
+                        ? edram_bases_sorted[i + 1].first
+                        : (edram_tile_count_ + edram_bases_sorted[0].first)) -
+                       rt_base);
+    }
+  }
+  // MCLA-R l123 (extended EDRAM): the draw's render targets are tall when a
+  // claim (the bounded one or, for the deferred claims, the estimated one)
+  // goes past what the standard-height render target covers and the height
+  // estimate is a real bound (below the render-target height cap: an estimate
+  // at the cap, such as a scissor of 8192 rows without a viewport, does not
+  // make a surface tall), or when a tall render target of one of them already
+  // exists (sticky). All of a draw's render targets get the same height, as
+  // in the standard mode. Without tall render targets every length is clamped
+  // to the standard coverage: a draw cannot write past the host render target
+  // it is bound to, so claiming beyond it would only move ownership of tiles
+  // the draw cannot write (in the standard mode the coverage is never below
+  // the length, the tile count is 2048).
+  bool draw_edram_tall = false;
+  if (IsEdramExtended() && !interlock_barrier_only) {
+    const bool height_estimate_bounded =
+        last_update_height_estimated_ < GetRenderTargetHeight(pitch_tiles_at_32bpp, msaa_samples);
+    for (uint32_t i = 0; i < edram_bases_sorted_count && !draw_edram_tall; ++i) {
+      const RenderTargetKey rt_key = rt_keys[edram_bases_sorted[i].second];
+      draw_edram_tall =
+          (height_estimate_bounded &&
+           KeyNeedsEdramTall(rt_key, std::max(rt_lengths_tiles[i], rt_estimated_tiles[i]))) ||
+          EdramTallRenderTargetExists(rt_key);
+    }
+    const uint32_t standard_rows =
+        GetRenderTargetTileRows(pitch_tiles_at_32bpp, msaa_samples, xenos::kEdramTileCount);
+    // When the guest / host height clamps make both heights equal, nothing is
+    // clamped (the l122 lengths, the render target is the same size).
+    const bool clamp_to_standard =
+        !draw_edram_tall &&
+        GetRenderTargetTileRows(pitch_tiles_at_32bpp, msaa_samples, edram_tile_count_) >
+            standard_rows;
+    for (uint32_t i = 0; i < edram_bases_sorted_count; ++i) {
+      const uint32_t rt_bit_index = edram_bases_sorted[i].second;
+      rt_keys[rt_bit_index].edram_tall = uint32_t(draw_edram_tall);
+      if (clamp_to_standard) {
+        const uint32_t covered = edram_ext::RenderTargetCoveredTiles(
+            standard_rows, pitch_tiles_at_32bpp, ((rts_are_64bpp >> rt_bit_index) & 1) != 0);
+        rt_lengths_tiles[i] = std::min(rt_lengths_tiles[i], covered);
+        rt_estimated_tiles[i] = std::min(rt_estimated_tiles[i], covered);
+      }
+    }
+  }
+  for (uint32_t i = 0; i < edram_bases_sorted_count; ++i) {
+    const std::pair<uint32_t, uint32_t>& rt_base_index = edram_bases_sorted[i];
+    uint32_t rt_bit_index = rt_base_index.second;
+    const RenderTargetKey& rt_key = rt_keys[rt_bit_index];
+    if (!interlock_barrier_only) {
+      RenderTarget* render_target = GetOrCreateRenderTarget(rt_key);
+      if (!render_target) {
+        return false;
+      }
+      rts[rt_bit_index] = render_target;
+    }
+    uint32_t rt_is_64bpp = (rts_are_64bpp >> rt_bit_index) & 1;
     // M11 l110: the claimed and the bounded lengths (verify counters).
     last_update_rt_length_tiles_[rt_bit_index] = rt_lengths_tiles[i];
     last_update_rt_length_bounded_tiles_[rt_bit_index] =
@@ -737,18 +819,12 @@ bool RenderTargetCache::Update(bool is_rasterization_done,
     // and the estimated length whose owner is another render target are left
     // with it by the bound (applied) or would be (verify). Gathered before the
     // ownership changes below, recorded after them.
-    if (extent_bound_rows != UINT32_MAX && !interlock_barrier_only) {
-      const uint32_t estimated_tiles =
-          std::min(std::min(length_estimated_tiles_at_32bpp << rt_is_64bpp,
-                            rt_max_distance_tiles_at_64bpp >> (rt_is_64bpp ^ 1)),
-                   ((i + 1 < edram_bases_sorted_count)
-                        ? edram_bases_sorted[i + 1].first
-                        : (edram_tile_count_ + edram_bases_sorted[0].first)) -
-                       rt_base);
+    if (extent_below_gather) {
+      const uint32_t estimated_tiles = rt_estimated_tiles[i];
       const uint32_t bounded_tiles =
           std::min(estimated_tiles, length_bounded_tiles_at_32bpp << rt_is_64bpp);
       if (bounded_tiles < estimated_tiles) {
-        GatherBelowPending(rt_keys[rt_bit_index], bounded_tiles, estimated_tiles - bounded_tiles);
+        GatherBelowPending(rt_key, bounded_tiles, estimated_tiles - bounded_tiles);
       }
     }
   }
@@ -836,8 +912,12 @@ bool RenderTargetCache::Update(bool is_rasterization_done,
         }
       } else {
         RenderTargetKey accumulated_rt_key = accumulated_rt->key();
+        // MCLA-R l123: nor a render target of the other height (the bound
+        // render targets keep one size, as in the standard mode; always equal
+        // there).
         if (accumulated_rt_key.pitch_tiles_at_32bpp != pitch_tiles_at_32bpp ||
-            accumulated_rt_key.msaa_samples != msaa_samples) {
+            accumulated_rt_key.msaa_samples != msaa_samples ||
+            accumulated_rt_key.edram_tall != uint32_t(draw_edram_tall)) {
           // The previously bound render target is incompatible with the
           // current surface info.
           are_accumulated_render_targets_valid_ = false;
@@ -896,15 +976,16 @@ uint32_t RenderTargetCache::GetLastUpdateBoundRenderTargets(
   return rts_used;
 }
 
-uint32_t RenderTargetCache::GetRenderTargetHeight(uint32_t pitch_tiles_at_32bpp,
-                                                  xenos::MsaaSamples msaa_samples) const {
+uint32_t RenderTargetCache::GetRenderTargetTileRows(uint32_t pitch_tiles_at_32bpp,
+                                                    xenos::MsaaSamples msaa_samples,
+                                                    uint32_t tile_count) const {
   if (!pitch_tiles_at_32bpp) {
     return 0;
   }
   // Down to the beginning of the render target in the next 11-bit EDRAM
-  // addressing period (MCLA-R l122: of the runtime tile count; the extended
-  // mode doubles every render target's height).
-  uint32_t tile_rows = edram_ext::RenderTargetTileRows(pitch_tiles_at_32bpp, edram_tile_count_);
+  // addressing period (MCLA-R l122: of the runtime tile count; MCLA-R l123: of
+  // tile_count, 2048 for a standard-height key in either mode).
+  uint32_t tile_rows = edram_ext::RenderTargetTileRows(pitch_tiles_at_32bpp, tile_count);
   // Clamp to the guest limit (tile padding should exceed it) and to the host
   // limit (tile padding mustn't exceed it).
   static_assert(!(xenos::kTexture2DCubeMaxWidthHeight % xenos::kEdramTileHeightSamples),
@@ -917,7 +998,73 @@ uint32_t RenderTargetCache::GetRenderTargetHeight(uint32_t pitch_tiles_at_32bpp,
   tile_rows =
       std::min(tile_rows, (max_height_scaled << msaa_samples_y_log2) / tile_height_samples_scaled);
   assert_not_zero(tile_rows);
-  return tile_rows * (xenos::kEdramTileHeightSamples >> msaa_samples_y_log2);
+  return tile_rows;
+}
+
+uint32_t RenderTargetCache::GetRenderTargetHeight(uint32_t pitch_tiles_at_32bpp,
+                                                  xenos::MsaaSamples msaa_samples) const {
+  // MCLA-R l123: the largest height (all of the runtime tile count).
+  uint32_t msaa_samples_y_log2 = uint32_t(msaa_samples >= xenos::MsaaSamples::k2X);
+  return GetRenderTargetTileRows(pitch_tiles_at_32bpp, msaa_samples, edram_tile_count_) *
+         (xenos::kEdramTileHeightSamples >> msaa_samples_y_log2);
+}
+
+uint32_t RenderTargetCache::GetRenderTargetHeight(RenderTargetKey key) const {
+  // MCLA-R l123: the standard height unless the key is tall (the standard
+  // mode never sets the bit: then this equals the function above).
+  uint32_t msaa_samples_y_log2 = uint32_t(key.msaa_samples >= xenos::MsaaSamples::k2X);
+  return GetRenderTargetTileRows(key.pitch_tiles_at_32bpp, key.msaa_samples,
+                                 key.edram_tall ? edram_tile_count_ : xenos::kEdramTileCount) *
+         (xenos::kEdramTileHeightSamples >> msaa_samples_y_log2);
+}
+
+bool RenderTargetCache::KeyNeedsEdramTall(RenderTargetKey key,
+                                          uint32_t end_tiles_base_relative) const {
+  if (!IsEdramExtended() || !key.pitch_tiles_at_32bpp) {
+    return false;
+  }
+  return edram_ext::NeedsTallRenderTarget(
+      end_tiles_base_relative,
+      GetRenderTargetTileRows(key.pitch_tiles_at_32bpp, key.msaa_samples, xenos::kEdramTileCount),
+      GetRenderTargetTileRows(key.pitch_tiles_at_32bpp, key.msaa_samples, edram_tile_count_),
+      key.pitch_tiles_at_32bpp, key.Is64bpp());
+}
+
+bool RenderTargetCache::EdramTallRenderTargetExists(RenderTargetKey key) const {
+  if (!IsEdramExtended()) {
+    return false;
+  }
+  key.edram_tall = 1;
+  auto it = render_targets_.find(key);
+  return it != render_targets_.end() && it->second != nullptr;
+}
+
+void RenderTargetCache::NoteEdramUse(const char* reason) {
+  // MCLA-R l123 (MCLA_EDRAM_USE v=1): on change only, when the session's
+  // highest claimed tile enters a new 256-tile bucket or a tall render target
+  // was created; a log proves whether the tall path is exercised and how far
+  // into the EDRAM the guest goes.
+  const uint32_t bucket = edram_ext::EdramUseBucket(edram_use_highest_tile_);
+  if (bucket == edram_use_logged_bucket_ && edram_use_tall_created_ == edram_use_logged_tall_) {
+    return;
+  }
+  edram_use_logged_bucket_ = bucket;
+  edram_use_logged_tall_ = edram_use_tall_created_;
+  uint32_t tall_live = 0;
+  uint32_t rts_live = 0;
+  for (const auto& render_target_pair : render_targets_) {
+    if (!render_target_pair.second) {
+      continue;
+    }
+    ++rts_live;
+    tall_live += render_target_pair.first.edram_tall;
+  }
+  REXGPU_INFO(
+      "MCLA_EDRAM_USE v=1 reason={} mode={} tiles={} max_tile={} claims_beyond_2047={} "
+      "tall_rts_created={} tall_rts_live={} rts_live={}",
+      reason, IsEdramExtended() ? "extended" : "standard", edram_tile_count_,
+      edram_use_highest_tile_, edram_use_claims_beyond_standard_, edram_use_tall_created_,
+      tall_live, rts_live);
 }
 
 void RenderTargetCache::GetHostDepthStoreRectangleInfo(
@@ -1182,6 +1329,12 @@ bool RenderTargetCache::PrepareHostRenderTargetsResolveClear(
                      depth_clear_start_tiles_wrapped - color_clear_start_tiles_wrapped);
   }
 
+  // MCLA-R l123 (extended EDRAM): the cleared render target is the tall one
+  // when the clear goes past the standard height (the rectangle is the
+  // guest's own, not an estimate) or a tall one of the surface exists. A
+  // standard-height clear rectangle lies inside the standard render target:
+  // its last tile row is below the covered rows. Never tall in the standard
+  // mode.
   RenderTargetKey depth_render_target_key;
   RenderTarget* depth_render_target = nullptr;
   if (depth_clear_length_tiles) {
@@ -1190,6 +1343,10 @@ bool RenderTargetCache::PrepareHostRenderTargetsResolveClear(
     depth_render_target_key.msaa_samples = msaa_samples;
     depth_render_target_key.is_depth = 1;
     depth_render_target_key.resource_format = resolve_info.depth_edram_info.format;
+    depth_render_target_key.edram_tall = uint32_t(
+        KeyNeedsEdramTall(depth_render_target_key,
+                          depth_clear_start_tiles_base_relative + depth_clear_length_tiles) ||
+        EdramTallRenderTargetExists(depth_render_target_key));
     depth_render_target = GetOrCreateRenderTarget(depth_render_target_key);
     if (!depth_render_target) {
       // Failed to create the depth render target, don't clear it.
@@ -1206,6 +1363,10 @@ bool RenderTargetCache::PrepareHostRenderTargetsResolveClear(
     color_render_target_key.is_depth = 0;
     color_render_target_key.resource_format = uint32_t(GetColorResourceFormat(
         xenos::ColorRenderTargetFormat(resolve_info.color_edram_info.format)));
+    color_render_target_key.edram_tall = uint32_t(
+        KeyNeedsEdramTall(color_render_target_key,
+                          color_clear_start_tiles_base_relative + color_clear_length_tiles) ||
+        EdramTallRenderTargetExists(color_render_target_key));
     color_render_target = GetOrCreateRenderTarget(color_render_target_key);
     if (!color_render_target) {
       // Failed to create the color render target, don't clear it.
@@ -1266,6 +1427,8 @@ RenderTargetCache::PrepareFullEdram1280xRenderTargetForSnapshotRestoration(
   RenderTargetKey render_target_key;
   render_target_key.pitch_tiles_at_32bpp = kPitchTilesAt32bpp;
   render_target_key.resource_format = uint32_t(GetColorResourceFormat(color_format));
+  // MCLA-R l123: it covers the whole runtime EDRAM (kHeight above).
+  render_target_key.edram_tall = uint32_t(IsEdramExtended());
   RenderTarget* render_target = GetOrCreateRenderTarget(render_target_key);
   if (!render_target) {
     return nullptr;
@@ -1315,7 +1478,8 @@ RenderTargetCache::RenderTarget* RenderTargetCache::GetOrCreateRenderTarget(Rend
   } else {
     render_target = CreateRenderTarget(key);
     uint32_t width = key.GetWidth();
-    uint32_t height = GetRenderTargetHeight(key.pitch_tiles_at_32bpp, key.msaa_samples);
+    // MCLA-R l123: the key's own height.
+    uint32_t height = GetRenderTargetHeight(key);
     if (render_target) {
       REXGPU_DEBUG(
           "Created a {}x{} {}xMSAA {} render target with guest format {} at "
@@ -1334,6 +1498,11 @@ RenderTargetCache::RenderTarget* RenderTargetCache::GetOrCreateRenderTarget(Rend
     // Insert even if failed to create, not to try to create again.
     render_targets_.emplace(key, render_target);
     BumpUpdateEpoch();
+    // MCLA-R l123 (MCLA_EDRAM_USE): a tall render target (extended EDRAM).
+    if (render_target && key.edram_tall) {
+      ++edram_use_tall_created_;
+      NoteEdramUse("tall_rt");
+    }
   }
   return render_target;
 }
@@ -1405,7 +1574,8 @@ void RenderTargetCache::GatherBelowPending(RenderTargetKey clearer,
   if (!length_tiles) {
     return;
   }
-  // MCLA-R l122: the bound feeding this is forced off in the extended mode.
+  // MCLA-R l122 / l123: at the runtime tile count (the bound feeding this
+  // works in the extended mode since l123).
   length_tiles = std::min(length_tiles, edram_tile_count_);
   const uint32_t start_tiles =
       (clearer.GetBaseTiles() + start_tiles_base_relative) & (edram_tile_count_ - 1);
@@ -1645,6 +1815,15 @@ void RenderTargetCache::ChangeOwnership(RenderTargetKey dest, uint32_t start_til
       dest.GetBaseTiles(), start_tiles_base_relative, length_tiles, edram_tile_count_, extents);
   for (uint32_t i = 0; i < extent_count; ++i) {
     change_ownership_in_extent(extents[i].start, extents[i].end);
+  }
+  // MCLA-R l123 (MCLA_EDRAM_USE): the highest tile claimed this session.
+  const uint32_t highest_tile = edram_ext::HighestTileOfExtents(extents, extent_count);
+  if (highest_tile >= xenos::kEdramTileCount) {
+    ++edram_use_claims_beyond_standard_;
+  }
+  if (highest_tile > edram_use_highest_tile_) {
+    edram_use_highest_tile_ = highest_tile;
+    NoteEdramUse("claim");
   }
 }
 
